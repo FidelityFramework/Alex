@@ -481,8 +481,33 @@ module NativeToolchainRunner =
             lowerMlirToLlvmIrOverlapped tools mlirBytes pipelineArg
 
     let private stdoutDecl64 = "declare i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"
+    let private stderrDecl64 = "declare i32 @__phg_write_stderr(ptr, ptr, i64, i64, i64, i64)"
     let private mallocDecl64 = "declare ptr @malloc(i64)"
     let private mallocDecl32 = "declare ptr @malloc(i32)"
+
+    let private win32HeapMalloc64Stub =
+        "declare ptr @GetProcessHeap()\n" +
+        "declare ptr @HeapAlloc(ptr, i32, i64)\n" +
+        "define ptr @malloc(i64 %n) {\n" +
+        "  %h = call ptr @GetProcessHeap()\n" +
+        "  %isZero = icmp eq i64 %n, 0\n" +
+        "  %sz = select i1 %isZero, i64 8, i64 %n\n" +
+        "  %p = call ptr @HeapAlloc(ptr %h, i32 8, i64 %sz)\n" +
+        "  ret ptr %p\n" +
+        "}"
+
+    let private win32HeapFreeStub =
+        "declare i32 @HeapFree(ptr, i32, ptr)\n" +
+        "define void @free(ptr %p) {\n" +
+        "  %isNull = icmp eq ptr %p, null\n" +
+        "  br i1 %isNull, label %done, label %do_free\n" +
+        "do_free:\n" +
+        "  %h = call ptr @GetProcessHeap()\n" +
+        "  %ok = call i32 @HeapFree(ptr %h, i32 0, ptr %p)\n" +
+        "  br label %done\n" +
+        "done:\n" +
+        "  ret void\n" +
+        "}"
 
     let private bumpMalloc64Stub =
         "@__phg_bump_buf = internal global [262144 x i8] zeroinitializer, align 16\n" +
@@ -521,9 +546,29 @@ module NativeToolchainRunner =
         "  ret i32 %ok\n" +
         "}"
 
+    let private win32StderrStub (needDecls: bool) =
+        (if needDecls then "declare ptr @GetStdHandle(i32)\ndeclare i32 @WriteFile(ptr, ptr, i32, ptr, ptr)\n" else "") +
+        "define i32 @__phg_write_stderr(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) {\n" +
+        "  %h = call ptr @GetStdHandle(i32 -12)\n" +
+        "  %p = getelementptr i8, ptr %aligned, i64 %off\n" +
+        "  %len32 = trunc i64 %len to i32\n" +
+        "  %written = alloca i32, align 4\n" +
+        "  %ok = call i32 @WriteFile(ptr %h, ptr %p, i32 %len32, ptr %written, ptr null)\n" +
+        "  ret i32 %ok\n" +
+        "}"
+
     let private linuxStdoutStub =
         "define i32 @__phg_write_stdout(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) {\n" +
-        "  %ret = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\"(i64 1, i64 1, ptr %aligned, i64 %len)\n" +
+        "  %p = getelementptr i8, ptr %aligned, i64 %off\n" +
+        "  %ret = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\"(i64 1, i64 1, ptr %p, i64 %len)\n" +
+        "  %r32 = trunc i64 %ret to i32\n" +
+        "  ret i32 %r32\n" +
+        "}"
+
+    let private linuxStderrStub =
+        "define i32 @__phg_write_stderr(ptr %alloc, ptr %aligned, i64 %off, i64 %sz, i64 %stride, i64 %len) {\n" +
+        "  %p = getelementptr i8, ptr %aligned, i64 %off\n" +
+        "  %ret = call i64 asm sideeffect \"syscall\", \"={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}\"(i64 1, i64 2, ptr %p, i64 %len)\n" +
         "  %r32 = trunc i64 %ret to i32\n" +
         "  ret i32 %r32\n" +
         "}"
@@ -561,35 +606,107 @@ module NativeToolchainRunner =
                     "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n" +
                     "}"
                 ir <- ir.Replace(viewDecl64, viewDef64)
+        if ir.Contains("@__phg_free_raw(") then
+            let freeRawDecl64 = "declare void @__phg_free_raw(i64)"
+            if ir.Contains(freeRawDecl64) then
+                let needFreeDecl = not (ir.Contains("declare void @free(ptr)")) && not (ir.Contains("define void @free("))
+                let freeRawDef64 =
+                    (if needFreeDecl then "declare void @free(ptr)\n" else "") +
+                    "define void @__phg_free_raw(i64 %addr) {\n" +
+                    "  %p = inttoptr i64 %addr to ptr\n" +
+                    "  call void @free(ptr %p)\n" +
+                    "  ret void\n" +
+                    "}"
+                ir <- ir.Replace(freeRawDecl64, freeRawDef64)
+        if ir.Contains("@__phg_c_argv_at(") then
+            let argvDecl64 = "declare { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64, i64)"
+            if ir.Contains(argvDecl64) then
+                let argvDef64 =
+                    "define { ptr, ptr, i64, [1 x i64], [1 x i64] } @__phg_c_argv_at(i64 %argvAddr, i64 %idx) {\n" +
+                    "entry:\n" +
+                    "  %argvPtr = inttoptr i64 %argvAddr to ptr\n" +
+                    "  %slot = getelementptr ptr, ptr %argvPtr, i64 %idx\n" +
+                    "  %cstr = load ptr, ptr %slot, align 8\n" +
+                    "  %isNull = icmp eq ptr %cstr, null\n" +
+                    "  br i1 %isNull, label %empty, label %scan\n" +
+                    "empty:\n" +
+                    "  %e0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr null, 0\n" +
+                    "  %e1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %e0, ptr null, 1\n" +
+                    "  %e2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %e1, i64 0, 2\n" +
+                    "  %e3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %e2, i64 0, 3, 0\n" +
+                    "  %e4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %e3, i64 1, 4, 0\n" +
+                    "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %e4\n" +
+                    "scan:\n" +
+                    "  %len = phi i64 [ 0, %entry ], [ %lenNext, %scanCont ]\n" +
+                    "  %cp = getelementptr i8, ptr %cstr, i64 %len\n" +
+                    "  %ch = load i8, ptr %cp, align 1\n" +
+                    "  %done = icmp eq i8 %ch, 0\n" +
+                    "  br i1 %done, label %retBlk, label %scanCont\n" +
+                    "scanCont:\n" +
+                    "  %lenNext = add i64 %len, 1\n" +
+                    "  br label %scan\n" +
+                    "retBlk:\n" +
+                    "  %s0 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } poison, ptr %cstr, 0\n" +
+                    "  %s1 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s0, ptr %cstr, 1\n" +
+                    "  %s2 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s1, i64 0, 2\n" +
+                    "  %s3 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s2, i64 %len, 3, 0\n" +
+                    "  %s4 = insertvalue { ptr, ptr, i64, [1 x i64], [1 x i64] } %s3, i64 1, 4, 0\n" +
+                    "  ret { ptr, ptr, i64, [1 x i64], [1 x i64] } %s4\n" +
+                    "}"
+                ir <- ir.Replace(argvDecl64, argvDef64)
         if ir.Contains("@__phg_cstr_try_zero_copy(") then
             let cstrDecl64 = "declare i64 @__phg_cstr_try_zero_copy(ptr, ptr, i64, i64, i64)"
             if ir.Contains(cstrDecl64) then
                 let cstrDef64 =
                     "define i64 @__phg_cstr_try_zero_copy(ptr %alloc, ptr %aligned, i64 %off, i64 %len, i64 %stride) {\n" +
+                    "entry:\n" +
                     "  %base = getelementptr i8, ptr %aligned, i64 %off\n" +
+                    "  br label %scan\n" +
+                    "scan:\n" +
+                    "  %i = phi i64 [ 0, %entry ], [ %inext, %cont ]\n" +
+                    "  %atEnd = icmp sge i64 %i, %len\n" +
+                    "  br i1 %atEnd, label %checkTerm, label %checkByte\n" +
+                    "checkByte:\n" +
+                    "  %bp = getelementptr i8, ptr %base, i64 %i\n" +
+                    "  %bv = load i8, ptr %bp, align 1\n" +
+                    "  %hasInnerNul = icmp eq i8 %bv, 0\n" +
+                    "  br i1 %hasInnerNul, label %reject, label %cont\n" +
+                    "cont:\n" +
+                    "  %inext = add i64 %i, 1\n" +
+                    "  br label %scan\n" +
+                    "checkTerm:\n" +
                     "  %endp = getelementptr i8, ptr %base, i64 %len\n" +
                     "  %term = load i8, ptr %endp, align 1\n" +
                     "  %isNul = icmp eq i8 %term, 0\n" +
                     "  %addr = ptrtoint ptr %base to i64\n" +
                     "  %res = select i1 %isNul, i64 %addr, i64 0\n" +
                     "  ret i64 %res\n" +
+                    "reject:\n" +
+                    "  ret i64 0\n" +
                     "}"
                 ir <- ir.Replace(cstrDecl64, cstrDef64)
         ir
 
     let private patchFreestandingStubs (llvmIr: string) (isWin: bool) (is32: bool) : struct (string * bool) =
         let mutable ir = patchNullFnStubs llvmIr
+        let mutable needsKernel32 = false
         if ir.Contains("declare void @abort()") then
             ir <- ir.Replace("declare void @abort()", "define void @abort() {\n  unreachable\n}")
         if ir.Contains("@puts(") then
             ir <- System.Text.RegularExpressions.Regex.Replace(ir, @"declare[^\r\n]*@puts\([^\r\n]*\)", "define i32 @puts(ptr %s) {\n  ret i32 0\n}")
-        if ir.Contains("declare void @free(ptr)") then
-            ir <- ir.Replace("declare void @free(ptr)", "define void @free(ptr %p) {\n  ret void\n}")
-        if not is32 && ir.Contains(mallocDecl64) then
-            ir <- ir.Replace(mallocDecl64, bumpMalloc64Stub)
-        elif is32 && ir.Contains(mallocDecl32) then
-            ir <- ir.Replace(mallocDecl32, bumpMalloc32Stub)
-        let mutable needsKernel32 = false
+        let hasWinHeap = isWin && not is32 && ir.Contains(mallocDecl64)
+        if hasWinHeap then
+            ir <- ir.Replace(mallocDecl64, win32HeapMalloc64Stub)
+            needsKernel32 <- true
+            if ir.Contains("declare void @free(ptr)") then
+                ir <- ir.Replace("declare void @free(ptr)", win32HeapFreeStub)
+        else
+            if ir.Contains("declare void @free(ptr)") then
+                ir <- ir.Replace("declare void @free(ptr)", "define void @free(ptr %p) {\n  ret void\n}")
+            if not is32 && ir.Contains(mallocDecl64) then
+                ir <- ir.Replace(mallocDecl64, bumpMalloc64Stub)
+            elif is32 && ir.Contains(mallocDecl32) then
+                ir <- ir.Replace(mallocDecl32, bumpMalloc32Stub)
         let mutable declaredGetStdHandle = false
         if isWin && ir.Contains(stdoutDecl64) then
             ir <- ir.Replace(stdoutDecl64, win32StdoutStub)
@@ -597,6 +714,12 @@ module NativeToolchainRunner =
             declaredGetStdHandle <- true
         elif not isWin && not is32 && ir.Contains(stdoutDecl64) then
             ir <- ir.Replace(stdoutDecl64, linuxStdoutStub)
+        if isWin && ir.Contains(stderrDecl64) then
+            ir <- ir.Replace(stderrDecl64, win32StderrStub (not declaredGetStdHandle))
+            needsKernel32 <- true
+            declaredGetStdHandle <- true
+        elif not isWin && not is32 && ir.Contains(stderrDecl64) then
+            ir <- ir.Replace(stderrDecl64, linuxStderrStub)
         let timeNowDecl = "declare i64 @__phg_time_now_ms()"
         if isWin && ir.Contains(timeNowDecl) then
             let stub =
@@ -762,27 +885,29 @@ module NativeToolchainRunner =
                 if createdDir && Directory.Exists(tempDir) then Directory.Delete(tempDir, true)
             with _ -> ()
 
-    /// Compile LLVM IR to a hosted dynamically-linked Linux x86_64 ELF binary via `LLVM-C.dll` + WSL `ld.lld`
-    /// against real system shared libraries (e.g. `libc`, `libsqlite3.so`, zero `clang`!), execute it in WSL2,
-    /// and return exact `ExitCode` + `Stdout`.
-    let compileAndRunLinuxDynamicElf (tools: NativeTools) (llvmIr: string) (libs: string[]) (workDir: string) : Result<NativeRunResult, string> =
-        let tempDir =
-            if String.IsNullOrWhiteSpace(workDir) then
-                Path.Combine(Path.GetTempPath(), "phg_dynelf_" + Guid.NewGuid().ToString("N"))
-            else workDir
-        let createdDir = not (Directory.Exists(tempDir))
-        if createdDir then Directory.CreateDirectory(tempDir) |> ignore
-        let objPath = Path.Combine(tempDir, "module.o")
-        let elfPath = Path.Combine(tempDir, "module.elf")
+    /// Build a standalone dynamically-linked Linux x86_64 ELF binary at `outElfPath` via `LLVM-C.dll` + WSL `ld.lld`
+    /// (zero `clang` driver for Clef IR; supports optional extra `.o` files for C FFI fixtures and `-l<lib>` links).
+    let buildLinuxDynamicElf (tools: NativeTools) (llvmIr: string) (libs: string[]) (extraObjs: string[]) (outElfPath: string) : Result<unit, string> =
+        let outDir = Path.GetDirectoryName(Path.GetFullPath(outElfPath))
+        if not (String.IsNullOrEmpty outDir) then Directory.CreateDirectory(outDir) |> ignore
+        let objPath = outElfPath + ".o"
         try
             let mutable patchedIr = patchNullFnStubs llvmIr
             if patchedIr.Contains(stdoutDecl64) then
                 patchedIr <- patchedIr.Replace(stdoutDecl64, linuxStdoutStub)
+            if patchedIr.Contains(stderrDecl64) then
+                patchedIr <- patchedIr.Replace(stderrDecl64, linuxStderrStub)
             match LlvmCBridge.emitObjectFile tools.LlvmCDllPath patchedIr "x86_64-unknown-linux-gnu" "generic" objPath with
             | Error e -> Error e
             | Ok () ->
                 let wslObj = toWslPath objPath
-                let wslElf = toWslPath elfPath
+                let wslElf = toWslPath outElfPath
+                let extraFlags =
+                    let sb = StringBuilder()
+                    for eo in extraObjs do
+                        if not (String.IsNullOrWhiteSpace eo) then
+                            sb.Append(" \"").Append(toWslPath eo).Append('"') |> ignore
+                    sb.ToString()
                 let libFlags =
                     let sb = StringBuilder()
                     let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
@@ -792,19 +917,47 @@ module NativeToolchainRunner =
                     sb.Append(" -lc") |> ignore
                     sb.ToString()
                 let linkCmd =
-                    sprintf "-d Ubuntu -- bash -lc '~/.local/toolchains/llvm-23.1.3/bin/ld.lld --dynamic-linker=/lib64/ld-linux-x86-64.so.2 -L/lib/x86_64-linux-gnu -L/usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu/crt1.o /usr/lib/x86_64-linux-gnu/crti.o \"%s\"%s /usr/lib/x86_64-linux-gnu/crtn.o -o \"%s\" && chmod +x \"%s\"'"
-                        wslObj libFlags wslElf wslElf
+                    sprintf "-d Ubuntu -- bash -lc '~/.local/toolchains/llvm-23.1.3/bin/ld.lld --dynamic-linker=/lib64/ld-linux-x86-64.so.2 -L/lib/x86_64-linux-gnu -L/usr/lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu/crt1.o /usr/lib/x86_64-linux-gnu/crti.o \"%s\"%s%s /usr/lib/x86_64-linux-gnu/crtn.o -o \"%s\" && chmod +x \"%s\"'"
+                        wslObj extraFlags libFlags wslElf wslElf
                 match runProcessBytes "wsl.exe" linkCmd Array.empty 30000 with
                 | Error e -> Error (sprintf "WSL dynamic ld.lld failed: %s" e)
-                | Ok _ ->
-                    let runCmd = sprintf "-d Ubuntu -- bash -lc '\"%s\"'" wslElf
-                    runExecutableCapture "wsl.exe" runCmd 15000
+                | Ok _ -> Ok ()
+        finally
+            try if File.Exists(objPath) then File.Delete(objPath) with _ -> ()
+
+    /// Compile and run a dynamically-linked Linux x86_64 ELF binary with CLI arguments in WSL2.
+    let compileAndRunLinuxDynamicElfWithArgs (tools: NativeTools) (llvmIr: string) (libs: string[]) (cliArgs: string[]) (workDir: string) : Result<NativeRunResult, string> =
+        let tempDir =
+            if String.IsNullOrWhiteSpace(workDir) then
+                Path.Combine(Path.GetTempPath(), "phg_dynelf_" + Guid.NewGuid().ToString("N"))
+            else workDir
+        let createdDir = not (Directory.Exists(tempDir))
+        if createdDir then Directory.CreateDirectory(tempDir) |> ignore
+        let elfPath = Path.Combine(tempDir, "module.elf")
+        try
+            match buildLinuxDynamicElf tools llvmIr libs Array.empty elfPath with
+            | Error e -> Error e
+            | Ok () ->
+                let wslElf = toWslPath elfPath
+                let argStr =
+                    let sb = StringBuilder()
+                    for a in cliArgs do
+                        let escaped = a.Replace("'", "'\"'\"'")
+                        sb.Append(" '").Append(escaped).Append('\'') |> ignore
+                    sb.ToString()
+                let runCmd = sprintf "-d Ubuntu -- bash -lc '\"%s\"%s'" wslElf argStr
+                runExecutableCapture "wsl.exe" runCmd 15000
         finally
             try
-                if File.Exists(objPath) then File.Delete(objPath)
                 if File.Exists(elfPath) then File.Delete(elfPath)
                 if createdDir && Directory.Exists(tempDir) then Directory.Delete(tempDir, true)
             with _ -> ()
+
+    /// Compile LLVM IR to a hosted dynamically-linked Linux x86_64 ELF binary via `LLVM-C.dll` + WSL `ld.lld`
+    /// against real system shared libraries (e.g. `libc`, `libsqlite3.so`, zero `clang`!), execute it in WSL2,
+    /// and return exact `ExitCode` + `Stdout`.
+    let compileAndRunLinuxDynamicElf (tools: NativeTools) (llvmIr: string) (libs: string[]) (workDir: string) : Result<NativeRunResult, string> =
+        compileAndRunLinuxDynamicElfWithArgs tools llvmIr libs Array.empty workDir
 
     /// Compile 32-bit LLVM IR (`index-bitwidth=32`, `PlatformProfile.Mcu32`) to a real bare-metal
     /// ARM Cortex-M33 (`thumbv8m.main-none-eabihf`) ELF32 object file and verify ELF32 + `EM_ARM` header.
