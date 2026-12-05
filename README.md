@@ -1,6 +1,6 @@
 # Alex
 
-Passive portable-MLIR witnessing middle end for the Clef compiler. Alex observes a single published `Fidelity.PSG` revision and emits target-independent portable MLIR with zero compiler references and zero LLVM dialect lowering.
+Passive portable-MLIR witnessing middle end for the Clef compiler. Alex observes a single published `Fidelity.PHG` revision and emits target-independent portable MLIR with zero compiler references and zero LLVM dialect lowering.
 
 ## Specification & Proofs
 
