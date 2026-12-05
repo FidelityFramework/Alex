@@ -101,7 +101,8 @@ let private classifyPhgType (ts: PhgTypeStore) (regBits: int) (tyId: int) : byte
             | PhgTypeKind.Map | PhgTypeKind.Set | PhgTypeKind.Async
             | PhgTypeKind.Fun ->
                 MlirValKind.MemRefI8
-            | PhgTypeKind.Array ->
+            | PhgTypeKind.Multivector -> MlirValKind.MemRefF64
+            | PhgTypeKind.Array | PhgTypeKind.View | PhgTypeKind.Arena ->
                 match go ts.Data0.[cur] (depth + 1) with
                 | MlirValKind.I64 | MlirValKind.MemRefI8 -> MlirValKind.MemRefI64
                 | MlirValKind.I32 -> MlirValKind.MemRefI32
@@ -557,6 +558,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let fnPtrSymByBinding = System.Collections.Generic.Dictionary<int, string>()
     let fnPtrTargetByBinding = System.Collections.Generic.Dictionary<int, int>()
     let fnPtrTargetSet = System.Collections.Generic.HashSet<int>()
+    let arenaPosSsa = System.Collections.Generic.Dictionary<int, int>()
     let mutable usedPartialIntrinsics = 0UL
     let mutable usedSeqPartials = 0u
     let mutable lastEmittedRetKind = 255uy
@@ -620,6 +622,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         fnPtrSymByBinding.Clear()
         fnPtrTargetByBinding.Clear()
         fnPtrTargetSet.Clear()
+        arenaPosSsa.Clear()
         usedPartialIntrinsics <- 0UL
         usedSeqPartials <- 0u
         lastEmittedRetKind <- 255uy
@@ -653,6 +656,160 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             else cur <- rev.Parent.[cur]
             steps <- steps + 1
         found
+
+    member private _.ResolveArenaPosSsa(exprG: int) : int =
+        let mutable cur = exprG
+        let mutable pos = -1
+        let mutable hops = 0
+        while cur >= 0 && cur < sn && pos < 0 && hops < 12 do
+            hops <- hops + 1
+            match arenaPosSsa.TryGetValue(cur) with
+            | true, s -> pos <- s
+            | false, _ ->
+                let f = int rev.NodeFile.[cur]
+                let a = arenas.[f]
+                let n = a.Nodes.[rev.SyntaxOrigin.[cur]]
+                match rev.NodeKind.[cur] with
+                | NodeKind.ExprAddressOf | NodeKind.ExprParen | NodeKind.ExprTyped when n.Left >= 0 && n.Left < a.NodeCount ->
+                    cur <- rev.FileNodeBases.[f] + n.Left
+                | NodeKind.ExprIdent | NodeKind.ExprLongIdent ->
+                    cur <- rev.RefTarget.[cur]
+                | _ -> cur <- -1
+        pos
+
+    /// Allocate a packed `memref<?xf64>` holding exactly `|beta|` slots (`spec/grade-discipline.md` §5.1, §7.6).
+    member private this.EmitPackedMvAlloc(indent: int, slotCount: int) : int =
+        let nSlots = max 1 slotCount
+        let cN = this.FreshSsa()
+        w.WriteIndent(indent); w.WriteSsa(cN); w.WriteAscii(" = arith.constant "); w.WriteInt(nSlots); w.WriteAscii(" : index\n")
+        let dst = this.FreshSsa()
+        w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(cN); w.WriteAscii(") : memref<?xf64>\n")
+        dst
+
+    /// Emit sparse packed multivector addition (`isSub = false`) or subtraction (`isSub = true`) over settled supports.
+    member private this.EmitPackedMvAddSub(indent: int, aS: int, betaA: uint64, bS: int, betaB: uint64, betaOut: uint64, isSub: bool) : int =
+        let outCount = PhgGradeMath.popcount64 betaOut
+        let dst = this.EmitPackedMvAlloc(indent, outCount)
+        for blade = 0 to 63 do
+            if ((betaOut >>> blade) &&& 1UL) <> 0UL then
+                let sOut = PhgGradeMath.packedSlotOf betaOut blade
+                let sA = PhgGradeMath.packedSlotOf betaA blade
+                let sB = PhgGradeMath.packedSlotOf betaB blade
+                let v =
+                    if sA >= 0 && sB >= 0 then
+                        let ia = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(ia); w.WriteAscii(" = arith.constant "); w.WriteInt(sA); w.WriteAscii(" : index\n")
+                        let va = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(va); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(ia); w.WriteAscii("] : memref<?xf64>\n")
+                        let ib = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(ib); w.WriteAscii(" = arith.constant "); w.WriteInt(sB); w.WriteAscii(" : index\n")
+                        let vb = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(vb); w.WriteAscii(" = memref.load "); w.WriteSsa(bS); w.WriteByte('['B); w.WriteSsa(ib); w.WriteAscii("] : memref<?xf64>\n")
+                        let r = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(if isSub then " = arith.subf " else " = arith.addf ")
+                        w.WriteSsa(va); w.WriteAscii(", "); w.WriteSsa(vb); w.WriteAscii(" : f64\n")
+                        r
+                    elif sA >= 0 then
+                        let ia = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(ia); w.WriteAscii(" = arith.constant "); w.WriteInt(sA); w.WriteAscii(" : index\n")
+                        let va = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(va); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(ia); w.WriteAscii("] : memref<?xf64>\n")
+                        va
+                    elif sB >= 0 then
+                        let ib = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(ib); w.WriteAscii(" = arith.constant "); w.WriteInt(sB); w.WriteAscii(" : index\n")
+                        let vb = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(vb); w.WriteAscii(" = memref.load "); w.WriteSsa(bS); w.WriteByte('['B); w.WriteSsa(ib); w.WriteAscii("] : memref<?xf64>\n")
+                        if isSub then
+                            let neg = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(neg); w.WriteAscii(" = arith.negf "); w.WriteSsa(vb); w.WriteAscii(" : f64\n")
+                            neg
+                        else vb
+                    else
+                        this.EmitZeroValue(indent, MlirValKind.F64)
+                let io = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(io); w.WriteAscii(" = arith.constant "); w.WriteInt(sOut); w.WriteAscii(" : index\n")
+                w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(v); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(io); w.WriteAscii("] : memref<?xf64>\n")
+        dst
+
+    /// Emit sparse compile-time Cayley-elaborated multivector product (`prodKind`: 0=gp, 1=outer, 2=inner, 3=regressive).
+    member private this.EmitPackedMvProduct(indent: int, algId: int, aS: int, betaA: uint64, bS: int, betaB: uint64, betaOut: uint64, prodKind: int) : int =
+        let outCount = PhgGradeMath.popcount64 betaOut
+        let dst = this.EmitPackedMvAlloc(indent, outCount)
+        if outCount = 0 || algId < 0 || algId >= rev.Grades.AlgebraCount then
+            let z = this.EmitZeroValue(indent, MlirValKind.F64)
+            let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+            w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<?xf64>\n")
+            dst
+        else
+            let alg = rev.Grades.Algebras.[algId]
+            let lim = alg.BladeCount
+            let full = lim - 1
+            // Preload packed operand slots once (zero redundant loads!)
+            let nA = PhgGradeMath.popcount64 betaA
+            let nB = PhgGradeMath.popcount64 betaB
+            let aLoaded = Array.create nA -1
+            let bLoaded = Array.create nB -1
+            for s = 0 to nA - 1 do
+                let idx = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(s); w.WriteAscii(" : index\n")
+                let lv = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                aLoaded.[s] <- lv
+            for s = 0 to nB - 1 do
+                let idx = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(s); w.WriteAscii(" : index\n")
+                let lv = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(bS); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                bLoaded.[s] <- lv
+            let outAcc = Array.create outCount -1
+            for ba = 0 to lim - 1 do
+                if ((betaA >>> ba) &&& 1UL) <> 0UL then
+                    let sA = PhgGradeMath.packedSlotOf betaA ba
+                    for bb = 0 to lim - 1 do
+                        if ((betaB >>> bb) &&& 1UL) <> 0UL then
+                            let sB = PhgGradeMath.packedSlotOf betaB bb
+                            let struct (admit, outBlade, sgn) =
+                                if prodKind = 3 then
+                                    let ca, cb = full ^^^ ba, full ^^^ bb
+                                    if (ca &&& cb) = 0 then
+                                        let sg = PhgGradeMath.cayleySign &alg ca cb
+                                        struct (sg <> 0, full ^^^ (ca ^^^ cb), sg)
+                                    else struct (false, 0, 0)
+                                else
+                                    let okRule =
+                                        if prodKind = 1 then (ba &&& bb) = 0
+                                        elif prodKind = 2 then let c = ba &&& bb in (c = ba || c = bb)
+                                        else true
+                                    if okRule then
+                                        let sg = PhgGradeMath.cayleySign &alg ba bb
+                                        struct (sg <> 0, ba ^^^ bb, sg)
+                                    else struct (false, 0, 0)
+                            if admit then
+                                let sOut = PhgGradeMath.packedSlotOf betaOut outBlade
+                                if sOut >= 0 && sOut < outCount then
+                                    let prod = this.FreshSsa()
+                                    w.WriteIndent(indent); w.WriteSsa(prod); w.WriteAscii(" = arith.mulf ")
+                                    w.WriteSsa(aLoaded.[sA]); w.WriteAscii(", "); w.WriteSsa(bLoaded.[sB]); w.WriteAscii(" : f64\n")
+                                    let term =
+                                        if sgn < 0 then
+                                            let ng = this.FreshSsa()
+                                            w.WriteIndent(indent); w.WriteSsa(ng); w.WriteAscii(" = arith.negf "); w.WriteSsa(prod); w.WriteAscii(" : f64\n")
+                                            ng
+                                        else prod
+                                    if outAcc.[sOut] < 0 then
+                                        outAcc.[sOut] <- term
+                                    else
+                                        let acc = this.FreshSsa()
+                                        w.WriteIndent(indent); w.WriteSsa(acc); w.WriteAscii(" = arith.addf ")
+                                        w.WriteSsa(outAcc.[sOut]); w.WriteAscii(", "); w.WriteSsa(term); w.WriteAscii(" : f64\n")
+                                        outAcc.[sOut] <- acc
+            for s = 0 to outCount - 1 do
+                let v = if outAcc.[s] >= 0 then outAcc.[s] else this.EmitZeroValue(indent, MlirValKind.F64)
+                let idx = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(s); w.WriteAscii(" : index\n")
+                w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(v); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+            dst
 
     member private _.ExtractBindingNameSpan(bG: int) : ReadOnlySpan<byte> =
         let f = int rev.NodeFile.[bG]
@@ -1438,6 +1595,38 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     elif spanEq os "length" then 93
                     elif spanEq os "get" || spanEq os "item" then 94
                     elif spanEq os "slice" then 95
+                    else 0
+                elif spanEq ms "View" then
+                    if spanEq os "ofArray" then 180
+                    elif spanEq os "asReadOnly" || spanEq os "asWriteOnly" || spanEq os "asReadWrite" then 181
+                    elif spanEq os "length" then 182
+                    elif spanEq os "get" || spanEq os "item" then 183
+                    elif spanEq os "set" then 184
+                    elif spanEq os "slice" then 185
+                    else 0
+                elif spanEq ms "Arena" then
+                    if spanEq os "fromArray" then 190
+                    elif spanEq os "alloc" then 191
+                    elif spanEq os "allocAligned" then 192
+                    elif spanEq os "remaining" then 193
+                    elif spanEq os "reset" then 194
+                    else 0
+                elif spanEq ms "Clifford" then
+                    if spanEq os "scalar" then 200
+                    elif spanEq os "basis" then 201
+                    elif spanEq os "add" then 202
+                    elif spanEq os "sub" then 203
+                    elif spanEq os "gp" then 204
+                    elif spanEq os "outer" then 205
+                    elif spanEq os "inner" then 206
+                    elif spanEq os "regressive" then 207
+                    elif spanEq os "rev" then 208
+                    elif spanEq os "involute" then 209
+                    elif spanEq os "dual" then 210
+                    elif spanEq os "scale" then 211
+                    elif spanEq os "grade" then 212
+                    elif spanEq os "coeff" then 213
+                    elif spanEq os "expectSupport" then 214
                     else 0
                 elif spanEq ms "Seq" then
                     if spanEq os "map" then 60
@@ -3167,6 +3356,258 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     struct (dst, vK)
                 else
                     struct (vS, vK)
+            // --- Phase 2: View<'T>, Arena<'T> & Packed Clifford Multivector Intrinsics (`180..214`) ---
+            elif (qualCall = 180 || qualCall = 181) && cnt = 1 then
+                // View.ofArray / View.asReadOnly / View.asWriteOnly / View.asReadWrite: zero-copy identity!
+                struct (ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase])
+            elif qualCall = 182 && cnt = 1 then // View.length v
+                let vS = ws.ArgSsaScratch.[argBase]
+                let vK = ws.ArgKindScratch.[argBase]
+                if vK >= MlirValKind.MemRefI8 then
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    let dimS = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(dimS); w.WriteAscii(" = memref.dim "); w.WriteSsa(vS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w vK; w.WriteByte('\n'B)
+                    let r = this.Coerce(indent, dimS, MlirValKind.Index, regKind)
+                    struct (r, regKind)
+                else
+                    let z = this.EmitZeroValue(indent, regKind)
+                    struct (z, regKind)
+            elif qualCall = 183 && cnt = 2 then // View.get / View.item v idx
+                let vS = ws.ArgSsaScratch.[argBase]
+                let vK = ws.ArgKindScratch.[argBase]
+                let idxG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let idxS = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev idxG)
+                this.EmitArrayRead(g, baseId + ws.ArgLocalScratch.[argBase], indent, vS, vK, idxS, nodeMlirK)
+            elif qualCall = 184 && cnt = 3 then // View.set v idx val
+                let vS = ws.ArgSsaScratch.[argBase]
+                let vK = ws.ArgKindScratch.[argBase]
+                let idxG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let valG = baseId + ws.ArgLocalScratch.[argBase + 2]
+                let idxS = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev idxG)
+                if vK >= MlirValKind.MemRefI8 then
+                    let elemK = elemKindOfMemRef vK
+                    let vc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], elemK, isUnsignedNode ts rev valG)
+                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(vc); w.WriteAscii(", "); w.WriteSsa(vS); w.WriteByte('['B); w.WriteSsa(idxS); w.WriteAscii("] : "); writeValKind w vK; w.WriteByte('\n'B)
+                let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                struct (u, MlirValKind.I32)
+            elif qualCall = 185 && cnt = 3 then // View.slice v start len -> zero-copy memref.subview
+                let vS = ws.ArgSsaScratch.[argBase]
+                let vK = ws.ArgKindScratch.[argBase]
+                let startIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                let lenIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
+                if vK >= MlirValKind.MemRefI8 then
+                    let elemK = elemKindOfMemRef vK
+                    let sv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(sv); w.WriteAscii(" = memref.subview "); w.WriteSsa(vS)
+                    w.WriteAscii("["); w.WriteSsa(startIdx); w.WriteAscii("]["); w.WriteSsa(lenIdx); w.WriteAscii("][1] : ")
+                    writeValKind w vK; w.WriteAscii(" to memref<?x"); writeValKind w elemK; w.WriteAscii(", strided<[1], offset: ?>>\n")
+                    let dst = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.cast "); w.WriteSsa(sv)
+                    w.WriteAscii(" : memref<?x"); writeValKind w elemK; w.WriteAscii(", strided<[1], offset: ?>> to "); writeValKind w vK; w.WriteByte('\n'B)
+                    struct (dst, vK)
+                else struct (vS, vK)
+            elif qualCall = 190 && cnt = 1 then // Arena.fromArray arr -> `{ base, cap, pos=0 }`
+                let arrS = ws.ArgSsaScratch.[argBase]
+                let arrK = ws.ArgKindScratch.[argBase]
+                let posSlot = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(posSlot); w.WriteAscii(" = memref.alloca() : memref<index>\n")
+                let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(c0); w.WriteAscii(", "); w.WriteSsa(posSlot); w.WriteAscii("[] : memref<index>\n")
+                arenaPosSsa.[g] <- posSlot
+                struct (arrS, arrK)
+            elif (qualCall = 191 && cnt = 2) || (qualCall = 192 && cnt = 3) then // Arena.alloc &a n / Arena.allocAligned &a n align
+                let arrS = ws.ArgSsaScratch.[argBase]
+                let arrK = ws.ArgKindScratch.[argBase]
+                let arArgG = baseId + ws.ArgLocalScratch.[argBase]
+                let posSlot = this.ResolveArenaPosSsa(arArgG)
+                let cntIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                if arrK >= MlirValKind.MemRefI8 && posSlot >= 0 then
+                    let elemK = elemKindOfMemRef arrK
+                    let curPos = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(curPos); w.WriteAscii(" = memref.load "); w.WriteSsa(posSlot); w.WriteAscii("[] : memref<index>\n")
+                    let startPos =
+                        if qualCall = 192 then
+                            let alIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
+                            let c1 = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
+                            let alM1 = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(alM1); w.WriteAscii(" = arith.subi "); w.WriteSsa(alIdx); w.WriteAscii(", "); w.WriteSsa(c1); w.WriteAscii(" : index\n")
+                            let pPlus = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(pPlus); w.WriteAscii(" = arith.addi "); w.WriteSsa(curPos); w.WriteAscii(", "); w.WriteSsa(alM1); w.WriteAscii(" : index\n")
+                            let q = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(q); w.WriteAscii(" = arith.divui "); w.WriteSsa(pPlus); w.WriteAscii(", "); w.WriteSsa(alIdx); w.WriteAscii(" : index\n")
+                            let aligned = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(aligned); w.WriteAscii(" = arith.muli "); w.WriteSsa(q); w.WriteAscii(", "); w.WriteSsa(alIdx); w.WriteAscii(" : index\n")
+                            aligned
+                        else curPos
+                    let nextPos = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(nextPos); w.WriteAscii(" = arith.addi "); w.WriteSsa(startPos); w.WriteAscii(", "); w.WriteSsa(cntIdx); w.WriteAscii(" : index\n")
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    let capIdx = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(capIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(arrS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w arrK; w.WriteByte('\n'B)
+                    let inBnd = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(inBnd); w.WriteAscii(" = arith.cmpi ule, "); w.WriteSsa(nextPos); w.WriteAscii(", "); w.WriteSsa(capIdx); w.WriteAscii(" : index\n")
+                    w.WriteIndent(indent); w.WriteAscii("cf.assert "); w.WriteSsa(inBnd); w.WriteAscii(", \"arena capacity exceeded\"\n")
+                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(nextPos); w.WriteAscii(", "); w.WriteSsa(posSlot); w.WriteAscii("[] : memref<index>\n")
+                    let sv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(sv); w.WriteAscii(" = memref.subview "); w.WriteSsa(arrS)
+                    w.WriteAscii("["); w.WriteSsa(startPos); w.WriteAscii("]["); w.WriteSsa(cntIdx); w.WriteAscii("][1] : ")
+                    writeValKind w arrK; w.WriteAscii(" to memref<?x"); writeValKind w elemK; w.WriteAscii(", strided<[1], offset: ?>>\n")
+                    let dst = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.cast "); w.WriteSsa(sv)
+                    w.WriteAscii(" : memref<?x"); writeValKind w elemK; w.WriteAscii(", strided<[1], offset: ?>> to "); writeValKind w arrK; w.WriteByte('\n'B)
+                    struct (dst, arrK)
+                else struct (arrS, arrK)
+            elif qualCall = 193 && cnt = 1 then // Arena.remaining a -> int
+                let arrS = ws.ArgSsaScratch.[argBase]
+                let arrK = ws.ArgKindScratch.[argBase]
+                let posSlot = this.ResolveArenaPosSsa(baseId + ws.ArgLocalScratch.[argBase])
+                if arrK >= MlirValKind.MemRefI8 && posSlot >= 0 then
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    let capIdx = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(capIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(arrS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w arrK; w.WriteByte('\n'B)
+                    let curPos = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(curPos); w.WriteAscii(" = memref.load "); w.WriteSsa(posSlot); w.WriteAscii("[] : memref<index>\n")
+                    let rem = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(rem); w.WriteAscii(" = arith.subi "); w.WriteSsa(capIdx); w.WriteAscii(", "); w.WriteSsa(curPos); w.WriteAscii(" : index\n")
+                    let r = this.Coerce(indent, rem, MlirValKind.Index, regKind)
+                    struct (r, regKind)
+                else
+                    let z = this.EmitZeroValue(indent, regKind)
+                    struct (z, regKind)
+            elif qualCall = 194 && cnt = 1 then // Arena.reset &a -> unit
+                let posSlot = this.ResolveArenaPosSsa(baseId + ws.ArgLocalScratch.[argBase])
+                if posSlot >= 0 then
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(c0); w.WriteAscii(", "); w.WriteSsa(posSlot); w.WriteAscii("[] : memref<index>\n")
+                let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                struct (u, MlirValKind.I32)
+            elif (qualCall = 200 && cnt = 1) || (qualCall = 201 && cnt = 2) then // Clifford.scalar / Clifford.basis -> packed 1-slot memref<?xf64>
+                let valIdx = if qualCall = 200 then argBase else argBase + 1
+                let fv = this.Coerce(indent, ws.ArgSsaScratch.[valIdx], ws.ArgKindScratch.[valIdx], MlirValKind.F64)
+                let dst = this.EmitPackedMvAlloc(indent, 1)
+                let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(fv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<?xf64>\n")
+                struct (dst, MlirValKind.MemRefF64)
+            elif (qualCall = 202 || qualCall = 203) && cnt = 2 then // Clifford.add / Clifford.sub
+                let aG = baseId + ws.ArgLocalScratch.[argBase]
+                let bG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let betaB = if bG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[bG] else 1UL
+                let betaO = if g < rev.Grades.NodeCount && rev.Grades.NodeHasSupport.[g] <> 0uy then rev.Grades.NodeSupport.[g] else (betaA ||| betaB)
+                let dst = this.EmitPackedMvAddSub(indent, ws.ArgSsaScratch.[argBase], betaA, ws.ArgSsaScratch.[argBase + 1], betaB, betaO, (qualCall = 203))
+                struct (dst, MlirValKind.MemRefF64)
+            elif (qualCall >= 204 && qualCall <= 207) && cnt = 2 then // Clifford.gp / outer / inner / regressive
+                let aG = baseId + ws.ArgLocalScratch.[argBase]
+                let bG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let algId = if g < rev.Grades.NodeCount then int rev.Grades.NodeAlgId.[g] else 0
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let betaB = if bG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[bG] else 1UL
+                let betaO = if g < rev.Grades.NodeCount && rev.Grades.NodeHasSupport.[g] <> 0uy then rev.Grades.NodeSupport.[g] else 0UL
+                let dst = this.EmitPackedMvProduct(indent, algId, ws.ArgSsaScratch.[argBase], betaA, ws.ArgSsaScratch.[argBase + 1], betaB, betaO, qualCall - 204)
+                struct (dst, MlirValKind.MemRefF64)
+            elif (qualCall = 208 || qualCall = 209) && cnt = 1 then // Clifford.rev / Clifford.involute
+                let aG = baseId + ws.ArgLocalScratch.[argBase]
+                let aS = ws.ArgSsaScratch.[argBase]
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let nA = PhgGradeMath.popcount64 betaA
+                let dst = this.EmitPackedMvAlloc(indent, nA)
+                for blade = 0 to 63 do
+                    if ((betaA >>> blade) &&& 1UL) <> 0UL then
+                        let sl = PhgGradeMath.packedSlotOf betaA blade
+                        let gr = PhgGradeMath.popcount32 (uint32 blade)
+                        let neg = if qualCall = 208 then ((gr * (gr - 1) / 2) &&& 1) <> 0 else (gr &&& 1) <> 0
+                        let idx = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(sl); w.WriteAscii(" : index\n")
+                        let lv = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                        let rv =
+                            if neg then
+                                let ng = this.FreshSsa()
+                                w.WriteIndent(indent); w.WriteSsa(ng); w.WriteAscii(" = arith.negf "); w.WriteSsa(lv); w.WriteAscii(" : f64\n")
+                                ng
+                            else lv
+                        w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(rv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                struct (dst, MlirValKind.MemRefF64)
+            elif qualCall = 210 && cnt = 1 then // Clifford.dual
+                let aG = baseId + ws.ArgLocalScratch.[argBase]
+                let aS = ws.ArgSsaScratch.[argBase]
+                let algId = if aG < rev.Grades.NodeCount then int rev.Grades.NodeAlgId.[aG] else 0
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let betaO = if g < rev.Grades.NodeCount then rev.Grades.NodeSupport.[g] else betaA
+                let full = if algId >= 0 && algId < rev.Grades.AlgebraCount then rev.Grades.Algebras.[algId].BladeCount - 1 else 7
+                let dst = this.EmitPackedMvAlloc(indent, PhgGradeMath.popcount64 betaO)
+                for blade = 0 to full do
+                    if ((betaA >>> blade) &&& 1UL) <> 0UL then
+                        let sA = PhgGradeMath.packedSlotOf betaA blade
+                        let sO = PhgGradeMath.packedSlotOf betaO (full ^^^ blade)
+                        if sO >= 0 then
+                            let ia = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(ia); w.WriteAscii(" = arith.constant "); w.WriteInt(sA); w.WriteAscii(" : index\n")
+                            let lv = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(ia); w.WriteAscii("] : memref<?xf64>\n")
+                            let io = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(io); w.WriteAscii(" = arith.constant "); w.WriteInt(sO); w.WriteAscii(" : index\n")
+                            w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(lv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(io); w.WriteAscii("] : memref<?xf64>\n")
+                struct (dst, MlirValKind.MemRefF64)
+            elif qualCall = 211 && cnt = 2 then // Clifford.scale s a
+                let sc = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.F64)
+                let aG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let aS = ws.ArgSsaScratch.[argBase + 1]
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let nA = PhgGradeMath.popcount64 betaA
+                let dst = this.EmitPackedMvAlloc(indent, nA)
+                for s = 0 to nA - 1 do
+                    let idx = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(s); w.WriteAscii(" : index\n")
+                    let lv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                    let mv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(mv); w.WriteAscii(" = arith.mulf "); w.WriteSsa(sc); w.WriteAscii(", "); w.WriteSsa(lv); w.WriteAscii(" : f64\n")
+                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(mv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                struct (dst, MlirValKind.MemRefF64)
+            elif qualCall = 212 && cnt = 2 then // Clifford.grade k a -> packed projection
+                let aG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let aS = ws.ArgSsaScratch.[argBase + 1]
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 1UL
+                let betaO = if g < rev.Grades.NodeCount then rev.Grades.NodeSupport.[g] else 0UL
+                let outN = PhgGradeMath.popcount64 betaO
+                let dst = this.EmitPackedMvAlloc(indent, outN)
+                if outN = 0 then
+                    let z = this.EmitZeroValue(indent, MlirValKind.F64)
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<?xf64>\n")
+                else
+                    for blade = 0 to 63 do
+                        if ((betaO >>> blade) &&& 1UL) <> 0UL then
+                            let sA = PhgGradeMath.packedSlotOf betaA blade
+                            let sO = PhgGradeMath.packedSlotOf betaO blade
+                            let ia = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(ia); w.WriteAscii(" = arith.constant "); w.WriteInt(sA); w.WriteAscii(" : index\n")
+                            let lv = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(ia); w.WriteAscii("] : memref<?xf64>\n")
+                            let io = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(io); w.WriteAscii(" = arith.constant "); w.WriteInt(sO); w.WriteAscii(" : index\n")
+                            w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(lv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(io); w.WriteAscii("] : memref<?xf64>\n")
+                struct (dst, MlirValKind.MemRefF64)
+            elif qualCall = 213 && cnt = 2 then // Clifford.coeff blade a -> f64 (0.0 at compile time if blade not in beta!)
+                let bladeG = baseId + ws.ArgLocalScratch.[argBase]
+                let aG = baseId + ws.ArgLocalScratch.[argBase + 1]
+                let aS = ws.ArgSsaScratch.[argBase + 1]
+                let betaA = if aG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[aG] else 0UL
+                let bladeIdx = if bladeG < sn && Bitset.test rev.RangeValid bladeG then int rev.RangeMin.[bladeG] else -1
+                let slot = PhgGradeMath.packedSlotOf betaA bladeIdx
+                if slot >= 0 then
+                    let idx = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(idx); w.WriteAscii(" = arith.constant "); w.WriteInt(slot); w.WriteAscii(" : index\n")
+                    let lv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(lv); w.WriteAscii(" = memref.load "); w.WriteSsa(aS); w.WriteByte('['B); w.WriteSsa(idx); w.WriteAscii("] : memref<?xf64>\n")
+                    struct (lv, MlirValKind.F64)
+                else
+                    let z = this.EmitZeroValue(indent, MlirValKind.F64)
+                    struct (z, MlirValKind.F64)
+            elif qualCall = 214 && cnt = 2 then // Clifford.expectSupport mask a -> zero-cost pass-through
+                struct (ws.ArgSsaScratch.[argBase + 1], MlirValKind.MemRefF64)
             // --- Self-Hosting Substrate Intrinsics (`160..178`: Bits.*, String.*, Array.sub) ---
             elif qualCall = 160 && cnt = 1 then // Bits.float32ToInt32Bits : float -> int (f64 -> f32 -> bitcast i32 -> extui i64)
                 let f32v = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.F32)
@@ -5407,8 +5848,28 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 if n.Left >= 0 && n.Right >= 0 && n.Left < a.NodeCount && n.Right < a.NodeCount then
                     let tag = rev.IntrinsicTag.[g]
                     let opId = PhgIntrinsicTag.opOf tag
+                    // Packed Geometric Algebra infix operators (`+`, `-`, `*`, `^`, `spec/grade-discipline.md` §5.3)
+                    let isCaretOp = n.Token >= 0 && n.Token < a.TokenCount && a.Tokens.[n.Token].Kind = TokKind.Caret
+                    if rev.Grades.AlgebraCount > 0 && g < rev.Grades.NodeCount && rev.Grades.NodeHasSupport.[g] <> 0uy &&
+                       (opId = PhgIntrinsicOp.Add || opId = PhgIntrinsicOp.Sub || opId = PhgIntrinsicOp.Mul || isCaretOp) then
+                        let lG = baseId + n.Left
+                        let rG = baseId + n.Right
+                        let struct (lS, _) = this.EmitExpr(lG, indent, depth + 1)
+                        let struct (rS, _) = this.EmitExpr(rG, indent, depth + 1)
+                        let betaL = if lG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[lG] else 1UL
+                        let betaR = if rG < rev.Grades.NodeCount then rev.Grades.NodeSupport.[rG] else 1UL
+                        let betaO = rev.Grades.NodeSupport.[g]
+                        let algId = int rev.Grades.NodeAlgId.[g]
+                        let dst =
+                            if opId = PhgIntrinsicOp.Add || opId = PhgIntrinsicOp.Sub then
+                                this.EmitPackedMvAddSub(indent, lS, betaL, rS, betaR, betaO, (opId = PhgIntrinsicOp.Sub))
+                            elif opId = PhgIntrinsicOp.Mul then
+                                this.EmitPackedMvProduct(indent, algId, lS, betaL, rS, betaR, betaO, 0)
+                            else
+                                this.EmitPackedMvProduct(indent, algId, lS, betaL, rS, betaR, betaO, 1)
+                        struct (dst, MlirValKind.MemRefF64)
                     // Short-circuit `&&` and `||` via `scf.if` per Clef `expressions.md` (NEVER evaluate RHS eagerly!)
-                    if opId = PhgIntrinsicOp.LogAnd || opId = PhgIntrinsicOp.LogOr then
+                    elif opId = PhgIntrinsicOp.LogAnd || opId = PhgIntrinsicOp.LogOr then
                         let struct (lS, lK) = this.EmitExpr(baseId + n.Left, indent, depth + 1)
                         let lc = this.Coerce(indent, lS, lK, MlirValKind.I1)
                         let dst = this.FreshSsa()
@@ -5658,6 +6119,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                     else struct (rawRhsS, rawRhsK)
                                 let capturedRetK = lastEmittedRetKind
                                 lastEmittedRetKind <- 255uy
+                                let rhsPos = this.ResolveArenaPosSsa(baseId + rhsLocal)
+                                if rhsPos >= 0 then
+                                    arenaPosSsa.[bG] <- rhsPos
+                                    if headPat >= 0 && headPat < a.NodeCount then arenaPosSsa.[baseId + headPat] <- rhsPos
                                 if capturedRetK <> 255uy then
                                     ws.DefRetKindOverride.[bG] <- capturedRetK
                                     this.BindPatternRetKindOverride(f, headPat, capturedRetK)
@@ -6484,6 +6949,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             w.WriteByte('['B); w.WriteSsa(iIdx); w.WriteAscii("] : "); writeValKind w arrK; w.WriteByte('\n'B)
                 let u = this.EmitZeroValue(indent, MlirValKind.I32)
                 struct (u, MlirValKind.I32)
+
+            | NodeKind.ExprAddressOf ->
+                if n.Left >= 0 && n.Left < a.NodeCount then
+                    this.EmitExpr(baseId + n.Left, indent, depth + 1)
+                else
+                    let s = this.EmitZeroValue(indent, nodeMlirK)
+                    struct (s, nodeMlirK)
 
             | NodeKind.ExprTypeApp ->
                 if n.Right >= 1 then this.EmitExpr(baseId + a.Extra.[n.Left], indent, depth + 1)
