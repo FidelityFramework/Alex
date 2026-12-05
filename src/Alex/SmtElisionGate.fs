@@ -15,8 +15,19 @@ type SmtElisionStats =
       CounterexamplesSat: int
       Unknown: int }
 
+/// Front-end Option A `sat` counterexample witness recorded when a decidably modeled obligation
+/// yields `sat` (`ObligationElisionSoundness.modeled_sat_traps_frontend`, `CCS8350`).
+[<Struct>]
+type SmtSatTrap =
+    { ObligationIndex: int
+      SiteNodeId: int
+      Kind: byte
+      LoBound: int64
+      HiBound: int64
+      AuxBits: int }
+
 /// Bitset masks of obligations & syntax sites proven `unsat` (safe to elide runtime `cf.assert`)
-/// by `cvc5-1.3.0`, grounded by `PhgInvariants.smt_elision_sound`.
+/// by `cvc5-1.3.0`, grounded by `ObligationElisionSoundness` (`ActElideGuard` / `ActTrapFrontend` / `ActRetainGuard`).
 /// Per-kind masks prevent site-mask aliasing when a single syntax node carries multiple obligations.
 [<Struct>]
 type SmtElisionResult =
@@ -25,7 +36,12 @@ type SmtElisionResult =
       DivisorSiteMask: uint64[]
       ArrayBoundsSiteMask: uint64[]
       RangeSiteMask: uint64[]
+      BitwiseSiteMask: uint64[]
+      RealRangeSiteMask: uint64[]
+      SatTraps: SmtSatTrap[]
       Stats: SmtElisionStats }
+
+    member this.HasFrontendSatTraps = this.SatTraps.Length > 0
 
     static member Empty =
         { DischargedObligationMask = Array.empty
@@ -33,7 +49,27 @@ type SmtElisionResult =
           DivisorSiteMask = Array.empty
           ArrayBoundsSiteMask = Array.empty
           RangeSiteMask = Array.empty
+          BitwiseSiteMask = Array.empty
+          RealRangeSiteMask = Array.empty
+          SatTraps = Array.empty
           Stats = { Submitted = 0; ProvedUnsat = 0; CounterexamplesSat = 0; Unknown = 0 } }
+
+/// Format Option A `CCS8350` front-end trap diagnostics for every decidably modeled `sat` obligation.
+let formatFrontendSatTraps (traps: SmtSatTrap[]) : string =
+    let lines =
+        traps
+        |> Array.map (fun t ->
+            $"CCS8350: Front-end obligation counterexample (sat) at site #{t.SiteNodeId} ({PhgObligationKind.name t.Kind}, range=[{t.LoBound}, {t.HiBound}], aux={t.AuxBits}) — establish a guard or refinement before lowering.")
+    System.String.Join("\n", lines)
+
+/// Option A strict front-end gate (`obligation-elision-and-bootstrap.md` §1.3):
+/// rejects compilation before backend lowering whenever any decidably modeled obligation returned `sat`.
+/// Only `unknown` / unmodeled obligations retain runtime `cf.assert`.
+let enforceFrontendSatTrap (elision: SmtElisionResult) : Result<SmtElisionResult, string> =
+    if elision.SatTraps.Length > 0 then
+        Error (formatFrontendSatTraps elision.SatTraps)
+    else
+        Ok elision
 
 /// Returns true iff the obligation kind has a sound, non-vacuous SMT-LIB2 encoding in `PhgSmtEmitter`.
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
@@ -60,6 +96,8 @@ let isSiteKindSmtDischarged (elision: inref<SmtElisionResult>) (siteNodeId: int)
             | PhgObligationKind.DivisorNonZero   -> elision.DivisorSiteMask
             | PhgObligationKind.ArrayIndexBounds -> elision.ArrayBoundsSiteMask
             | PhgObligationKind.RangeBounds      -> elision.RangeSiteMask
+            | PhgObligationKind.BitwiseBounds    -> elision.BitwiseSiteMask
+            | PhgObligationKind.RealRangeBounds  -> elision.RealRangeSiteMask
             | _                                  -> elision.DischargedSiteMask
         if m.Length > 0 then (siteNodeId >>> 6) < m.Length && Bitset.test m siteNodeId
         else
@@ -115,6 +153,9 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
             let divMask = Array.zeroCreate<uint64> words
             let arrMask = Array.zeroCreate<uint64> words
             let rngMask = Array.zeroCreate<uint64> words
+            let bitMask = Array.zeroCreate<uint64> words
+            let realMask = Array.zeroCreate<uint64> words
+            let satTraps = ResizeArray<SmtSatTrap>()
             let mutable unsatCnt, satCnt, unkCnt = 0, 0, unmodeledPending
             for k = 0 to modeledIndices.Count - 1 do
                 let slot = modeledToSlot.[k]
@@ -132,10 +173,19 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
                         | PhgObligationKind.DivisorNonZero   -> Bitset.set divMask ob.SiteNodeId
                         | PhgObligationKind.ArrayIndexBounds -> Bitset.set arrMask ob.SiteNodeId
                         | PhgObligationKind.RangeBounds      -> Bitset.set rngMask ob.SiteNodeId
+                        | PhgObligationKind.BitwiseBounds    -> Bitset.set bitMask ob.SiteNodeId
+                        | PhgObligationKind.RealRangeBounds  -> Bitset.set realMask ob.SiteNodeId
                         | _ -> ()
                 | "sat" ->
                     satCnt <- satCnt + 1
                     obs.SetStatus(obIdx, PhgObligationStatus.Violated)
+                    satTraps.Add(
+                        { ObligationIndex = obIdx
+                          SiteNodeId = ob.SiteNodeId
+                          Kind = ob.Kind
+                          LoBound = ob.LoBound
+                          HiBound = ob.HiBound
+                          AuxBits = ob.AuxBits })
                 | _ ->
                     unkCnt <- unkCnt + 1
             Ok { DischargedObligationMask = obMask
@@ -143,6 +193,9 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
                  DivisorSiteMask = divMask
                  ArrayBoundsSiteMask = arrMask
                  RangeSiteMask = rngMask
+                 BitwiseSiteMask = bitMask
+                 RealRangeSiteMask = realMask
+                 SatTraps = satTraps.ToArray()
                  Stats =
                      { Submitted = uniqueIndices.Count
                        ProvedUnsat = unsatCnt
