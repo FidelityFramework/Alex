@@ -18,6 +18,7 @@ type AbiTypeKind =
     | Void
     | Named of namedType: string
     | Entry of entryContract: string
+    | StructByValue of structId: int * totalBytes: int
 
 /// Parameter crossing convention read structurally from `BAREWire.Descriptors.PassBy`.
 [<Struct>]

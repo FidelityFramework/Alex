@@ -386,7 +386,7 @@ module NativeToolchainRunner =
     /// Exact Composer MLIR 22.1.8 portable-to-LLVM lowering pass pipeline.
     let buildMlirPassPipeline (pointerBits: int) : string =
         let idx = if pointerBits = 32 then 32 else 64
-        $"--pass-pipeline=\"builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-scf-to-cf,convert-cf-to-llvm,convert-index-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)\""
+        $"--pass-pipeline=\"builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm,convert-index-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)\""
 
     /// Run `mlir-opt` with the full portable-to-LLVM pass pipeline (verifies dialect legality + lowering).
     let verifyAndLowerMlir (tools: NativeTools) (mlirBytes: byte[]) (pointerBits: int) : Result<byte[], string> =
@@ -477,7 +477,7 @@ module NativeToolchainRunner =
         | Some res -> res
         | None ->
             let pipelineArg =
-                $"--pass-pipeline=builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-scf-to-cf,convert-cf-to-llvm{{index-bitwidth={idx}}},convert-index-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)"
+                $"--pass-pipeline=builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{{index-bitwidth={idx}}},convert-index-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)"
             lowerMlirToLlvmIrOverlapped tools mlirBytes pipelineArg
 
     let private stdoutDecl64 = "declare i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"

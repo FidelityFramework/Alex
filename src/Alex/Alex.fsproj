@@ -17,6 +17,7 @@
     <Compile Include="FarscapeDescriptors.fs" />
     <Compile Include="NativeToolchainRunner.fs" />
     <Compile Include="SmtElisionGate.fs" />
+    <Compile Include="RanvierMlirLowering.fs" />
     <Compile Include="PhgMlirEmitter.fs" />
   </ItemGroup>
 </Project>
