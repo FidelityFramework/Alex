@@ -65,20 +65,46 @@ let isSiteKindSmtDischarged (elision: inref<SmtElisionResult>) (siteNodeId: int)
             let fallback = elision.DischargedSiteMask
             (siteNodeId >>> 6) < fallback.Length && Bitset.test fallback siteNodeId
 
-/// Batch-verify all `PendingSolver` obligations in `rev.Obligations` via a single `cvc5-1.3.0`
-/// invocation over `PhgSmtEmitter.emitObligationsSmt2`, returning the exact per-kind bitsets
-/// of proven-safe sites eligible for runtime `cf.assert` guard elision.
+/// Batch-verify all modeled `PendingSolver` obligations in `rev.Obligations` via a single `cvc5-1.3.0`
+/// invocation over deduplicated `PhgSmtEmitter.emitSubsetSmt2Bytes`, short-circuiting unmodeled kinds
+/// (`MatchExhaustive`, unmodeled `RegionLifetime`) without spawning unnecessary `cvc5` round-trips
+/// while preserving exact 1-to-1 obligation & site bitset indexing.
 let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
     let obs = rev.Obligations
     let sn = rev.SyntaxNodeCount
-    let pendingIndices = ResizeArray<int>()
+    let modeledIndices = ResizeArray<int>()
+    let mutable unmodeledPending = 0
     for i = 0 to obs.Count - 1 do
-        if obs.Items.[i].Status = PhgObligationStatus.PendingSolver then
-            pendingIndices.Add(i)
-    if pendingIndices.Count = 0 then
-        Ok SmtElisionResult.Empty
+        let ob = obs.Items.[i]
+        if ob.Status = PhgObligationStatus.PendingSolver then
+            if isDecidableModeledObligation ob.Kind then
+                modeledIndices.Add(i)
+            else
+                unmodeledPending <- unmodeledPending + 1
+    if modeledIndices.Count = 0 then
+        if unmodeledPending = 0 then
+            Ok SmtElisionResult.Empty
+        else
+            Ok { SmtElisionResult.Empty with
+                   Stats = { Submitted = 0; ProvedUnsat = 0; CounterexamplesSat = 0; Unknown = unmodeledPending } }
     else
-        let smtBytes = emitObligationsSmt2 rev false
+        // Deduplicate identical `(Kind, LoBound, HiBound, AuxBits)` SMT premises so large projects
+        // only ask `cvc5` once per distinct premise shape and fan out verdicts 1-to-1!
+        let uniqueKeyToSlot = System.Collections.Generic.Dictionary<struct (byte * int64 * int64 * int), int>()
+        let uniqueIndices = ResizeArray<int>()
+        let modeledToSlot = Array.zeroCreate<int> modeledIndices.Count
+        for k = 0 to modeledIndices.Count - 1 do
+            let obIdx = modeledIndices.[k]
+            let ob = obs.Items.[obIdx]
+            let key = struct (ob.Kind, ob.LoBound, ob.HiBound, ob.AuxBits)
+            let mutable slot = 0
+            if not (uniqueKeyToSlot.TryGetValue(key, &slot)) then
+                slot <- uniqueIndices.Count
+                uniqueKeyToSlot.[key] <- slot
+                uniqueIndices.Add(obIdx)
+            modeledToSlot.[k] <- slot
+
+        let smtBytes = PhgSmtEmitter.emitSubsetSmt2Bytes obs (uniqueIndices.ToArray())
         match verifySmtWithCvc5 smtBytes with
         | Error e -> Error e
         | Ok verdicts ->
@@ -88,13 +114,14 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
             let divMask = Array.zeroCreate<uint64> words
             let arrMask = Array.zeroCreate<uint64> words
             let rngMask = Array.zeroCreate<uint64> words
-            let mutable unsatCnt, satCnt, unkCnt = 0, 0, 0
-            let n = min pendingIndices.Count verdicts.Length
-            for k = 0 to n - 1 do
-                let obIdx = pendingIndices.[k]
+            let mutable unsatCnt, satCnt, unkCnt = 0, 0, unmodeledPending
+            for k = 0 to modeledIndices.Count - 1 do
+                let slot = modeledToSlot.[k]
+                let obIdx = modeledIndices.[k]
                 let ob = obs.Items.[obIdx]
-                match verdicts.[k] with
-                | "unsat" when isDecidableModeledObligation ob.Kind ->
+                let v = if slot < verdicts.Length then verdicts.[slot] else "unknown"
+                match v with
+                | "unsat" ->
                     unsatCnt <- unsatCnt + 1
                     obs.SetStatus(obIdx, PhgObligationStatus.DischargedBySolver)
                     Bitset.set obMask obIdx
@@ -107,8 +134,7 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
                         | _ -> ()
                 | "sat" ->
                     satCnt <- satCnt + 1
-                    if isDecidableModeledObligation ob.Kind then
-                        obs.SetStatus(obIdx, PhgObligationStatus.Violated)
+                    obs.SetStatus(obIdx, PhgObligationStatus.Violated)
                 | _ ->
                     unkCnt <- unkCnt + 1
             Ok { DischargedObligationMask = obMask
@@ -117,7 +143,7 @@ let runSmtElisionGate (rev: PhgRevision) : Result<SmtElisionResult, string> =
                  ArrayBoundsSiteMask = arrMask
                  RangeSiteMask = rngMask
                  Stats =
-                     { Submitted = pendingIndices.Count
+                     { Submitted = uniqueIndices.Count
                        ProvedUnsat = unsatCnt
                        CounterexamplesSat = satCnt
                        Unknown = unkCnt } }

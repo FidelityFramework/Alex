@@ -15,6 +15,7 @@ open Fidelity.PHG.Mlir.MlirByteWriter
 open Fidelity.PHG.Mlir.FarscapeDescriptors
 open Fidelity.PHG.Mlir.SmtElisionGate
 open Fidelity.PHG.Mlir.RanvierMlirLowering
+open Fidelity.PHG.Mlir.StorageAndCredMlirLowering
 
 /// Canonical portable MLIR SSA value kind (1 byte) guaranteeing exact MLIR 22.1.8 operand type matching.
 module MlirValKind =
@@ -537,6 +538,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let mutable usesAtomicFence = false
     let mutable usesSha1 = false
     let mutable usesBase64 = false
+    let mutable usesMbs = false
+    let mutable usesNss = false
+    let mutable usesCredAuth = false
+    let outlinedInvokeSigs = System.Collections.Generic.Dictionary<string, struct (byte[] * byte * bool)>(System.StringComparer.Ordinal)
+    let outlinedInvokeOrder = ResizeArray<string>()
+    let mutable emittingOutlinedInvoke = false
+    let needsDivGuardSites = System.Collections.Generic.HashSet<int>()
     let mutable inIncrComp = false
     let incrCompSet = System.Collections.Generic.HashSet<int>()
     let mutable usesSeqRuntime = false
@@ -608,6 +616,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         usesAtomicFence <- false
         usesSha1 <- false
         usesBase64 <- false
+        usesMbs <- false
+        usesNss <- false
+        usesCredAuth <- false
+        outlinedInvokeSigs.Clear()
+        outlinedInvokeOrder.Clear()
+        emittingOutlinedInvoke <- false
+        needsDivGuardSites.Clear()
         inIncrComp <- false
         incrCompSet.Clear()
         usesSeqRuntime <- false
@@ -1676,6 +1691,35 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     elif spanEq os "base64Encode" then 266
                     elif spanEq os "base64Decode" then 267
                     else 0
+                elif spanEq ms "Mmio" then
+                    if spanEq os "bind8" then 270
+                    elif spanEq os "bind16" then 271
+                    elif spanEq os "bind32" then 272
+                    else 0
+                elif spanEq ms "Mbs" then
+                    if spanEq os "create" then 275
+                    elif spanEq os "put" then 276
+                    elif spanEq os "get" then 277
+                    elif spanEq os "evict" then 278
+                    elif spanEq os "count" then 279
+                    else 0
+                elif spanEq ms "Nss" then
+                    if spanEq os "create" then 280
+                    elif spanEq os "append" then 281
+                    elif spanEq os "verify" then 282
+                    elif spanEq os "latest" then 283
+                    elif spanEq os "checkpoint" then 284
+                    elif spanEq os "count" then 285
+                    elif spanEq os "tamper" then 286
+                    else 0
+                elif spanEq ms "CredAuth" then
+                    if spanEq os "mintRoot" then 290
+                    elif spanEq os "attenuate" then 291
+                    elif spanEq os "verifyScope" then 292
+                    elif spanEq os "isValid" then 293
+                    elif spanEq os "scopeOf" then 294
+                    elif spanEq os "epochOf" then 295
+                    else 0
                 elif spanEq ms "FnPtr" then
                     if spanEq os "ofFunction" || spanEq os "ofExtern" then 57
                     elif spanEq os "fromSymbol" then 58
@@ -2238,6 +2282,33 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         this.EmitInvokeClosureImpl(indent, envSsa, argBase, argCnt, resK, true)
 
     member private this.EmitInvokeClosureImpl(indent: int, envSsa: int, argBase: int, argCnt: int, resK: byte, allowIntrinsics: bool) : struct (int * byte) =
+        // O(S + C) scaling optimization: when there are > 4 dispatchable closures/functions, outline the
+        // `scf.index_switch` into a single shared `@__phg_inv_<sig>` helper per unique signature instead
+        // of repeating all `closureCount` switch cases inline at every indirect call site!
+        if not emittingOutlinedInvoke && (closureCount + escapingTopFuncs.Count + localFnCount > 4) then
+            let sbKey = System.Text.StringBuilder(32)
+            sbKey.Append(if allowIntrinsics then 'i' else 'n') |> ignore
+            sbKey.Append(int resK) |> ignore
+            sbKey.Append('_') |> ignore
+            let argKinds = Array.zeroCreate<byte> argCnt
+            for j = 0 to argCnt - 1 do
+                let k = ws.ArgKindScratch.[argBase + j]
+                argKinds.[j] <- k
+                sbKey.Append('a') |> ignore
+                sbKey.Append(int k) |> ignore
+            let sigKey = sbKey.ToString()
+            if not (outlinedInvokeSigs.ContainsKey(sigKey)) then
+                outlinedInvokeSigs.[sigKey] <- struct (argKinds, resK, allowIntrinsics)
+                outlinedInvokeOrder.Add(sigKey)
+            let callS = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(callS); w.WriteAscii(" = func.call @__phg_inv_"); w.WriteAscii(sigKey)
+            w.WriteByte('('B); w.WriteSsa(envSsa)
+            for j = 0 to argCnt - 1 do w.WriteAscii(", "); w.WriteSsa(ws.ArgSsaScratch.[argBase + j])
+            w.WriteAscii(") : (memref<?xi8>")
+            for j = 0 to argCnt - 1 do w.WriteAscii(", "); writeValKind w argKinds.[j]
+            w.WriteAscii(") -> "); writeValKind w resK; w.WriteByte('\n'B)
+            struct (callS, resK)
+        else
         let tagIdx = this.LoadBytesPortable(indent, envSsa, 0, MlirValKind.Index)
         let resS = this.FreshSsa()
         w.WriteIndent(indent); w.WriteSsa(resS); w.WriteAscii(" = scf.index_switch "); w.WriteSsa(tagIdx); w.WriteAscii(" -> "); writeValKind w resK; w.WriteByte('\n'B)
@@ -3554,6 +3625,105 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let res = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(res); w.WriteAscii(" = func.call @__crypto_b64_decode("); w.WriteSsa(inS); w.WriteAscii(") : (memref<?xi8>) -> memref<?xi8>\n")
                 struct (res, MlirValKind.MemRefI8)
+            // --- Phase 4: Static MMIO bind (270..272), MBS (275..279), NSS (280..286), CredAuth (290..295) ---
+            elif (qualCall = 270 || qualCall = 271 || qualCall = 272) && cnt = 2 then // Mmio.bind8/16/32 grantName regName -> erased static physical address!
+                let resolvedAddr =
+                    match rev.Substrates.TryGetMmioEvidence(g) with
+                    | ValueSome ev -> int64 (ev.BaseAddress + uint64 ev.Offset)
+                    | ValueNone -> 0L
+                let res = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(res); w.WriteAscii(" = arith.constant "); w.WriteInt64(resolvedAddr); w.WriteAscii(" : i64\n")
+                struct (res, MlirValKind.I64)
+            elif qualCall >= 275 && qualCall <= 279 then // Mbs.*
+                usesMbs <- true
+                let a0 = if cnt >= 1 then this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a1 = if cnt >= 2 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                match qualCall with
+                | 275 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__mbs_create("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 276 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__mbs_put("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 277 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__mbs_get("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 278 ->
+                    w.WriteIndent(indent); w.WriteAscii("func.call @__mbs_evict("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(") : (i64, i64) -> ()\n")
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
+                | _ ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__mbs_count("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+            elif qualCall >= 280 && qualCall <= 286 then // Nss.*
+                usesNss <- true
+                let a0 = if cnt >= 1 then this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a1 = if cnt >= 2 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a2 = if cnt >= 3 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                match qualCall with
+                | 280 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_create("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 281 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_append("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(", "); w.WriteSsa(a2); w.WriteAscii(") : (i64, i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 282 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_verify("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 283 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_latest("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 284 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_checkpoint("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 285 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__nss_count("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | _ ->
+                    w.WriteIndent(indent); w.WriteAscii("func.call @__nss_tamper("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(", "); w.WriteSsa(a2); w.WriteAscii(") : (i64, i64, i64) -> ()\n")
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
+            elif qualCall >= 290 && qualCall <= 295 then // CredAuth.*
+                usesCredAuth <- true
+                let a0 = if cnt >= 1 then this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a1 = if cnt >= 2 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a2 = if cnt >= 3 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                let a3 = if cnt >= 4 then this.Coerce(indent, ws.ArgSsaScratch.[argBase + 3], ws.ArgKindScratch.[argBase + 3], MlirValKind.I64) else this.EmitZeroValue(indent, MlirValKind.I64)
+                match qualCall with
+                | 290 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_mint_root("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 291 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_attenuate("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(", "); w.WriteSsa(a2); w.WriteAscii(", "); w.WriteSsa(a3); w.WriteAscii(") : (i64, i64, i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 292 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_verify_scope("); w.WriteSsa(a0); w.WriteAscii(", "); w.WriteSsa(a1); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 293 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_is_valid("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 294 ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_scope_of("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | _ ->
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_epoch_of("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
             elif qualCall = 268 && cnt = 1 then // Bits.htons / Bits.ntohs (16-bit byte swap, portable arith)
                 let x64 = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64, true)
                 let c255 = this.FreshSsa()
@@ -6559,16 +6729,9 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                         | _ -> MlirValKind.I64
                             let lc = this.CoerceSigned(indent, lS, lK, opK, lUns)
                             let rc = this.CoerceSigned(indent, rS, rK, opK, rUns)
-                            // Emit `cf.assert` divisor guard ONLY if not statically discharged AND not SMT-discharged!
+                            // Emit `cf.assert` divisor guard ONLY if not statically discharged AND not SMT-discharged (O(1) precomputed set)!
                             if (opId = PhgIntrinsicOp.Div || opId = PhgIntrinsicOp.Rem) && isIntKind opK then
-                                let mutable needsDivGuard = false
-                                for oi = 0 to rev.Obligations.Count - 1 do
-                                    let ob = rev.Obligations.Items.[oi]
-                                    if ob.SiteNodeId = g && ob.Kind = PhgObligationKind.DivisorNonZero &&
-                                       not ob.IsDischarged &&
-                                       not (isSiteKindSmtDischarged &smtElision g PhgObligationKind.DivisorNonZero) then
-                                        needsDivGuard <- true
-                                if needsDivGuard then
+                                if needsDivGuardSites.Contains(g) then
                                     let z = this.EmitZeroValue(indent, opK)
                                     let nz = this.FreshSsa()
                                     w.WriteIndent(indent); w.WriteSsa(nz); w.WriteAscii(" = arith.cmpi ne, "); w.WriteSsa(rc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
@@ -8813,6 +8976,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let mutable reachableObCount = 0
             for oi = 0 to obCount - 1 do
                 let ob = rev.Obligations.Items.[oi]
+                if ob.Kind = PhgObligationKind.DivisorNonZero &&
+                   not ob.IsDischarged &&
+                   not (isSiteKindSmtDischarged &smtElision ob.SiteNodeId PhgObligationKind.DivisorNonZero) then
+                    needsDivGuardSites.Add(ob.SiteNodeId) |> ignore
                 if ob.SiteNodeId < 0 || (ob.SiteNodeId < rev.TotalNodeCount && Bitset.test rev.Reachable ob.SiteNodeId) then
                     reachableObCount <- reachableObCount + 1
             if reachableObCount > 0 then
@@ -12493,6 +12660,38 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             if usesViewFromRaw && externDeclSeen.Add("__phg_view_from_raw") then
                 w.WriteAscii("  func.func private @__phg_view_from_raw(index, i64) -> memref<?xi8>\n")
 
+            // Emit shared O(S + C) outlined closure dispatch helpers BEFORE `usesRefBoxing` so any
+            // boxing triggered inside `@__phg_inv_*` also emits `@__phg_handles`!
+            let mutable outlinedEmittedCount = 0
+            let emitPendingOutlinedInvokes () =
+                if outlinedEmittedCount < outlinedInvokeOrder.Count then
+                    emittingOutlinedInvoke <- true
+                    while outlinedEmittedCount < outlinedInvokeOrder.Count do
+                        let sigKey = outlinedInvokeOrder.[outlinedEmittedCount]
+                        outlinedEmittedCount <- outlinedEmittedCount + 1
+                        let struct (argKinds, resK, allowIntr) = outlinedInvokeSigs.[sigKey]
+                        let argCnt = argKinds.Length
+                        nextSsa <- 0
+                        let envParam = this.FreshSsa()
+                        let pSsas = Array.zeroCreate<int> argCnt
+                        for j = 0 to argCnt - 1 do pSsas.[j] <- this.FreshSsa()
+                        w.WriteAscii("  func.func private @__phg_inv_"); w.WriteAscii(sigKey); w.WriteByte('('B)
+                        w.WriteSsa(envParam); w.WriteAscii(": memref<?xi8>")
+                        for j = 0 to argCnt - 1 do
+                            w.WriteAscii(", "); w.WriteSsa(pSsas.[j]); w.WriteAscii(": "); writeValKind w argKinds.[j]
+                        w.WriteAscii(") -> "); writeValKind w resK; w.WriteAscii(" {\n")
+                        let cb = argTop
+                        ws.EnsureArgScratch(cb + argCnt + 1); argTop <- cb + argCnt
+                        for j = 0 to argCnt - 1 do
+                            ws.ArgSsaScratch.[cb + j] <- pSsas.[j]
+                            ws.ArgKindScratch.[cb + j] <- argKinds.[j]
+                        let struct (outS, _) = this.EmitInvokeClosureImpl(2, envParam, cb, argCnt, resK, allowIntr)
+                        argTop <- cb
+                        w.WriteAscii("    func.return "); w.WriteSsa(outS); w.WriteAscii(" : "); writeValKind w resK; w.WriteByte('\n'B)
+                        w.WriteAscii("  }\n")
+                    emittingOutlinedInvoke <- false
+            emitPendingOutlinedInvokes ()
+
             if usesSignals && (usesSignalClosures || usesSignalsExtended) then
                 usesRefBoxing <- true
             if usesRefBoxing then
@@ -13149,6 +13348,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteAscii("    func.return "); w.WriteSsa(finalRes1); w.WriteAscii(" : i64\n")
                     w.WriteAscii("  }\n")
                 emitRanvierPortableMlirEngine w usesSignalsExtended
+
+            // Drain any additional outlined invoke helpers queued by `@__sig_call_fn*`
+            emitPendingOutlinedInvokes ()
+
+            // Emit Phase 4 freestanding MBS / NSS / Credential Authority portable MLIR on demand!
+            if usesMbs || usesNss || usesCredAuth then
+                emitStorageAndCredPortableMlir w usesMbs usesNss usesCredAuth
 
             w.WriteAscii("}\n")
             MlirEmitStats(w.Length, emittedFns, strCount + mutGlobalCount, totalSsa, entryBindingG >= 0)
