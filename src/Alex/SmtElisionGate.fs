@@ -42,7 +42,8 @@ let isDecidableModeledObligation (kind: byte) : bool =
     | PhgObligationKind.DivisorNonZero
     | PhgObligationKind.RangeBounds
     | PhgObligationKind.ArrayIndexBounds
-    | PhgObligationKind.BitwiseBounds -> true
+    | PhgObligationKind.BitwiseBounds
+    | PhgObligationKind.RealRangeBounds -> true
     | _ -> false
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]

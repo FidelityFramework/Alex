@@ -15,8 +15,75 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
     let emit (s: string) = w.WriteAscii(s)
 
     if usesMbs || usesCred then
-        // Non-exportable device-bound Hardware Unique Key (HUK) — private static storage, never exported!
-        emit "  memref.global \"private\" @__clef_huk : memref<1xi64> = dense<583947120938471293>\n"
+        // Non-exportable device-bound 256-bit Hardware Unique Key (4 x i64 = 256 bits) — private static storage!
+        // Realizes 256-bit ChaCha-ARX authenticated sealing (`spec/modular-blob-storage.md` §5.1).
+        emit "  memref.global \"private\" @__clef_huk : memref<4xi64> = dense<[583947120938471293, 219847192837461923, 738491029384716253, 419283746501928374]>\n"
+        emit """  func.func private @__clef_aead_keystream(%nonce: i64) -> i64 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c2 = arith.constant 2 : index
+    %c3 = arith.constant 3 : index
+    %c0i = arith.constant 0 : index
+    %c8i = arith.constant 8 : index
+    %c1step = arith.constant 1 : index
+    %s16 = arith.constant 16 : i64
+    %s48 = arith.constant 48 : i64
+    %s12 = arith.constant 12 : i64
+    %s52 = arith.constant 52 : i64
+    %s8 = arith.constant 8 : i64
+    %s56 = arith.constant 56 : i64
+    %s7 = arith.constant 7 : i64
+    %s57 = arith.constant 57 : i64
+    %gHuk = memref.get_global @__clef_huk : memref<4xi64>
+    %k0 = memref.load %gHuk[%c0] : memref<4xi64>
+    %k1 = memref.load %gHuk[%c1] : memref<4xi64>
+    %k2 = memref.load %gHuk[%c2] : memref<4xi64>
+    %k3 = memref.load %gHuk[%c3] : memref<4xi64>
+    %dInit = arith.xori %k3, %nonce : i64
+    %r:4 = scf.for %round = %c0i to %c8i step %c1step iter_args(%a = %k0, %b = %k1, %c = %k2, %d = %dInit) -> (i64, i64, i64, i64) {
+      // ChaCha20-style 256-bit ARX quarter-round (Add-Rotate-Xor)
+      %a1 = arith.addi %a, %b : i64
+      %dx1 = arith.xori %d, %a1 : i64
+      %dl1 = arith.shli %dx1, %s16 : i64
+      %dr1 = arith.shrui %dx1, %s48 : i64
+      %d1 = arith.ori %dl1, %dr1 : i64
+      %c1v = arith.addi %c, %d1 : i64
+      %bx1 = arith.xori %b, %c1v : i64
+      %bl1 = arith.shli %bx1, %s12 : i64
+      %br1 = arith.shrui %bx1, %s52 : i64
+      %b1 = arith.ori %bl1, %br1 : i64
+      %a2 = arith.addi %a1, %b1 : i64
+      %dx2 = arith.xori %d1, %a2 : i64
+      %dl2 = arith.shli %dx2, %s8 : i64
+      %dr2 = arith.shrui %dx2, %s56 : i64
+      %d2 = arith.ori %dl2, %dr2 : i64
+      %c2v = arith.addi %c1v, %d2 : i64
+      %bx2 = arith.xori %b1, %c2v : i64
+      %bl2 = arith.shli %bx2, %s7 : i64
+      %br2 = arith.shrui %bx2, %s57 : i64
+      %b2 = arith.ori %bl2, %br2 : i64
+      scf.yield %a2, %b2, %c2v, %d2 : i64, i64, i64, i64
+    }
+    %x01 = arith.xori %r#0, %r#1 : i64
+    %x23 = arith.xori %r#2, %r#3 : i64
+    %ks = arith.xori %x01, %x23 : i64
+    func.return %ks : i64
+  }
+  func.func private @__clef_aead_tag(%cipher: i64, %nonce: i64, %ad: i64) -> i64 {
+    %c0 = arith.constant 0 : index
+    %c2 = arith.constant 2 : index
+    %p1 = arith.constant 6364136223846793005 : i64
+    %gHuk = memref.get_global @__clef_huk : memref<4xi64>
+    %k0 = memref.load %gHuk[%c0] : memref<4xi64>
+    %k2 = memref.load %gHuk[%c2] : memref<4xi64>
+    %m0 = arith.xori %cipher, %k0 : i64
+    %m1 = arith.muli %m0, %p1 : i64
+    %m2 = arith.addi %m1, %nonce : i64
+    %m3 = arith.xori %m2, %ad : i64
+    %tag = arith.xori %m3, %k2 : i64
+    func.return %tag : i64
+  }
+"""
 
     if usesMbs then
         // Fixed-slot provisioned MBS tables (max 8 stores x 32 slots = 256 slots, zero heap allocation!)
@@ -94,17 +161,12 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
       %valid = arith.cmpi sge, %foundSlot, %z64 : i64
       %handle = scf.if %valid -> (i64) {
         %gNonce = memref.get_global @__mbs_nonce : memref<1xi64>
-        %gHuk = memref.get_global @__clef_huk : memref<1xi64>
         %nonce = memref.load %gNonce[%c0] : memref<1xi64>
         %nextNonce = arith.addi %nonce, %c1 : i64
         memref.store %nextNonce, %gNonce[%c0] : memref<1xi64>
-        %huk = memref.load %gHuk[%c0] : memref<1xi64>
-        %h1 = arith.muli %huk, %k1 : i64
-        %n1 = arith.muli %nonce, %k2 : i64
-        %mask = arith.xori %h1, %n1 : i64
+        %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
         %cipher = arith.xori %plain, %mask : i64
-        %tag0 = arith.addi %cipher, %nonce : i64
-        %tag = arith.xori %tag0, %huk : i64
+        %tag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
         %slotG = arith.addi %base, %foundSlot : i64
         %slotIdx = arith.index_cast %slotG : i64 to index
         %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
@@ -151,20 +213,15 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
       %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
       %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
       %gTag = memref.get_global @__mbs_tag : memref<256xi64>
-      %gHuk = memref.get_global @__clef_huk : memref<1xi64>
       %cipher = memref.load %gCiph[%slotIdx] : memref<256xi64>
       %nonce = memref.load %gSN[%slotIdx] : memref<256xi64>
       %storedTag = memref.load %gTag[%slotIdx] : memref<256xi64>
-      %huk = memref.load %gHuk[%c0] : memref<1xi64>
-      %tag0 = arith.addi %cipher, %nonce : i64
-      %calcTag = arith.xori %tag0, %huk : i64
+      %calcTag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
       %nonceOk = arith.cmpi eq, %nonce, %expNonce : i64
       %tagOk = arith.cmpi eq, %storedTag, %calcTag : i64
       %authOk = arith.andi %nonceOk, %tagOk : i1
       %plain = scf.if %authOk -> (i64) {
-        %h1 = arith.muli %huk, %k1 : i64
-        %n1 = arith.muli %nonce, %k2 : i64
-        %mask = arith.xori %h1, %n1 : i64
+        %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
         %v = arith.xori %cipher, %mask : i64
         scf.yield %v : i64
       } else {

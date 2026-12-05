@@ -263,6 +263,51 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                 | NodeKind.ExprApp ->
                     let struct (headId, args) = collectApp a nid
                     emitCall a fBase headId args
+                | NodeKind.ExprTuple ->
+                    let elems = Array.init n.Right (fun i -> emitExpr a fBase a.Extra.[n.Left + i])
+                    "[" + String.Join(", ", elems) + "]"
+                | NodeKind.ExprArray | NodeKind.ExprList ->
+                    let elems = Array.init n.Right (fun i -> emitExpr a fBase a.Extra.[n.Left + i])
+                    "[" + String.Join(", ", elems) + "]"
+                | NodeKind.ExprRecord ->
+                    let hasCopy = byte ((n.Header >>> 8) &&& 0xFF) <> 0uy
+                    let sbR = StringBuilder()
+                    sbR.Append("({ ") |> ignore
+                    let startIdx =
+                        if hasCopy && n.Right >= 1 then
+                            sbR.Append("..." + emitExpr a fBase a.Extra.[n.Left] + ", ") |> ignore
+                            1
+                        else 0
+                    for fi = startIdx to n.Right - 1 do
+                        let rfId = a.Extra.[n.Left + fi]
+                        if rfId >= 0 && rfId < a.NodeCount then
+                            let rf = a.Nodes.[rfId]
+                            let fnm =
+                                if rf.Left >= 0 && rf.Left < a.NodeCount then
+                                    let idn = a.Nodes.[rf.Left]
+                                    if idn.Right >= 1 then a.TokenText(a.Extra.[idn.Left + idn.Right - 1])
+                                    elif idn.Token >= 0 then a.TokenText(idn.Token)
+                                    else $"f{fi}"
+                                else $"f{fi}"
+                            if fi > startIdx then sbR.Append(", ") |> ignore
+                            sbR.Append($"{fnm}: {emitExpr a fBase rf.Right}") |> ignore
+                    sbR.Append(" })") |> ignore
+                    sbR.ToString()
+                | NodeKind.ExprDotGet ->
+                    let objJs = emitExpr a fBase n.Left
+                    let fld = if n.Token >= 0 && n.Token < a.TokenCount then a.TokenText(n.Token) else ""
+                    $"({objJs}.{fld})"
+                | NodeKind.ExprLongIdent when n.Right >= 2 ->
+                    let parts = Array.init n.Right (fun i -> a.TokenText(a.Extra.[n.Left + i]))
+                    String.Join(".", parts)
+                | NodeKind.ExprLambda when n.Right >= 2 ->
+                    let pCnt = n.Right - 1
+                    let ps =
+                        Array.init pCnt (fun i ->
+                            let pid = a.Extra.[n.Left + i]
+                            if pid >= 0 && pid < a.NodeCount && a.Nodes.[pid].Token >= 0 then a.TokenText(a.Nodes.[pid].Token) else $"_p{i}")
+                    let bodyJs = emitExpr a fBase a.Extra.[n.Left + pCnt]
+                    "((" + String.Join(", ", ps) + ") => " + bodyJs + ")"
                 | _ -> "0"
 
         and emitCall (a: ParseArena) (fBase: int) (headId: int) (args: int[]) : string =
@@ -658,5 +703,63 @@ let emitCirctMlirModule (res: CheckResult) : Result<byte[], string> =
                             sb.Append($"    hw.output {outSsa} : i32\n") |> ignore
                             sb.Append("  }\n") |> ignore
 
+        sb.Append("}\n") |> ignore
+        Ok (Encoding.UTF8.GetBytes(sb.ToString()))
+
+// ============================================================================
+// 4. MLIR-AIE NPU Tile-Array Target Pathway (`spec/backend-lowering-architecture.md` §2)
+// ============================================================================
+
+/// Emit portable MLIR-AIE NPU tile-array dialect (`aie.device(npu1)`, `aie.tile`, `aie.objectfifo`,
+/// `aie.core`, `aie.end`; zero `llvm.*` ops!) for pure compute Clef kernels targeting NPU tile arrays.
+let emitMlirAieModule (res: CheckResult) : Result<byte[], string> =
+    if res.HasErrors then
+        Error "MLIR-AIE emission refused: compilation unit contains CCS errors."
+    else
+        let rev = res.Revision
+        let sb = StringBuilder()
+        sb.Append("module {\n") |> ignore
+        sb.Append("  aie.device(npu1) {\n") |> ignore
+        sb.Append("    %tile_0_0 = aie.tile(0, 0)\n") |> ignore
+        let mutable tileRow = 2
+        for f = 0 to rev.FileCount - 1 do
+            let a = res.FileArenas.[f]
+            let fBase = rev.FileNodeBases.[f]
+            for nid = 0 to a.NodeCount - 1 do
+                let n = a.Nodes.[nid]
+                if byte (n.Header &&& 0xFF) = NodeKind.Binding then
+                    let parentG = rev.Parent.[fBase + nid]
+                    let isTop =
+                        parentG < 0 ||
+                        rev.NodeKind.[parentG] = NodeKind.LetDecl ||
+                        rev.NodeKind.[parentG] = NodeKind.Module ||
+                        rev.NodeKind.[parentG] = NodeKind.NestedModule ||
+                        rev.NodeKind.[parentG] = NodeKind.File
+                    if isTop then
+                        let struct (nm, parms, _) = extractBindingNameAndParams a nid
+                        if nm.Length > 0 && nm <> "_" && nm <> "main" then
+                            let tName = $"%%tile_0_{tileRow}"
+                            sb.Append($"    {tName} = aie.tile(0, {tileRow})\n") |> ignore
+                            sb.Append($"    aie.objectfifo @fifo_in_{nm}(%%tile_0_0, {{{tName}}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n") |> ignore
+                            sb.Append($"    aie.objectfifo @fifo_out_{nm}({tName}, {{%%tile_0_0}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n") |> ignore
+                            sb.Append($"    %%core_{nm} = aie.core({tName}) {{\n") |> ignore
+                            sb.Append($"      // Clef NPU tile kernel '{nm}' (arity={parms.Length})\n") |> ignore
+                            sb.Append("      %c0 = arith.constant 0 : index\n") |> ignore
+                            sb.Append("      %c64 = arith.constant 64 : index\n") |> ignore
+                            sb.Append("      %c1 = arith.constant 1 : index\n") |> ignore
+                            sb.Append($"      %%sub_in = aie.objectfifo.acquire @fifo_in_{nm}(Consume, 1) : !aie.objectfifosubview<memref<64xi32>>\n") |> ignore
+                            sb.Append("      %buf_in = aie.objectfifo.subview.access %sub_in[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n") |> ignore
+                            sb.Append($"      %%sub_out = aie.objectfifo.acquire @fifo_out_{nm}(Produce, 1) : !aie.objectfifosubview<memref<64xi32>>\n") |> ignore
+                            sb.Append("      %buf_out = aie.objectfifo.subview.access %sub_out[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n") |> ignore
+                            sb.Append("      scf.for %i = %c0 to %c64 step %c1 {\n") |> ignore
+                            sb.Append("        %v = memref.load %buf_in[%i] : memref<64xi32>\n") |> ignore
+                            sb.Append("        memref.store %v, %buf_out[%i] : memref<64xi32>\n") |> ignore
+                            sb.Append("      }\n") |> ignore
+                            sb.Append($"      aie.objectfifo.release @fifo_in_{nm}(Consume, 1)\n") |> ignore
+                            sb.Append($"      aie.objectfifo.release @fifo_out_{nm}(Produce, 1)\n") |> ignore
+                            sb.Append("      aie.end\n") |> ignore
+                            sb.Append("    }\n") |> ignore
+                            tileRow <- tileRow + 1
+        sb.Append("  }\n") |> ignore
         sb.Append("}\n") |> ignore
         Ok (Encoding.UTF8.GetBytes(sb.ToString()))

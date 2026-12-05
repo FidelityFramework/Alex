@@ -18,6 +18,7 @@
     <Compile Include="NativeToolchainRunner.fs" />
     <Compile Include="SmtElisionGate.fs" />
     <Compile Include="RanvierMlirLowering.fs" />
+    <Compile Include="ObservableMlirLowering.fs" />
     <Compile Include="StorageAndCredMlirLowering.fs" />
     <Compile Include="NonLlvmEmitters.fs" />
     <Compile Include="PhgMlirEmitter.fs" />

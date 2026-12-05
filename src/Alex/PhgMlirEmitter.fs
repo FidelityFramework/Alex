@@ -15,6 +15,7 @@ open Fidelity.PHG.Mlir.MlirByteWriter
 open Fidelity.PHG.Mlir.FarscapeDescriptors
 open Fidelity.PHG.Mlir.SmtElisionGate
 open Fidelity.PHG.Mlir.RanvierMlirLowering
+open Fidelity.PHG.Mlir.ObservableMlirLowering
 open Fidelity.PHG.Mlir.StorageAndCredMlirLowering
 
 /// Canonical portable MLIR SSA value kind (1 byte) guaranteeing exact MLIR 22.1.8 operand type matching.
@@ -541,6 +542,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let mutable usesMbs = false
     let mutable usesNss = false
     let mutable usesCredAuth = false
+    let mutable usesObservable = false
     let outlinedInvokeSigs = System.Collections.Generic.Dictionary<string, struct (byte[] * byte * bool)>(System.StringComparer.Ordinal)
     let outlinedInvokeOrder = ResizeArray<string>()
     let mutable emittingOutlinedInvoke = false
@@ -619,6 +621,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         usesMbs <- false
         usesNss <- false
         usesCredAuth <- false
+        usesObservable <- false
         outlinedInvokeSigs.Clear()
         outlinedInvokeOrder.Clear()
         emittingOutlinedInvoke <- false
@@ -1720,6 +1723,19 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     elif spanEq os "scopeOf" then 294
                     elif spanEq os "epochOf" then 295
                     else 0
+                elif spanEq ms "Observable" then
+                    if spanEq os "create" then 300
+                    elif spanEq os "emit" then 301
+                    elif spanEq os "subscribe" then 302
+                    elif spanEq os "unsubscribe" then 303
+                    elif spanEq os "map" then 304
+                    elif spanEq os "filter" then 305
+                    elif spanEq os "distinctUntilChanged" then 306
+                    elif spanEq os "merge" then 307
+                    elif spanEq os "toIncremental" then 308
+                    else 0
+                elif spanEq ms "Subscription" then
+                    if spanEq os "dispose" then 303 else 0
                 elif spanEq ms "FnPtr" then
                     if spanEq os "ofFunction" || spanEq os "ofExtern" then 57
                     elif spanEq os "fromSymbol" then 58
@@ -3724,6 +3740,63 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let r = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__ca_epoch_of("); w.WriteSsa(a0); w.WriteAscii(") : (i64) -> i64\n")
                     struct (r, MlirValKind.I64)
+            // --- Phase 5: Push-based Observable<'T> & Incremental Fusion (300..308) ---
+            elif qualCall >= 300 && qualCall <= 308 then
+                usesObservable <- true; usesSignals <- true; usesSignalsExtended <- true
+                match qualCall with
+                | 300 -> // Observable.create ()
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_create() : () -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 301 when cnt >= 2 -> // Observable.emit obs v
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                    let vS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    w.WriteIndent(indent); w.WriteAscii("func.call @__obs_emit("); w.WriteSsa(oS); w.WriteAscii(", "); w.WriteSsa(vS); w.WriteAscii(") : (i64, i64) -> ()\n")
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
+                | 302 when cnt >= 2 -> // Observable.subscribe fn obs
+                    let fid = this.ResolveReactiveFnId(f, baseId, indent, argBase)
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_subscribe("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(oS); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 303 when cnt >= 1 -> // Observable.unsubscribe / Subscription.dispose sub
+                    let sS = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                    w.WriteIndent(indent); w.WriteAscii("func.call @__obs_unsubscribe("); w.WriteSsa(sS); w.WriteAscii(") : (i64) -> ()\n")
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
+                | 304 when cnt >= 2 -> // Observable.map fn obs
+                    let fid = this.ResolveReactiveFnId(f, baseId, indent, argBase)
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_map("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(oS); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 305 when cnt >= 2 -> // Observable.filter fn obs
+                    let fid = this.ResolveReactiveFnId(f, baseId, indent, argBase)
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_filter("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(oS); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 306 when cnt >= 1 -> // Observable.distinctUntilChanged obs
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_distinct("); w.WriteSsa(oS); w.WriteAscii(") : (i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 307 when cnt >= 2 -> // Observable.merge obsA obsB
+                    let oA = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                    let oB = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_merge("); w.WriteSsa(oA); w.WriteAscii(", "); w.WriteSsa(oB); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | 308 when cnt >= 2 -> // Observable.toIncremental initVal obs -> fused Ranvier signal/incremental handle!
+                    let initS = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                    let oS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                    let r = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__obs_to_incr("); w.WriteSsa(initS); w.WriteAscii(", "); w.WriteSsa(oS); w.WriteAscii(") : (i64, i64) -> i64\n")
+                    struct (r, MlirValKind.I64)
+                | _ ->
+                    let u = this.EmitZeroValue(indent, MlirValKind.I64)
+                    struct (u, MlirValKind.I64)
             elif qualCall = 268 && cnt = 1 then // Bits.htons / Bits.ntohs (16-bit byte swap, portable arith)
                 let x64 = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64, true)
                 let c255 = this.FreshSsa()
@@ -13351,6 +13424,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             // Drain any additional outlined invoke helpers queued by `@__sig_call_fn*`
             emitPendingOutlinedInvokes ()
+
+            // Emit Phase 5 push-based Observable<'T> portable MLIR runtime on demand!
+            if usesObservable then
+                emitObservablePortableMlir w
 
             // Emit Phase 4 freestanding MBS / NSS / Credential Authority portable MLIR on demand!
             if usesMbs || usesNss || usesCredAuth then
