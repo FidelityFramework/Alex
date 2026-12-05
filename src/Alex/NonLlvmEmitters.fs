@@ -169,7 +169,12 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                     "(" + emitExpr a fBase n.Left + ")"
                 | NodeKind.ExprPrefix ->
                     let op = if n.Token >= 0 && n.Token < a.TokenCount then a.TokenText(n.Token) else "-"
-                    "(" + op + emitExpr a fBase n.Left + ")"
+                    let jsOp =
+                        match op with
+                        | "~~~" -> "~"
+                        | "not" -> "!"
+                        | _ -> op
+                    "(" + jsOp + emitExpr a fBase n.Left + ")"
                 | NodeKind.ExprInfix ->
                     let op = if n.Token >= 0 && n.Token < a.TokenCount then a.TokenText(n.Token) else "+"
                     if op = "|>" then
@@ -179,6 +184,11 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                             match op with
                             | "=" -> "==="
                             | "<>" -> "!=="
+                            | "&&&" -> "&"
+                            | "|||" -> "|"
+                            | "^^^" -> "^"
+                            | "<<<" -> "<<"
+                            | ">>>" -> ">>"
                             | "/" -> "/"
                             | _ -> op
                         let lhs = emitExpr a fBase n.Left
@@ -196,42 +206,105 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                         let t = emitExpr a fBase a.Extra.[n.Left + 1]
                         $"({c} ? {t} : 0)"
                     else "0"
+                | NodeKind.ExprSeq ->
+                    let lJs = emitExpr a fBase n.Left
+                    let rJs = emitExpr a fBase n.Right
+                    $"((() => {{ {lJs}; return {rJs}; }})())"
+                | NodeKind.ExprSet | NodeKind.ExprLongIdentSet | NodeKind.ExprDotSet ->
+                    let lJs = emitExpr a fBase n.Left
+                    let rJs = emitExpr a fBase n.Right
+                    $"({lJs} = {rJs})"
+                | NodeKind.ExprFor when n.Right >= 4 ->
+                    let isDownto = byte ((n.Header >>> 8) &&& 0xFF) <> 0uy
+                    let ivTok = a.Extra.[n.Left]
+                    let ivName =
+                        if ivTok >= 0 && ivTok < a.TokenCount then a.TokenText(ivTok)
+                        else "_i"
+                    let loJs = emitExpr a fBase a.Extra.[n.Left + 1]
+                    let hiJs = emitExpr a fBase a.Extra.[n.Left + 2]
+                    let bodyJs = emitExpr a fBase a.Extra.[n.Left + 3]
+                    if isDownto then
+                        $"((() => {{ const __hi = {hiJs}; for (let {ivName} = {loJs}; {ivName} >= __hi; {ivName}--) {{ {bodyJs}; }} return 0; }})())"
+                    else
+                        $"((() => {{ const __hi = {hiJs}; for (let {ivName} = {loJs}; {ivName} <= __hi; {ivName}++) {{ {bodyJs}; }} return 0; }})())"
+                | NodeKind.ExprWhile | NodeKind.ExprWhileBang ->
+                    let condJs = emitExpr a fBase n.Left
+                    let bodyJs = emitExpr a fBase n.Right
+                    $"((() => {{ while ({condJs}) {{ {bodyJs}; }} return 0; }})())"
                 | NodeKind.ExprLetOrUse when n.Right >= 2 ->
+                    let rec extractJsPatLhs (pid: int) : string =
+                        if pid < 0 || pid >= a.NodeCount then ""
+                        else
+                            let p = a.Nodes.[pid]
+                            match byte (p.Header &&& 0xFF) with
+                            | NodeKind.PatParen | NodeKind.PatTyped -> extractJsPatLhs p.Left
+                            | NodeKind.PatNamed when p.Token >= 0 && p.Token < a.TokenCount -> a.TokenText(p.Token)
+                            | NodeKind.PatTuple when p.Right >= 1 ->
+                                let elems = Array.init p.Right (fun i ->
+                                    let s = extractJsPatLhs a.Extra.[p.Left + i]
+                                    if s.Length = 0 || s = "_" then $"_u{i}" else s)
+                                "[" + String.Join(", ", elems) + "]"
+                            | _ -> ""
                     let bindCount = n.Right - 1
                     let sbL = StringBuilder()
                     sbL.Append("((() => { ") |> ignore
                     for bi = 0 to bindCount - 1 do
-                        let struct (vName, vParams, vBody) = extractBindingNameAndParams a a.Extra.[n.Left + bi]
+                        let bindId = a.Extra.[n.Left + bi]
+                        let struct (vName, vParams, vBody) = extractBindingNameAndParams a bindId
                         if vParams.Length > 0 then
                             let ps = String.Join(", ", vParams)
                             sbL.Append($"const {vName} = ({ps}) => {emitExpr a fBase vBody}; ") |> ignore
                         elif vName.Length > 0 && vName <> "_" then
-                            sbL.Append($"const {vName} = {emitExpr a fBase vBody}; ") |> ignore
+                            sbL.Append($"let {vName} = {emitExpr a fBase vBody}; ") |> ignore
                         else
-                            sbL.Append($"{emitExpr a fBase vBody}; ") |> ignore
+                            let patLhs =
+                                if bindId >= 0 && bindId < a.NodeCount && a.Nodes.[bindId].Right >= 1 then
+                                    extractJsPatLhs a.Extra.[a.Nodes.[bindId].Left]
+                                else ""
+                            if patLhs.StartsWith("[", StringComparison.Ordinal) then
+                                sbL.Append($"let {patLhs} = {emitExpr a fBase vBody}; ") |> ignore
+                            else
+                                sbL.Append($"{emitExpr a fBase vBody}; ") |> ignore
                     let cont = emitExpr a fBase a.Extra.[n.Left + bindCount]
                     sbL.Append($"return {cont}; }})())") |> ignore
                     sbL.ToString()
                 | NodeKind.ExprMatch ->
-                    // Support Result (`Ok x` / `Error e`) and Option (`Some x` / `None`) matching without null/undefined!
+                    // Support Result (`Ok x` / `Error e`), Option (`Some x` / `None`), constant patterns, tuple patterns, and `when` guards without null/undefined!
                     if n.Left >= 0 && n.Left < a.NodeCount && n.Right >= 0 && n.Right < a.NodeCount then
                         let scrut = emitExpr a fBase n.Left
                         let cn = a.Nodes.[n.Right]
                         let sbM = StringBuilder()
                         sbM.Append("(((__s) => { ") |> ignore
+                        let rec unwrapPat (pid: int) : int =
+                            if pid < 0 || pid >= a.NodeCount then -1
+                            else
+                                let p = a.Nodes.[pid]
+                                match byte (p.Header &&& 0xFF) with
+                                | NodeKind.PatParen | NodeKind.PatTyped -> unwrapPat p.Left
+                                | _ -> pid
+                        let emitRet (guardJs: string option) (rhsJs: string) =
+                            match guardJs with
+                            | Some gJs -> $"if ({gJs}) return {rhsJs};"
+                            | None -> $"return {rhsJs};"
                         if byte (cn.Header &&& 0xFF) = NodeKind.ExprMatchClause && byte ((cn.Header >>> 8) &&& 0xFF) = 1uy then
                             for ci = 0 to cn.Right - 1 do
                                 let clId = a.Extra.[cn.Left + ci]
                                 if clId >= 0 && clId < a.NodeCount then
                                     let cl = a.Nodes.[clId]
                                     if cl.Right >= 3 then
-                                        let patId = a.Extra.[cl.Left]
+                                        let patId = unwrapPat a.Extra.[cl.Left]
+                                        let guardId = a.Extra.[cl.Left + 1]
                                         let rhsId = a.Extra.[cl.Left + 2]
+                                        let guardJs = if guardId >= 0 && guardId < a.NodeCount then Some (emitExpr a fBase guardId) else None
                                         let rhsJs = emitExpr a fBase rhsId
                                         if patId >= 0 && patId < a.NodeCount then
                                             let patNode = a.Nodes.[patId]
                                             let pk = byte (patNode.Header &&& 0xFF)
-                                            if pk = NodeKind.PatLongIdent && patNode.Right >= 1 then
+                                            if pk = NodeKind.PatConst then
+                                                let litTxt = if patNode.Token >= 0 && patNode.Token < a.TokenCount then a.TokenText(patNode.Token) else "0"
+                                                let litJs = if litTxt = "()" then "0" else litTxt
+                                                sbM.Append($"if (__s === {litJs}) {{ {emitRet guardJs rhsJs} }} ") |> ignore
+                                            elif pk = NodeKind.PatLongIdent && patNode.Right >= 1 then
                                                 let fl = byte ((patNode.Header >>> 8) &&& 0xFF)
                                                 let ctorTok =
                                                     if fl = 0uy then a.Extra.[patNode.Left + patNode.Right - 1]
@@ -240,23 +313,30 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                                                 let ctor = if ctorTok >= 0 && ctorTok < a.TokenCount then a.TokenText(ctorTok) else ""
                                                 let bindNm =
                                                     if (fl = 1uy || fl = 2uy) && patNode.Right >= 2 then
-                                                        let bp = a.Nodes.[a.Extra.[patNode.Left + 1]]
-                                                        if byte (bp.Header &&& 0xFF) = NodeKind.PatNamed && bp.Token >= 0 && bp.Token < a.TokenCount then
-                                                            a.TokenText(bp.Token)
+                                                        let bpId = unwrapPat a.Extra.[patNode.Left + 1]
+                                                        if bpId >= 0 && bpId < a.NodeCount && byte (a.Nodes.[bpId].Header &&& 0xFF) = NodeKind.PatNamed && a.Nodes.[bpId].Token >= 0 && a.Nodes.[bpId].Token < a.TokenCount then
+                                                            a.TokenText(a.Nodes.[bpId].Token)
                                                         else "_v"
                                                     else "_v"
                                                 match ctor with
-                                                | "Ok" -> sbM.Append($"if (__s.tag === 0) {{ const {bindNm} = __s.value; return {rhsJs}; }} ") |> ignore
-                                                | "Error" -> sbM.Append($"if (__s.tag === 1) {{ const {bindNm} = __s.error; return {rhsJs}; }} ") |> ignore
-                                                | "Some" -> sbM.Append($"if (__s.tag === 1) {{ const {bindNm} = __s.value; return {rhsJs}; }} ") |> ignore
-                                                | "None" -> sbM.Append($"if (__s.tag === 0) {{ return {rhsJs}; }} ") |> ignore
-                                                | _ -> sbM.Append($"return {rhsJs}; ") |> ignore
+                                                | "Ok" -> sbM.Append($"if (__s.tag === 0) {{ const {bindNm} = __s.value; {emitRet guardJs rhsJs} }} ") |> ignore
+                                                | "Error" -> sbM.Append($"if (__s.tag === 1) {{ const {bindNm} = __s.error; {emitRet guardJs rhsJs} }} ") |> ignore
+                                                | "Some" -> sbM.Append($"if (__s.tag === 1) {{ const {bindNm} = __s.value; {emitRet guardJs rhsJs} }} ") |> ignore
+                                                | "None" -> sbM.Append($"if (__s.tag === 0) {{ {emitRet guardJs rhsJs} }} ") |> ignore
+                                                | _ -> sbM.Append($"{emitRet guardJs rhsJs} ") |> ignore
                                             elif pk = NodeKind.PatNamed && patNode.Token >= 0 then
                                                 let nm = a.TokenText(patNode.Token)
-                                                if nm = "None" then sbM.Append($"if (__s.tag === 0) {{ return {rhsJs}; }} ") |> ignore
-                                                else sbM.Append($"{{ const {nm} = __s; return {rhsJs}; }} ") |> ignore
+                                                if nm = "None" then sbM.Append($"if (__s.tag === 0) {{ {emitRet guardJs rhsJs} }} ") |> ignore
+                                                elif nm = "true" || nm = "false" then sbM.Append($"if (__s === {nm}) {{ {emitRet guardJs rhsJs} }} ") |> ignore
+                                                else sbM.Append($"{{ const {nm} = __s; {emitRet guardJs rhsJs} }} ") |> ignore
+                                            elif pk = NodeKind.PatTuple && patNode.Right >= 1 then
+                                                let elems = Array.init patNode.Right (fun i ->
+                                                    let ep = unwrapPat a.Extra.[patNode.Left + i]
+                                                    if ep >= 0 && ep < a.NodeCount && a.Nodes.[ep].Token >= 0 && a.Nodes.[ep].Token < a.TokenCount then a.TokenText(a.Nodes.[ep].Token) else $"_t{i}")
+                                                let elemsCsv = String.Join(", ", elems)
+                                                sbM.Append($"if (Array.isArray(__s)) {{ const [{elemsCsv}] = __s; {emitRet guardJs rhsJs} }} ") |> ignore
                                             else
-                                                sbM.Append($"return {rhsJs}; ") |> ignore
+                                                sbM.Append($"{emitRet guardJs rhsJs} ") |> ignore
                         sbM.Append($"return 0; }})({scrut}))") |> ignore
                         sbM.ToString()
                     else "0"
@@ -301,13 +381,21 @@ let emitJsirModule (res: CheckResult) : Result<JsirArtifact, string> =
                     let parts = Array.init n.Right (fun i -> a.TokenText(a.Extra.[n.Left + i]))
                     String.Join(".", parts)
                 | NodeKind.ExprLambda when n.Right >= 2 ->
+                    let rec extractLambdaPat (pid: int) (idx: int) : string =
+                        if pid < 0 || pid >= a.NodeCount then $"_p{idx}"
+                        else
+                            let p = a.Nodes.[pid]
+                            match byte (p.Header &&& 0xFF) with
+                            | NodeKind.PatParen | NodeKind.PatTyped -> extractLambdaPat p.Left idx
+                            | NodeKind.PatNamed when p.Token >= 0 && p.Token < a.TokenCount -> a.TokenText(p.Token)
+                            | NodeKind.PatTuple when p.Right >= 1 ->
+                                let els = Array.init p.Right (fun j -> extractLambdaPat a.Extra.[p.Left + j] j)
+                                "[" + String.Join(", ", els) + "]"
+                            | _ -> $"_p{idx}"
                     let pCnt = n.Right - 1
-                    let ps =
-                        Array.init pCnt (fun i ->
-                            let pid = a.Extra.[n.Left + i]
-                            if pid >= 0 && pid < a.NodeCount && a.Nodes.[pid].Token >= 0 then a.TokenText(a.Nodes.[pid].Token) else $"_p{i}")
+                    let ps = Array.init pCnt (fun i -> extractLambdaPat a.Extra.[n.Left + i] i)
                     let bodyJs = emitExpr a fBase a.Extra.[n.Left + pCnt]
-                    "((" + String.Join(", ", ps) + ") => " + bodyJs + ")"
+                    "((" + String.Join(", ", ps) + ") => (" + bodyJs + "))"
                 | _ -> "0"
 
         and emitCall (a: ParseArena) (fBase: int) (headId: int) (args: int[]) : string =

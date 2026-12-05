@@ -193,72 +193,124 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
     func.return %res : i64
   }
   func.func private @__mbs_get(%sid: i64, %handle: i64) -> i64 {
-    %c0 = arith.constant 0 : index
+    %z64 = arith.constant 0 : i64
+    %c8 = arith.constant 8 : i64
     %c32 = arith.constant 32 : i64
     %c255 = arith.constant 255 : i64
     %sh8 = arith.constant 8 : i64
     %c1 = arith.constant 1 : i64
     %neg1 = arith.constant -1 : i64
-    %k1 = arith.constant 6364136223846793005 : i64
-    %k2 = arith.constant 1442695040888963407 : i64
-    %slot = arith.andi %handle, %c255 : i64
-    %expNonce = arith.shrsi %handle, %sh8 : i64
-    %base = arith.muli %sid, %c32 : i64
-    %slotG = arith.addi %base, %slot : i64
-    %slotIdx = arith.index_cast %slotG : i64 to index
-    %gPres = memref.get_global @__mbs_present : memref<256xi64>
-    %p = memref.load %gPres[%slotIdx] : memref<256xi64>
-    %isPres = arith.cmpi eq, %p, %c1 : i64
-    %res = scf.if %isPres -> (i64) {
-      %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
-      %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
-      %gTag = memref.get_global @__mbs_tag : memref<256xi64>
-      %cipher = memref.load %gCiph[%slotIdx] : memref<256xi64>
-      %nonce = memref.load %gSN[%slotIdx] : memref<256xi64>
-      %storedTag = memref.load %gTag[%slotIdx] : memref<256xi64>
-      %calcTag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
-      %nonceOk = arith.cmpi eq, %nonce, %expNonce : i64
-      %tagOk = arith.cmpi eq, %storedTag, %calcTag : i64
-      %authOk = arith.andi %nonceOk, %tagOk : i1
-      %plain = scf.if %authOk -> (i64) {
-        %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
-        %v = arith.xori %cipher, %mask : i64
-        scf.yield %v : i64
+    %sidGe0 = arith.cmpi sge, %sid, %z64 : i64
+    %sidLt8 = arith.cmpi slt, %sid, %c8 : i64
+    %hGe0 = arith.cmpi sge, %handle, %z64 : i64
+    %sidOk0 = arith.andi %sidGe0, %sidLt8 : i1
+    %sidOk = arith.andi %sidOk0, %hGe0 : i1
+    %res = scf.if %sidOk -> (i64) {
+      %sIdx = arith.index_cast %sid : i64 to index
+      %gCap = memref.get_global @__mbs_cap : memref<8xi64>
+      %cap = memref.load %gCap[%sIdx] : memref<8xi64>
+      %slot = arith.andi %handle, %c255 : i64
+      %slotLtCap = arith.cmpi slt, %slot, %cap : i64
+      %slotLt32 = arith.cmpi slt, %slot, %c32 : i64
+      %slotOk = arith.andi %slotLtCap, %slotLt32 : i1
+      %inner = scf.if %slotOk -> (i64) {
+        %expNonce = arith.shrsi %handle, %sh8 : i64
+        %base = arith.muli %sid, %c32 : i64
+        %slotG = arith.addi %base, %slot : i64
+        %slotIdx = arith.index_cast %slotG : i64 to index
+        %gPres = memref.get_global @__mbs_present : memref<256xi64>
+        %p = memref.load %gPres[%slotIdx] : memref<256xi64>
+        %isPres = arith.cmpi eq, %p, %c1 : i64
+        %val = scf.if %isPres -> (i64) {
+          %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
+          %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
+          %gTag = memref.get_global @__mbs_tag : memref<256xi64>
+          %cipher = memref.load %gCiph[%slotIdx] : memref<256xi64>
+          %nonce = memref.load %gSN[%slotIdx] : memref<256xi64>
+          %storedTag = memref.load %gTag[%slotIdx] : memref<256xi64>
+          %calcTag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
+          %nonceOk = arith.cmpi eq, %nonce, %expNonce : i64
+          %tagOk = arith.cmpi eq, %storedTag, %calcTag : i64
+          %authOk = arith.andi %nonceOk, %tagOk : i1
+          %plain = scf.if %authOk -> (i64) {
+            %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
+            %v = arith.xori %cipher, %mask : i64
+            scf.yield %v : i64
+          } else {
+            scf.yield %neg1 : i64
+          }
+          scf.yield %plain : i64
+        } else {
+          scf.yield %neg1 : i64
+        }
+        scf.yield %val : i64
       } else {
         scf.yield %neg1 : i64
       }
-      scf.yield %plain : i64
+      scf.yield %inner : i64
     } else {
       scf.yield %neg1 : i64
     }
     func.return %res : i64
   }
   func.func private @__mbs_evict(%sid: i64, %handle: i64) {
+    %z64 = arith.constant 0 : i64
+    %c8 = arith.constant 8 : i64
     %c32 = arith.constant 32 : i64
     %c255 = arith.constant 255 : i64
-    %z64 = arith.constant 0 : i64
+    %sh8 = arith.constant 8 : i64
     %c1 = arith.constant 1 : i64
-    %slot = arith.andi %handle, %c255 : i64
-    %base = arith.muli %sid, %c32 : i64
-    %slotG = arith.addi %base, %slot : i64
-    %slotIdx = arith.index_cast %slotG : i64 to index
-    %gPres = memref.get_global @__mbs_present : memref<256xi64>
-    %p = memref.load %gPres[%slotIdx] : memref<256xi64>
-    %isPres = arith.cmpi eq, %p, %c1 : i64
-    scf.if %isPres {
-      memref.store %z64, %gPres[%slotIdx] : memref<256xi64>
+    %sidGe0 = arith.cmpi sge, %sid, %z64 : i64
+    %sidLt8 = arith.cmpi slt, %sid, %c8 : i64
+    %hGe0 = arith.cmpi sge, %handle, %z64 : i64
+    %sidOk0 = arith.andi %sidGe0, %sidLt8 : i1
+    %sidOk = arith.andi %sidOk0, %hGe0 : i1
+    scf.if %sidOk {
       %sIdx = arith.index_cast %sid : i64 to index
-      %gUsed = memref.get_global @__mbs_used : memref<8xi64>
-      %used = memref.load %gUsed[%sIdx] : memref<8xi64>
-      %newUsed = arith.subi %used, %c1 : i64
-      memref.store %newUsed, %gUsed[%sIdx] : memref<8xi64>
+      %gCap = memref.get_global @__mbs_cap : memref<8xi64>
+      %cap = memref.load %gCap[%sIdx] : memref<8xi64>
+      %slot = arith.andi %handle, %c255 : i64
+      %slotLtCap = arith.cmpi slt, %slot, %cap : i64
+      %slotLt32 = arith.cmpi slt, %slot, %c32 : i64
+      %slotOk = arith.andi %slotLtCap, %slotLt32 : i1
+      scf.if %slotOk {
+        %expNonce = arith.shrsi %handle, %sh8 : i64
+        %base = arith.muli %sid, %c32 : i64
+        %slotG = arith.addi %base, %slot : i64
+        %slotIdx = arith.index_cast %slotG : i64 to index
+        %gPres = memref.get_global @__mbs_present : memref<256xi64>
+        %p = memref.load %gPres[%slotIdx] : memref<256xi64>
+        %isPres = arith.cmpi eq, %p, %c1 : i64
+        scf.if %isPres {
+          %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
+          %nonce = memref.load %gSN[%slotIdx] : memref<256xi64>
+          %nonceOk = arith.cmpi eq, %nonce, %expNonce : i64
+          scf.if %nonceOk {
+            memref.store %z64, %gPres[%slotIdx] : memref<256xi64>
+            %gUsed = memref.get_global @__mbs_used : memref<8xi64>
+            %used = memref.load %gUsed[%sIdx] : memref<8xi64>
+            %newUsed = arith.subi %used, %c1 : i64
+            memref.store %newUsed, %gUsed[%sIdx] : memref<8xi64>
+          }
+        }
+      }
     }
     func.return
   }
   func.func private @__mbs_count(%sid: i64) -> i64 {
-    %sIdx = arith.index_cast %sid : i64 to index
-    %gUsed = memref.get_global @__mbs_used : memref<8xi64>
-    %u = memref.load %gUsed[%sIdx] : memref<8xi64>
+    %z64 = arith.constant 0 : i64
+    %c8 = arith.constant 8 : i64
+    %sidGe0 = arith.cmpi sge, %sid, %z64 : i64
+    %sidLt8 = arith.cmpi slt, %sid, %c8 : i64
+    %sidOk = arith.andi %sidGe0, %sidLt8 : i1
+    %u = scf.if %sidOk -> (i64) {
+      %sIdx = arith.index_cast %sid : i64 to index
+      %gUsed = memref.get_global @__mbs_used : memref<8xi64>
+      %v = memref.load %gUsed[%sIdx] : memref<8xi64>
+      scf.yield %v : i64
+    } else {
+      scf.yield %z64 : i64
+    }
     func.return %u : i64
   }
 """
