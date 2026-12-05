@@ -25,6 +25,7 @@ type AbiPassBy =
     | Value
     | Reference
     | ReadOnlyReference
+    | WriteOnlyReference
     | FixedEntrySentinel of sentinelName: string * sentinelValue: int64
 
 [<Struct>]
