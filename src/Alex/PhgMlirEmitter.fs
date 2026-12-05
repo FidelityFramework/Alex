@@ -30,6 +30,7 @@ module MlirValKind =
     let [<Literal>] MemRefI32  = 10uy
     let [<Literal>] MemRefF64  = 11uy
     let [<Literal>] MemRefF32  = 12uy
+    let [<Literal>] MemRefI16  = 13uy
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
 let inline private isIntKind (k: byte) : bool = k <= MlirValKind.I64
@@ -39,6 +40,16 @@ let inline private isFloatKind (k: byte) : bool = k = MlirValKind.F32 || k = Mli
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
 let inline private isScalarKind (k: byte) : bool = k <= MlirValKind.Index
+
+[<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+let inline private elemKindOfMemRef (arrK: byte) : byte =
+    match arrK with
+    | MlirValKind.MemRefI64 -> MlirValKind.I64
+    | MlirValKind.MemRefI32 -> MlirValKind.I32
+    | MlirValKind.MemRefI16 -> MlirValKind.I16
+    | MlirValKind.MemRefF64 -> MlirValKind.F64
+    | MlirValKind.MemRefF32 -> MlirValKind.F32
+    | _                     -> MlirValKind.I8
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
 let inline private intBitsOf (k: byte) : int =
@@ -60,6 +71,7 @@ let private writeValKind (w: MlirByteWriter) (k: byte) =
     | MlirValKind.F64        -> w.WriteAscii("f64")
     | MlirValKind.Index      -> w.WriteAscii("index")
     | MlirValKind.MemRefI8   -> w.WriteAscii("memref<?xi8>")
+    | MlirValKind.MemRefI16  -> w.WriteAscii("memref<?xi16>")
     | MlirValKind.MemRefI64  -> w.WriteAscii("memref<?xi64>")
     | MlirValKind.MemRefI32  -> w.WriteAscii("memref<?xi32>")
     | MlirValKind.MemRefF64  -> w.WriteAscii("memref<?xf64>")
@@ -93,11 +105,34 @@ let private classifyPhgType (ts: PhgTypeStore) (regBits: int) (tyId: int) : byte
                 match go ts.Data0.[cur] (depth + 1) with
                 | MlirValKind.I64 | MlirValKind.MemRefI8 -> MlirValKind.MemRefI64
                 | MlirValKind.I32 -> MlirValKind.MemRefI32
+                | MlirValKind.I16 -> MlirValKind.MemRefI16
                 | MlirValKind.F64 -> MlirValKind.MemRefF64
                 | MlirValKind.F32 -> MlirValKind.MemRefF32
                 | _ -> MlirValKind.MemRefI8
             | _ -> regKind
     go r 0
+
+/// Consume settled PHG numeric width & array-cell coeffects (`SelectedWidth`, `ElemSelectedWidth`, `SelectedFlags`)
+/// directly to select minimal native MLIR scalar (`i8/i16/i32/i64`) and `memref<?xi8/i16/i32/i64>` carriers!
+let private classifyNodeMlirKind (rev: PhgRevision) (ts: PhgTypeStore) (regBits: int) (g: int) : byte =
+    if g >= 0 && g < rev.SyntaxNodeCount then
+        let fl = rev.SelectedFlags.[g]
+        if (fl &&& PhgNumericFlags.Settled) <> 0uy then
+            match rev.SelectedWidth.[g] with
+            | 8uy  -> MlirValKind.I8
+            | 16uy -> MlirValKind.I16
+            | 32uy -> MlirValKind.I32
+            | _    -> MlirValKind.I64
+        elif (fl &&& PhgNumericFlags.ElemSettled) <> 0uy then
+            match rev.ElemSelectedWidth.[g] with
+            | 8uy  -> MlirValKind.MemRefI8
+            | 16uy -> MlirValKind.MemRefI16
+            | 32uy -> MlirValKind.MemRefI32
+            | _    -> MlirValKind.MemRefI64
+        else
+            classifyPhgType ts regBits rev.NodeType.[g]
+    else
+        if regBits = 32 then MlirValKind.I32 else MlirValKind.I64
 
 /// Returns true iff `tyId` resolves to an unsigned integer or `char` PHG type (requires `extui`/`ult`/`divui`/`remui`/`shrui`).
 let private isUnsignedPhgType (ts: PhgTypeStore) (tyId: int) : bool =
@@ -118,7 +153,13 @@ let private isUnsignedNode (ts: PhgTypeStore) (rev: PhgRevision) (g: int) : bool
     if g < 0 || g >= rev.SyntaxNodeCount then false
     else
         isUnsignedPhgType ts rev.NodeType.[g] ||
+        (rev.SelectedFlags.[g] &&& PhgNumericFlags.Unsigned) <> 0uy ||
         (Bitset.test rev.RangeValid g && rev.RangeMin.[g] >= 0L)
+
+/// Returns true iff array node `g`'s settled element range is provably non-negative (`[0..255]`, `[0..65535]`, etc.).
+[<MethodImpl(MethodImplOptions.AggressiveInlining)>]
+let private isUnsignedArrayElem (rev: PhgRevision) (g: int) : bool =
+    g >= 0 && g < rev.SyntaxNodeCount && (rev.SelectedFlags.[g] &&& PhgNumericFlags.ElemUnsigned) <> 0uy
 
 [<MethodImpl(MethodImplOptions.AggressiveInlining)>]
 let private spanEq (s: ReadOnlySpan<byte>) (lit: string) : bool =
@@ -483,6 +524,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let mutable usesArgv = false
     let mutable usesFreeRaw = false
     let mutable usesRefBoxing = false
+    let mutable usesRef16Boxing = false
+    let mutable usesRef32Boxing = false
     let mutable usesRef64Boxing = false
     let mutable usesSignals = false
     let mutable usesSeqRuntime = false
@@ -544,6 +587,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         usesArgv <- false
         usesFreeRaw <- false
         usesRefBoxing <- false
+        usesRef16Boxing <- false
+        usesRef32Boxing <- false
         usesRef64Boxing <- false
         usesSignals <- false
         usesSeqRuntime <- false
@@ -666,7 +711,9 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         let fStart = if rTy >= 0 && rTy < layouts.TypeCount then layouts.FieldStart.[rTy] else 0
         let fCnt = if rTy >= 0 && rTy < layouts.TypeCount then layouts.FieldCount.[rTy] else 0
         let mutable exactIdx = -1
+        let mutable exactRfG = -1
         let mutable fallbackIdx = -1
+        let mutable fallbackRfG = -1
         let mutable fallbackFieldTy = -1
         let mutable fallbackParentTy = -1
         let mutable i = 0
@@ -689,24 +736,33 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let pTy = ts.Find(rev.NodeType.[pG])
                         // Prefer user-defined records (later files) over prelude records when falling back on a TypeVar receiver!
                         fallbackIdx <- ord
+                        fallbackRfG <- rfG
                         fallbackFieldTy <- rev.NodeType.[rfG]
                         fallbackParentTy <- pTy
-                        if rTy >= 0 && pTy = rTy then exactIdx <- ord
+                        if rTy >= 0 && pTy = rTy then
+                            exactIdx <- ord
+                            exactRfG <- rfG
             i <- i + 1
         let matchedIdx = if exactIdx >= 0 then exactIdx else fallbackIdx
+        let matchedRfG = if exactIdx >= 0 then exactRfG else fallbackRfG
+        let fieldKindOf (fTy: int) : byte =
+            if matchedRfG >= 0 && matchedRfG < sn && (rev.SelectedFlags.[matchedRfG] &&& PhgNumericFlags.ElemSettled) <> 0uy then
+                classifyNodeMlirKind rev ts regBits matchedRfG
+            else
+                classifyPhgType ts regBits fTy
         if matchedIdx >= 0 && matchedIdx < fCnt then
             let off = layouts.FieldOffsets.[fStart + matchedIdx]
             let fTy = layouts.FieldTypes.[fStart + matchedIdx]
-            let fk = classifyPhgType ts regBits fTy
+            let fk = fieldKindOf fTy
             struct (off, fk, fTy)
         elif matchedIdx >= 0 && fallbackParentTy >= 0 && fallbackParentTy < layouts.TypeCount && matchedIdx < layouts.FieldCount.[fallbackParentTy] then
             let fbStart = layouts.FieldStart.[fallbackParentTy]
             let off = layouts.FieldOffsets.[fbStart + matchedIdx]
             let fTy = layouts.FieldTypes.[fbStart + matchedIdx]
-            let fk = classifyPhgType ts regBits fTy
+            let fk = fieldKindOf fTy
             struct (off, fk, fTy)
         elif matchedIdx >= 0 then
-            let fk = if fallbackFieldTy >= 0 then classifyPhgType ts regBits fallbackFieldTy else regKind
+            let fk = if fallbackFieldTy >= 0 then fieldKindOf fallbackFieldTy else regKind
             struct (matchedIdx * 8, fk, fallbackFieldTy)
         else
             struct (0, regKind, -1)
@@ -755,6 +811,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let tmp = this.FreshSsa()
             w.WriteAscii(" = memref.alloca() : memref<1xi8>\n")
             w.WriteIndent(indent); w.WriteSsa(tmp); w.WriteAscii(" = memref.cast "); w.WriteSsa(s); w.WriteAscii(" : memref<1xi8> to memref<?xi8>\n")
+            tmp
+        | MlirValKind.MemRefI16 ->
+            let tmp = this.FreshSsa()
+            w.WriteAscii(" = memref.alloca() : memref<1xi16>\n")
+            w.WriteIndent(indent); w.WriteSsa(tmp); w.WriteAscii(" = memref.cast "); w.WriteSsa(s); w.WriteAscii(" : memref<1xi16> to memref<?xi16>\n")
             tmp
         | MlirValKind.MemRefI64 ->
             let tmp = this.FreshSsa()
@@ -826,6 +887,25 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let dst = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.index_cast ")
             w.WriteSsa(ssaId); w.WriteAscii(" : index to "); writeValKind w expectedK; w.WriteByte('\n'B)
+            dst
+        elif actualK >= MlirValKind.MemRefI8 && expectedK >= MlirValKind.MemRefI8 then
+            // Sound element-converting MemRef copy when two distinct array widths cross an opaque boundary!
+            let srcElemK = elemKindOfMemRef actualK
+            let dstElemK = elemKindOfMemRef expectedK
+            let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+            let c1 = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
+            let lenIdx = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(ssaId); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w actualK; w.WriteByte('\n'B)
+            let dst = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : "); writeValKind w expectedK; w.WriteByte('\n'B)
+            let iv = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
+            let ev = this.FreshSsa()
+            w.WriteIndent(indent + 1); w.WriteSsa(ev); w.WriteAscii(" = memref.load "); w.WriteSsa(ssaId); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : "); writeValKind w actualK; w.WriteByte('\n'B)
+            let cv = this.CoerceSigned(indent + 1, ev, srcElemK, dstElemK, isUnsigned)
+            w.WriteIndent(indent + 1); w.WriteAscii("memref.store "); w.WriteSsa(cv); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : "); writeValKind w expectedK; w.WriteByte('\n'B)
+            w.WriteIndent(indent); w.WriteAscii("}\n")
             dst
         else
             this.EmitZeroValue(indent, expectedK)
@@ -933,19 +1013,41 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let hid = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(hid); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
             this.StoreBytesPortable(indent, bufSsa, byteOffset, hid, MlirValKind.I64)
+        elif valK = MlirValKind.MemRefI16 then
+            usesRef16Boxing <- true
+            let hid = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(hid); w.WriteAscii(" = func.call @__phg_box_ref16("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi16>) -> i64\n")
+            this.StoreBytesPortable(indent, bufSsa, byteOffset, hid, MlirValKind.I64)
+        elif valK = MlirValKind.MemRefI32 then
+            usesRef32Boxing <- true
+            let hid = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(hid); w.WriteAscii(" = func.call @__phg_box_ref32("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi32>) -> i64\n")
+            this.StoreBytesPortable(indent, bufSsa, byteOffset, hid, MlirValKind.I64)
         elif valK = MlirValKind.MemRefI64 then
             usesRef64Boxing <- true
             let hid = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(hid); w.WriteAscii(" = func.call @__phg_box_ref64("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi64>) -> i64\n")
             this.StoreBytesPortable(indent, bufSsa, byteOffset, hid, MlirValKind.I64)
 
-    /// Portable aligned scalar or boxed-handle (`MemRefI8` / `MemRefI64`) load of `expectedK` from `bufSsa : memref<?xi8>` at `byteOffset`!
+    /// Portable aligned scalar or boxed-handle (`MemRefI8`/`I16`/`I32`/`I64`) load of `expectedK` from `bufSsa : memref<?xi8>` at `byteOffset`!
     member private this.LoadBytesPortable(indent: int, bufSsa: int, byteOffset: int, expectedK: byte) : int =
         if expectedK = MlirValKind.MemRefI8 then
             usesRefBoxing <- true
             let hid = this.LoadBytesPortable(indent, bufSsa, byteOffset, MlirValKind.I64)
             let refS = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(refS); w.WriteAscii(" = func.call @__phg_unbox_ref("); w.WriteSsa(hid); w.WriteAscii(") : (i64) -> memref<?xi8>\n")
+            refS
+        elif expectedK = MlirValKind.MemRefI16 then
+            usesRef16Boxing <- true
+            let hid = this.LoadBytesPortable(indent, bufSsa, byteOffset, MlirValKind.I64)
+            let refS = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(refS); w.WriteAscii(" = func.call @__phg_unbox_ref16("); w.WriteSsa(hid); w.WriteAscii(") : (i64) -> memref<?xi16>\n")
+            refS
+        elif expectedK = MlirValKind.MemRefI32 then
+            usesRef32Boxing <- true
+            let hid = this.LoadBytesPortable(indent, bufSsa, byteOffset, MlirValKind.I64)
+            let refS = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(refS); w.WriteAscii(" = func.call @__phg_unbox_ref32("); w.WriteSsa(hid); w.WriteAscii(") : (i64) -> memref<?xi32>\n")
             refS
         elif expectedK = MlirValKind.MemRefI64 then
             usesRef64Boxing <- true
@@ -991,6 +1093,16 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let h = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
             h
+        | MlirValKind.MemRefI16 ->
+            usesRef16Boxing <- true
+            let h = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref16("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi16>) -> i64\n")
+            h
+        | MlirValKind.MemRefI32 ->
+            usesRef32Boxing <- true
+            let h = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref32("); w.WriteSsa(valSsa); w.WriteAscii(") : (memref<?xi32>) -> i64\n")
+            h
         | MlirValKind.MemRefI64 ->
             usesRef64Boxing <- true
             let h = this.FreshSsa()
@@ -998,7 +1110,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             h
         | _ -> this.Coerce(indent, valSsa, valK, MlirValKind.I64)
 
-    /// Universal lossless conversion from raw `i64` bits back to `targetK` (`i1..i64`, `f32`, `f64`, `index`, `memref<?xi8>`).
+    /// Universal lossless conversion from raw `i64` bits back to `targetK` (`i1..i64`, `f32`, `f64`, `index`, `memref<?xi8|i16|i32|i64>`).
     member private this.EmitFromBits64(indent: int, bitsSsa: int, targetK: byte) : int =
         match targetK with
         | MlirValKind.I64 -> bitsSsa
@@ -1014,6 +1126,16 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             usesRefBoxing <- true
             let r = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__phg_unbox_ref("); w.WriteSsa(bitsSsa); w.WriteAscii(") : (i64) -> memref<?xi8>\n")
+            r
+        | MlirValKind.MemRefI16 ->
+            usesRef16Boxing <- true
+            let r = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__phg_unbox_ref16("); w.WriteSsa(bitsSsa); w.WriteAscii(") : (i64) -> memref<?xi16>\n")
+            r
+        | MlirValKind.MemRefI32 ->
+            usesRef32Boxing <- true
+            let r = this.FreshSsa()
+            w.WriteIndent(indent); w.WriteSsa(r); w.WriteAscii(" = func.call @__phg_unbox_ref32("); w.WriteSsa(bitsSsa); w.WriteAscii(") : (i64) -> memref<?xi32>\n")
             r
         | MlirValKind.MemRefI64 ->
             usesRef64Boxing <- true
@@ -1166,8 +1288,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             ws.NodeIsCapturedMut.[tgtBind] <- 1uy
                             ws.NodeIsCapturedMut.[tgt] <- 1uy
                         else
-                            let tk = if isRecordRecv then MlirValKind.MemRefI8 else classifyPhgType ts regBits rev.NodeType.[tgt]
-                            if not onlyScalars || isScalarKind tk || tk = MlirValKind.MemRefI8 then
+                            let tk = if isRecordRecv then MlirValKind.MemRefI8 else classifyNodeMlirKind rev ts regBits tgt
+                            if not onlyScalars || isScalarKind tk || tk >= MlirValKind.MemRefI8 then
                                 // Deduplicate within `[start .. start + cnt - 1]`
                                 let mutable dup = false
                                 for ci = 0 to cnt - 1 do
@@ -1797,13 +1919,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     /// Allocate a fresh typed array of `countIdx` elements and copy from `srcArr` via portable `scf.for`.
     member private this.EmitTypedArrayCopy(indent: int, srcArr: int, arrK: byte, countIdx: int) : struct (int * byte) =
         let ak = if arrK >= MlirValKind.MemRefI8 then arrK else MlirValKind.MemRefI64
-        let elemK =
-            match ak with
-            | MlirValKind.MemRefI64 -> MlirValKind.I64
-            | MlirValKind.MemRefI32 -> MlirValKind.I32
-            | MlirValKind.MemRefF64 -> MlirValKind.F64
-            | MlirValKind.MemRefF32 -> MlirValKind.F32
-            | _ -> MlirValKind.I8
+        let elemK = elemKindOfMemRef ak
         let dst = this.FreshSsa()
         w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(countIdx); w.WriteAscii(") : "); writeValKind w ak; w.WriteByte('\n'B)
         let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
@@ -2399,13 +2515,27 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let isMax = spanEq (a.TokenSpan(a.Nodes.[curLocal].Token)) "max"
                 let lK = ws.ArgKindScratch.[argBase]
                 let rK = ws.ArgKindScratch.[argBase + 1]
-                let opK = if isFloatKind lK || isFloatKind rK then MlirValKind.F64 elif isIntKind lK then lK else regKind
-                let lc = this.Coerce(indent, ws.ArgSsaScratch.[argBase], lK, opK)
-                let rc = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], rK, opK)
+                let lUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase])
+                let rUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1])
+                let mutable opK =
+                    if isFloatKind lK || isFloatKind rK then MlirValKind.F64
+                    elif isIntKind lK && isIntKind rK then (if intBitsOf lK >= intBitsOf rK then lK else rK)
+                    elif isIntKind lK then lK
+                    else regKind
+                if isIntKind opK && lUns <> rUns && intBitsOf opK < 64 then
+                    opK <-
+                        match opK with
+                        | MlirValKind.I1 | MlirValKind.I8 -> MlirValKind.I16
+                        | MlirValKind.I16 -> MlirValKind.I32
+                        | _ -> MlirValKind.I64
+                let lc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], lK, opK, lUns)
+                let rc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], rK, opK, rUns)
                 let dst = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(dst)
                 if isFloatKind opK then
                     w.WriteAscii(if isMax then " = arith.maximumf " else " = arith.minimumf ")
+                elif lUns && rUns then
+                    w.WriteAscii(if isMax then " = arith.maxui " else " = arith.minui ")
                 else
                     w.WriteAscii(if isMax then " = arith.maxsi " else " = arith.minsi ")
                 w.WriteSsa(lc); w.WriteAscii(", "); w.WriteSsa(rc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
@@ -2413,31 +2543,43 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif byte (a.Nodes.[curLocal].Header &&& 0xFF) = NodeKind.ExprIdent && a.Nodes.[curLocal].Token >= 0 && cnt = 1 &&
                  spanEq (a.TokenSpan(a.Nodes.[curLocal].Token)) "abs" then
                 let xK = ws.ArgKindScratch.[argBase]
-                let opK = if isFloatKind xK then xK elif isIntKind xK then xK else regKind
-                let xc = this.Coerce(indent, ws.ArgSsaScratch.[argBase], xK, opK)
-                let z = this.EmitZeroValue(indent, opK)
-                let isNeg = this.FreshSsa()
-                let negX = this.FreshSsa()
-                let dst = this.FreshSsa()
-                if isFloatKind opK then
-                    w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpf olt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                    w.WriteIndent(indent); w.WriteSsa(negX); w.WriteAscii(" = arith.negf "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                let xUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase])
+                if isIntKind xK && xUns then
+                    struct (ws.ArgSsaScratch.[argBase], xK)
                 else
-                    w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpi slt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                    w.WriteIndent(indent); w.WriteSsa(negX); w.WriteAscii(" = arith.subi "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.select "); w.WriteSsa(isNeg); w.WriteAscii(", "); w.WriteSsa(negX); w.WriteAscii(", "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                struct (dst, opK)
+                    let opK =
+                        if isFloatKind xK then xK
+                        elif isIntKind xK && isIntKind nodeMlirK && intBitsOf nodeMlirK > intBitsOf xK then nodeMlirK
+                        elif isIntKind xK then xK
+                        else regKind
+                    let xc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], xK, opK, xUns)
+                    let z = this.EmitZeroValue(indent, opK)
+                    let isNeg = this.FreshSsa()
+                    let negX = this.FreshSsa()
+                    let dst = this.FreshSsa()
+                    if isFloatKind opK then
+                        w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpf olt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                        w.WriteIndent(indent); w.WriteSsa(negX); w.WriteAscii(" = arith.negf "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                    else
+                        w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpi slt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                        w.WriteIndent(indent); w.WriteSsa(negX); w.WriteAscii(" = arith.subi "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                    w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.select "); w.WriteSsa(isNeg); w.WriteAscii(", "); w.WriteSsa(negX); w.WriteAscii(", "); w.WriteSsa(xc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                    struct (dst, opK)
             elif byte (a.Nodes.[curLocal].Header &&& 0xFF) = NodeKind.ExprIdent && a.Nodes.[curLocal].Token >= 0 && cnt = 1 &&
                  spanEq (a.TokenSpan(a.Nodes.[curLocal].Token)) "sign" then
                 let xK = ws.ArgKindScratch.[argBase]
+                let xUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase])
                 let opK = if isFloatKind xK then xK elif isIntKind xK then xK else regKind
-                let xc = this.Coerce(indent, ws.ArgSsaScratch.[argBase], xK, opK)
+                let xc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], xK, opK, xUns)
                 let z = this.EmitZeroValue(indent, opK)
                 let isPos = this.FreshSsa()
                 let isNeg = this.FreshSsa()
                 if isFloatKind opK then
                     w.WriteIndent(indent); w.WriteSsa(isPos); w.WriteAscii(" = arith.cmpf ogt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpf olt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                elif xUns then
+                    w.WriteIndent(indent); w.WriteSsa(isPos); w.WriteAscii(" = arith.cmpi ugt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                    w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.constant false\n")
                 else
                     w.WriteIndent(indent); w.WriteSsa(isPos); w.WriteAscii(" = arith.cmpi sgt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteSsa(isNeg); w.WriteAscii(" = arith.cmpi slt, "); w.WriteSsa(xc); w.WriteAscii(", "); w.WriteSsa(z); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
@@ -2456,19 +2598,43 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let loK = ws.ArgKindScratch.[argBase]
                 let hiK = ws.ArgKindScratch.[argBase + 1]
                 let xK = ws.ArgKindScratch.[argBase + 2]
-                let opK = if isFloatKind loK || isFloatKind hiK || isFloatKind xK then MlirValKind.F64 elif isIntKind xK then xK else regKind
-                let loC = this.Coerce(indent, ws.ArgSsaScratch.[argBase], loK, opK)
-                let hiC = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], hiK, opK)
-                let xC = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], xK, opK)
+                let loUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase])
+                let hiUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1])
+                let xUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2])
+                let allUns = loUns && hiUns && xUns
+                let anyUns = loUns || hiUns || xUns
+                let mutable opK =
+                    if isFloatKind loK || isFloatKind hiK || isFloatKind xK then MlirValKind.F64
+                    else
+                        let mutable k0 = if isIntKind xK then xK else regKind
+                        if isIntKind loK && intBitsOf loK > intBitsOf k0 then k0 <- loK
+                        if isIntKind hiK && intBitsOf hiK > intBitsOf k0 then k0 <- hiK
+                        k0
+                if isIntKind opK && anyUns && not allUns && intBitsOf opK < 64 then
+                    opK <-
+                        match opK with
+                        | MlirValKind.I1 | MlirValKind.I8 -> MlirValKind.I16
+                        | MlirValKind.I16 -> MlirValKind.I32
+                        | _ -> MlirValKind.I64
+                let loC = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], loK, opK, loUns)
+                let hiC = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], hiK, opK, hiUns)
+                let xC = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], xK, opK, xUns)
                 let t1 = this.FreshSsa()
                 let dst = this.FreshSsa()
                 if isFloatKind opK then
                     w.WriteIndent(indent); w.WriteSsa(t1); w.WriteAscii(" = arith.maximumf "); w.WriteSsa(xC); w.WriteAscii(", "); w.WriteSsa(loC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.minimumf "); w.WriteSsa(t1); w.WriteAscii(", "); w.WriteSsa(hiC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                elif allUns then
+                    w.WriteIndent(indent); w.WriteSsa(t1); w.WriteAscii(" = arith.maxui "); w.WriteSsa(xC); w.WriteAscii(", "); w.WriteSsa(loC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
+                    w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.minui "); w.WriteSsa(t1); w.WriteAscii(", "); w.WriteSsa(hiC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
                 else
                     w.WriteIndent(indent); w.WriteSsa(t1); w.WriteAscii(" = arith.maxsi "); w.WriteSsa(xC); w.WriteAscii(", "); w.WriteSsa(loC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.minsi "); w.WriteSsa(t1); w.WriteAscii(", "); w.WriteSsa(hiC); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                struct (dst, opK)
+                if isIntKind opK && isIntKind nodeMlirK && intBitsOf nodeMlirK < intBitsOf opK then
+                    let trunc = this.CoerceSigned(indent, dst, opK, nodeMlirK, isUnsignedNode ts rev g)
+                    struct (trunc, nodeMlirK)
+                else
+                    struct (dst, opK)
             elif byte (a.Nodes.[curLocal].Header &&& 0xFF) = NodeKind.ExprIdent && a.Nodes.[curLocal].Token >= 0 && cnt = 1 &&
                  (let sp = a.TokenSpan(a.Nodes.[curLocal].Token) in spanEq sp "truncate" || spanEq sp "floor" || spanEq sp "ceiling" || spanEq sp "round") then
                 let sp = a.TokenSpan(a.Nodes.[curLocal].Token)
@@ -2543,17 +2709,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.select "); w.WriteSsa(goUp); w.WriteAscii(", "); w.WriteSsa(upF); w.WriteAscii(", "); w.WriteSsa(s1); w.WriteAscii(" : f64\n")
                     struct (dst, MlirValKind.F64)
             elif (qualCall = 1 || (headMod = PhgIntrinsicModule.Array && headOp = PhgIntrinsicOp.Alloc)) && cnt >= 1 then
-                let nIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.Index)
+                let nIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase]))
                 let arrS = this.FreshSsa()
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
                 w.WriteIndent(indent); w.WriteSsa(arrS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(nIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
-                let elemK =
-                    match arrK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let elemK = elemKindOfMemRef arrK
                 let initV =
                     if cnt >= 2 then
                         if arrK = MlirValKind.MemRefI64 && ws.ArgKindScratch.[argBase + 1] = MlirValKind.MemRefI8 then
@@ -2561,7 +2721,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             let h = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(ws.ArgSsaScratch.[argBase + 1]); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
                             h
-                        else this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], elemK)
+                        else this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], elemK, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
                     else
                         this.EmitZeroValue(indent, elemK)
                 let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
@@ -2577,35 +2737,30 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif qualCall = 2 && cnt = 2 then
                 let arrS = ws.ArgSsaScratch.[argBase]
                 let arrK = ws.ArgKindScratch.[argBase]
-                let idxS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
+                let idxS = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
                 let arrArgG = baseId + ws.ArgLocalScratch.[argBase]
                 let arrArgTy = ts.Find(rev.NodeType.[arrArgG])
                 let expectedElemK =
                     if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK
+                    elif (rev.SelectedFlags.[g] &&& PhgNumericFlags.Settled) <> 0uy then nodeMlirK
                     elif arrArgTy >= 0 && ts.Kinds.[arrArgTy] = PhgTypeKind.Array then
                         let eTy = ts.Find(ts.Data0.[arrArgTy])
                         if ts.Kinds.[eTy] <> PhgTypeKind.TypeVar then classifyPhgType ts regBits eTy else nodeMlirK
                     else nodeMlirK
-                this.EmitArrayRead(g, indent, arrS, arrK, idxS, expectedElemK)
+                this.EmitArrayRead(g, arrArgG, indent, arrS, arrK, idxS, expectedElemK)
             elif qualCall = 3 && cnt = 3 then
                 let arrS = ws.ArgSsaScratch.[argBase]
                 let arrK = ws.ArgKindScratch.[argBase]
-                let idxS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
+                let idxS = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
                 if arrK >= MlirValKind.MemRefI8 then
-                    let elemK =
-                        match arrK with
-                        | MlirValKind.MemRefI64 -> MlirValKind.I64
-                        | MlirValKind.MemRefI32 -> MlirValKind.I32
-                        | MlirValKind.MemRefF64 -> MlirValKind.F64
-                        | MlirValKind.MemRefF32 -> MlirValKind.F32
-                        | _ -> MlirValKind.I8
+                    let elemK = elemKindOfMemRef arrK
                     let vC =
                         if arrK = MlirValKind.MemRefI64 && ws.ArgKindScratch.[argBase + 2] = MlirValKind.MemRefI8 then
                             usesRefBoxing <- true
                             let h = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(ws.ArgSsaScratch.[argBase + 2]); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
                             h
-                        else this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], elemK)
+                        else this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], elemK, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
                     w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(vC); w.WriteAscii(", "); w.WriteSsa(arrS)
                     w.WriteByte('['B); w.WriteSsa(idxS); w.WriteAscii("] : "); writeValKind w arrK; w.WriteByte('\n'B)
                 let u = this.EmitZeroValue(indent, MlirValKind.I32)
@@ -2957,7 +3112,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
-                    let elemK = match srcK with | MlirValKind.MemRefI32 -> MlirValKind.I32 | _ -> MlirValKind.I64
+                    let elemK = elemKindOfMemRef srcK
                     let ev = this.FreshSsa()
                     w.WriteIndent(indent + 1); w.WriteSsa(ev); w.WriteAscii(" = memref.load "); w.WriteSsa(srcS); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : "); writeValKind w srcK; w.WriteByte('\n'B)
                     let b8 = this.Coerce(indent + 1, ev, elemK, MlirValKind.I8)
@@ -2979,23 +3134,16 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 else
                     let z = this.EmitZeroValue(indent, regKind)
                     struct (z, regKind)
-            elif qualCall = 94 && cnt = 2 then // ReadOnlyView.get / ReadOnlyView.item view idx (unsigned octet load -> int [0..255])
+            elif qualCall = 94 && cnt = 2 then // ReadOnlyView.get / ReadOnlyView.item view idx (unsigned octet load -> i8/int [0..255])
                 let vS = ws.ArgSsaScratch.[argBase]
                 let vK = ws.ArgKindScratch.[argBase]
-                let idxS = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
-                let elemK =
-                    match vK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let idxS = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                let elemK = elemKindOfMemRef vK
                 if vK >= MlirValKind.MemRefI8 then
                     let ld = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(ld); w.WriteAscii(" = memref.load "); w.WriteSsa(vS); w.WriteByte('['B); w.WriteSsa(idxS); w.WriteAscii("] : "); writeValKind w vK; w.WriteByte('\n'B)
-                    if elemK = MlirValKind.I8 && (nodeMlirK = MlirValKind.I64 || nodeMlirK = MlirValKind.I32) then
-                        let ext = this.FreshSsa()
-                        w.WriteIndent(indent); w.WriteSsa(ext); w.WriteAscii(" = arith.extui "); w.WriteSsa(ld); w.WriteAscii(" : i8 to "); writeValKind w nodeMlirK; w.WriteByte('\n'B)
+                    if elemK = MlirValKind.I8 && isIntKind nodeMlirK && nodeMlirK <> MlirValKind.I8 then
+                        let ext = this.CoerceSigned(indent, ld, MlirValKind.I8, nodeMlirK, true)
                         struct (ext, nodeMlirK)
                     else
                         struct (ld, elemK)
@@ -3005,16 +3153,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif qualCall = 95 && cnt = 3 then // ReadOnlyView.slice view start len -> zero-copy bounded memref.subview
                 let vS = ws.ArgSsaScratch.[argBase]
                 let vK = ws.ArgKindScratch.[argBase]
-                let startIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
-                let lenIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index)
+                let startIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                let lenIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
                 if vK >= MlirValKind.MemRefI8 then
-                    let elemK =
-                        match vK with
-                        | MlirValKind.MemRefI64 -> MlirValKind.I64
-                        | MlirValKind.MemRefI32 -> MlirValKind.I32
-                        | MlirValKind.MemRefF64 -> MlirValKind.F64
-                        | MlirValKind.MemRefF32 -> MlirValKind.F32
-                        | _ -> MlirValKind.I8
+                    let elemK = elemKindOfMemRef vK
                     let sv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(sv); w.WriteAscii(" = memref.subview "); w.WriteSsa(vS)
                     w.WriteAscii("["); w.WriteSsa(startIdx); w.WriteAscii("]["); w.WriteSsa(lenIdx); w.WriteAscii("][1] : ")
@@ -3048,8 +3190,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii(" : "); writeValKind w srcK; w.WriteAscii(" to "); writeValKind w dstK; w.WriteByte('\n'B)
                 struct (dst, dstK)
             elif (qualCall >= 172 && qualCall <= 178) && cnt = 2 then // Bits.{shr,div,rem,lt,le,gt,ge}Unsigned : int -> int -> int|bool
-                let lc = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
-                let rc = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64)
+                let lUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase])
+                let rUns = isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1])
+                let lc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64, lUns)
+                let rc = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.I64, rUns)
                 let dst = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(dst)
                 match qualCall with
@@ -3060,25 +3204,29 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 | 176 -> w.WriteAscii(" = arith.cmpi ule, "); w.WriteSsa(lc); w.WriteAscii(", "); w.WriteSsa(rc); w.WriteAscii(" : i64\n"); struct (dst, MlirValKind.I1)
                 | 177 -> w.WriteAscii(" = arith.cmpi ugt, "); w.WriteSsa(lc); w.WriteAscii(", "); w.WriteSsa(rc); w.WriteAscii(" : i64\n"); struct (dst, MlirValKind.I1)
                 | _   -> w.WriteAscii(" = arith.cmpi uge, "); w.WriteSsa(lc); w.WriteAscii(", "); w.WriteSsa(rc); w.WriteAscii(" : i64\n"); struct (dst, MlirValKind.I1)
-            elif qualCall = 164 && cnt = 1 then // String.toBytes : string -> int array (unpack memref<?xi8> -> memref<?xi64> with extui [0..255])
+            elif qualCall = 164 && cnt = 1 then // String.toBytes : string -> int array (zero-copy memref<?xi8> when settled to i8, else extui unpack)
                 let sBuf = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.MemRefI8)
-                let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
-                let c1 = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
-                let lenIdx = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(sBuf); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : memref<?xi8>\n")
-                let dst = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi64>\n")
-                let iv = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
-                let b8 = this.FreshSsa()
-                w.WriteIndent(indent + 1); w.WriteSsa(b8); w.WriteAscii(" = memref.load "); w.WriteSsa(sBuf); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : memref<?xi8>\n")
-                let v64 = this.FreshSsa()
-                w.WriteIndent(indent + 1); w.WriteSsa(v64); w.WriteAscii(" = arith.extui "); w.WriteSsa(b8); w.WriteAscii(" : i8 to i64\n")
-                w.WriteIndent(indent + 1); w.WriteAscii("memref.store "); w.WriteSsa(v64); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : memref<?xi64>\n")
-                w.WriteIndent(indent); w.WriteAscii("}\n")
-                struct (dst, MlirValKind.MemRefI64)
-            elif qualCall = 165 && cnt = 1 then // String.fromBytes (zero-copy for byte[], element-trunc copy for int[])
+                let dstArrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
+                if dstArrK = MlirValKind.MemRefI8 then
+                    struct (sBuf, MlirValKind.MemRefI8)
+                else
+                    let dstElemK = elemKindOfMemRef dstArrK
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    let c1 = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
+                    let lenIdx = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(sBuf); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : memref<?xi8>\n")
+                    let dst = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : "); writeValKind w dstArrK; w.WriteByte('\n'B)
+                    let iv = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
+                    let b8 = this.FreshSsa()
+                    w.WriteIndent(indent + 1); w.WriteSsa(b8); w.WriteAscii(" = memref.load "); w.WriteSsa(sBuf); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : memref<?xi8>\n")
+                    let ev = this.CoerceSigned(indent + 1, b8, MlirValKind.I8, dstElemK, true)
+                    w.WriteIndent(indent + 1); w.WriteAscii("memref.store "); w.WriteSsa(ev); w.WriteAscii(", "); w.WriteSsa(dst); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : "); writeValKind w dstArrK; w.WriteByte('\n'B)
+                    w.WriteIndent(indent); w.WriteAscii("}\n")
+                    struct (dst, dstArrK)
+            elif qualCall = 165 && cnt = 1 then // String.fromBytes (zero-copy for i8 array, element-trunc copy for wider int[])
                 let srcS = ws.ArgSsaScratch.[argBase]
                 let srcK = ws.ArgKindScratch.[argBase]
                 if srcK = MlirValKind.MemRefI8 then
@@ -3093,7 +3241,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
-                    let elemK = match srcK with | MlirValKind.MemRefI32 -> MlirValKind.I32 | _ -> MlirValKind.I64
+                    let elemK = elemKindOfMemRef srcK
                     let ev = this.FreshSsa()
                     w.WriteIndent(indent + 1); w.WriteSsa(ev); w.WriteAscii(" = memref.load "); w.WriteSsa(srcS); w.WriteByte('['B); w.WriteSsa(iv); w.WriteAscii("] : "); writeValKind w srcK; w.WriteByte('\n'B)
                     let b8 = this.Coerce(indent + 1, ev, elemK, MlirValKind.I8)
@@ -3105,8 +3253,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     struct (buf, MlirValKind.MemRefI8)
             elif qualCall = 166 && cnt = 3 then // String.substring s start len -> memref<?xi8>
                 let sBuf = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.MemRefI8)
-                let startIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
-                let lenIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index)
+                let startIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                let lenIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
                 let dst = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
                 let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
@@ -3199,8 +3347,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif qualCall = 171 && cnt = 3 then // Array.sub arr start count -> new array
                 let arrS = ws.ArgSsaScratch.[argBase]
                 let arrK = ws.ArgKindScratch.[argBase]
-                let startIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
-                let lenIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index)
+                let startIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
+                let lenIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
                 if arrK >= MlirValKind.MemRefI8 then
                     let dst = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
@@ -3306,7 +3454,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 struct (env, MlirValKind.MemRefI8)
             elif qualCall = 71 && cnt = 1 then // Format.int value -> memref<?xi8>
                 usesFormatInt <- true
-                let v64 = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64)
+                let argG = baseId + ws.ArgLocalScratch.[argBase]
+                let v64 = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64, isUnsignedNode ts rev argG)
                 let sBuf = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(sBuf); w.WriteAscii(" = func.call @__phg_format_int("); w.WriteSsa(v64); w.WriteAscii(") : (i64) -> memref<?xi8>\n")
                 struct (sBuf, MlirValKind.MemRefI8)
@@ -3340,26 +3489,14 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif qualCall = 76 && cnt = 5 then // Array.blit src srcIdx dst dstIdx count -> unit
                 let srcS = ws.ArgSsaScratch.[argBase]
                 let srcK = ws.ArgKindScratch.[argBase]
-                let srcOff = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index)
+                let srcOff = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
                 let dstS = ws.ArgSsaScratch.[argBase + 2]
                 let dstK = ws.ArgKindScratch.[argBase + 2]
-                let dstOff = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 3], ws.ArgKindScratch.[argBase + 3], MlirValKind.Index)
-                let cntIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 4], ws.ArgKindScratch.[argBase + 4], MlirValKind.Index)
+                let dstOff = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 3], ws.ArgKindScratch.[argBase + 3], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 3]))
+                let cntIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 4], ws.ArgKindScratch.[argBase + 4], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 4]))
                 if srcK >= MlirValKind.MemRefI8 && dstK >= MlirValKind.MemRefI8 then
-                    let srcElemK =
-                        match srcK with
-                        | MlirValKind.MemRefI64 -> MlirValKind.I64
-                        | MlirValKind.MemRefI32 -> MlirValKind.I32
-                        | MlirValKind.MemRefF64 -> MlirValKind.F64
-                        | MlirValKind.MemRefF32 -> MlirValKind.F32
-                        | _ -> MlirValKind.I8
-                    let dstElemK =
-                        match dstK with
-                        | MlirValKind.MemRefI64 -> MlirValKind.I64
-                        | MlirValKind.MemRefI32 -> MlirValKind.I32
-                        | MlirValKind.MemRefF64 -> MlirValKind.F64
-                        | MlirValKind.MemRefF32 -> MlirValKind.F32
-                        | _ -> MlirValKind.I8
+                    let srcElemK = elemKindOfMemRef srcK
+                    let dstElemK = elemKindOfMemRef dstK
                     let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                     let c1 = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -3494,13 +3631,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let nIdx = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.Index)
                 let fnB = this.Coerce(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], MlirValKind.MemRefI8)
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
-                let elemK =
-                    match arrK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let elemK = elemKindOfMemRef arrK
                 let arrS = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(arrS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(nIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
                 let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
@@ -4290,7 +4421,17 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let tagS = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(tagS); w.WriteAscii(" = arith.constant "); w.WriteInt(ct); w.WriteAscii(" : i8\n")
                     this.StoreBytesPortable(indent, cast, 0, tagS, MlirValKind.I8)
-                    this.StoreBytesPortable(indent, cast, 8, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase])
+                    let argG = baseId + ws.ArgLocalScratch.[argBase]
+                    let argS = ws.ArgSsaScratch.[argBase]
+                    let argK = ws.ArgKindScratch.[argBase]
+                    let canonicalPayK =
+                        if argG >= 0 && argG < sn then
+                            let pk = classifyPhgType ts regBits rev.NodeType.[argG]
+                            if (isIntKind argK && argK <> MlirValKind.I1 && isIntKind pk) || (argK >= MlirValKind.MemRefI8 && pk >= MlirValKind.MemRefI8) then pk
+                            else argK
+                        else argK
+                    let payS = this.CoerceSigned(indent, argS, argK, canonicalPayK, isUnsignedNode ts rev argG)
+                    this.StoreBytesPortable(indent, cast, 8, payS, canonicalPayK)
                     struct (cast, MlirValKind.MemRefI8)
             // --- Polymorphic Non-Recursive Top-Level Function: inline monomorphization with concrete call-site arg kinds & types! ---
             elif isTopFnTarget && depth < 24 && this.IsPolymorphicNonRecursiveFn(targetG) then
@@ -4324,7 +4465,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let pStart = ws.FnParamStart.[targetG]
                 for i = 0 to cnt - 1 do
                     let pk = ws.FnParamKinds.[pStart + i]
-                    ws.ArgSsaScratch.[argBase + i] <- this.Coerce(indent, ws.ArgSsaScratch.[argBase + i], ws.ArgKindScratch.[argBase + i], pk)
+                    let argG = baseId + ws.ArgLocalScratch.[argBase + i]
+                    ws.ArgSsaScratch.[argBase + i] <- this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + i], ws.ArgKindScratch.[argBase + i], pk, isUnsignedNode ts rev argG)
                     ws.ArgKindScratch.[argBase + i] <- pk
                 let rk = ws.FnRetKind.[targetG]
                 let callS = this.FreshSsa()
@@ -4370,7 +4512,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 if argTop < argBase + totalArgs then argTop <- argBase + totalArgs
                 for i = cnt - 1 downto 0 do
                     let pk = ws.FnParamKinds.[pStart + i]
-                    ws.ArgSsaScratch.[argBase + capCnt + i] <- this.Coerce(indent, ws.ArgSsaScratch.[argBase + i], ws.ArgKindScratch.[argBase + i], pk)
+                    let argG = baseId + ws.ArgLocalScratch.[argBase + i]
+                    ws.ArgSsaScratch.[argBase + capCnt + i] <- this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + i], ws.ArgKindScratch.[argBase + i], pk, isUnsignedNode ts rev argG)
                     ws.ArgKindScratch.[argBase + capCnt + i] <- pk
                 for ci = 0 to capCnt - 1 do
                     let capDef = ws.LiftedCapDefs.[capStart + ci]
@@ -4378,7 +4521,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let cs =
                         if ws.DefSsa.[capDef] >= 0 then
                             let struct (ds, dk) = this.ReadDefSsa(indent, capDef)
-                            this.Coerce(indent, ds, dk, capK)
+                            this.CoerceSigned(indent, ds, dk, capK, isUnsignedNode ts rev capDef)
                         else this.EmitZeroValue(indent, capK)
                     ws.ArgSsaScratch.[argBase + ci] <- cs
                     ws.ArgKindScratch.[argBase + ci] <- capK
@@ -4871,7 +5014,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             let loc = rev.SyntaxOrigin.[g]
             let n = a.Nodes.[loc]
             let k = rev.NodeKind.[g]
-            let nodeMlirK = classifyPhgType ts regBits rev.NodeType.[g]
+            let nodeMlirK = classifyNodeMlirKind rev ts regBits g
 
             match k with
             | NodeKind.ExprUnit ->
@@ -4907,7 +5050,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     | TokKind.Int ->
                         let mutable iv = 0L
                         tryParseInt64Lit a.Source tok.Start tok.Length &iv |> ignore
-                        let targetK = if isIntKind nodeMlirK || nodeMlirK = MlirValKind.Index then nodeMlirK else regKind
+                        let rawTargetK = if isIntKind nodeMlirK || nodeMlirK = MlirValKind.Index then nodeMlirK else regKind
+                        let targetK =
+                            match rawTargetK with
+                            | MlirValKind.I8 when iv < -128L || iv > 255L -> regKind
+                            | MlirValKind.I16 when iv < -32768L || iv > 65535L -> regKind
+                            | MlirValKind.I32 when iv < int64 Int32.MinValue || iv > int64 UInt32.MaxValue -> regKind
+                            | _ -> rawTargetK
                         let s = this.FreshSsa()
                         w.WriteIndent(indent); w.WriteSsa(s); w.WriteAscii(" = arith.constant "); w.WriteInt64(iv)
                         w.WriteAscii(" : "); writeValKind w targetK; w.WriteByte('\n'B)
@@ -5224,25 +5373,30 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             | NodeKind.ExprPrefix ->
                 if n.Left >= 0 && n.Left < a.NodeCount then
-                    let struct (vS, vK) = this.EmitExpr(baseId + n.Left, indent, depth + 1)
+                    let innerG = baseId + n.Left
+                    let struct (vS, vK) = this.EmitExpr(innerG, indent, depth + 1)
                     let opK = if n.Token >= 0 && n.Token < a.TokenCount then a.Tokens.[n.Token].Kind else 0uy
                     let isBitNot = n.Token >= 0 && n.Token < a.TokenCount && spanEq (a.TokenSpan(n.Token)) "~~~"
                     if isBitNot && isIntKind vK then
+                        let targetK = if isIntKind nodeMlirK && intBitsOf nodeMlirK >= intBitsOf vK then nodeMlirK else vK
+                        let vc = this.CoerceSigned(indent, vS, vK, targetK, isUnsignedNode ts rev innerG)
                         let allOnes = this.FreshSsa()
-                        w.WriteIndent(indent); w.WriteSsa(allOnes); w.WriteAscii(" = arith.constant -1 : "); writeValKind w vK; w.WriteByte('\n'B)
+                        w.WriteIndent(indent); w.WriteSsa(allOnes); w.WriteAscii(" = arith.constant -1 : "); writeValKind w targetK; w.WriteByte('\n'B)
                         let dst = this.FreshSsa()
-                        w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.xori "); w.WriteSsa(vS); w.WriteAscii(", "); w.WriteSsa(allOnes); w.WriteAscii(" : "); writeValKind w vK; w.WriteByte('\n'B)
-                        struct (dst, vK)
+                        w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.xori "); w.WriteSsa(vc); w.WriteAscii(", "); w.WriteSsa(allOnes); w.WriteAscii(" : "); writeValKind w targetK; w.WriteByte('\n'B)
+                        struct (dst, targetK)
                     elif opK = TokKind.Minus then
                         if isFloatKind vK then
                             let dst = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.negf "); w.WriteSsa(vS); w.WriteAscii(" : "); writeValKind w vK; w.WriteByte('\n'B)
                             struct (dst, vK)
                         elif isIntKind vK then
-                            let z = this.EmitZeroValue(indent, vK)
+                            let targetK = if isIntKind nodeMlirK && intBitsOf nodeMlirK >= intBitsOf vK then nodeMlirK else vK
+                            let vc = this.CoerceSigned(indent, vS, vK, targetK, isUnsignedNode ts rev innerG)
+                            let z = this.EmitZeroValue(indent, targetK)
                             let dst = this.FreshSsa()
-                            w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.subi "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(vS); w.WriteAscii(" : "); writeValKind w vK; w.WriteByte('\n'B)
-                            struct (dst, vK)
+                            w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = arith.subi "); w.WriteSsa(z); w.WriteAscii(", "); w.WriteSsa(vc); w.WriteAscii(" : "); writeValKind w targetK; w.WriteByte('\n'B)
+                            struct (dst, targetK)
                         else struct (vS, vK)
                     else struct (vS, vK)
                 else
@@ -5356,11 +5510,18 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             let lUns = isUnsignedNode ts rev (baseId + n.Left)
                             let rUns = isUnsignedNode ts rev (baseId + n.Right)
                             let isUnsCmp = lUns && rUns
-                            let opK =
+                            let mutable opK =
                                 if isFloatKind lK || isFloatKind rK then MlirValKind.F64
                                 elif isIntKind lK && isIntKind rK then (if intBitsOf lK >= intBitsOf rK then lK else rK)
                                 elif isIntKind lK then lK
                                 else regKind
+                            // Mixed-sign soundness: widen one tier so unsigned [0..255] vs signed [-128..127] compares exactly!
+                            if isIntKind opK && lUns <> rUns && intBitsOf opK < 64 then
+                                opK <-
+                                    match opK with
+                                    | MlirValKind.I1 | MlirValKind.I8 -> MlirValKind.I16
+                                    | MlirValKind.I16 -> MlirValKind.I32
+                                    | _ -> MlirValKind.I64
                             let lc = this.CoerceSigned(indent, lS, lK, opK, lUns)
                             let rc = this.CoerceSigned(indent, rS, rK, opK, rUns)
                             let dst = this.FreshSsa()
@@ -5390,12 +5551,24 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             let rUns = isUnsignedNode ts rev (baseId + n.Right)
                             let isUnsDiv = lUns && rUns
                             let isUnsShr = lUns
-                            let opK =
+                            let targetK =
                                 if isFloatKind nodeMlirK then nodeMlirK
                                 elif isIntKind nodeMlirK then nodeMlirK
                                 elif isFloatKind lK then lK
                                 elif isIntKind lK then lK
                                 else regKind
+                            // Compute in a carrier wide enough for both operands AND result (sound for `/`, `%`, `>>>`, mixed-sign)!
+                            let mutable opK = targetK
+                            if isIntKind targetK then
+                                if opId <> PhgIntrinsicOp.BitAnd then
+                                    if isIntKind lK && intBitsOf lK > intBitsOf opK then opK <- lK
+                                    if isIntKind rK && intBitsOf rK > intBitsOf opK then opK <- rK
+                                if (opId = PhgIntrinsicOp.Div || opId = PhgIntrinsicOp.Rem) && lUns <> rUns && intBitsOf opK < 64 then
+                                    opK <-
+                                        match opK with
+                                        | MlirValKind.I1 | MlirValKind.I8 -> MlirValKind.I16
+                                        | MlirValKind.I16 -> MlirValKind.I32
+                                        | _ -> MlirValKind.I64
                             let lc = this.CoerceSigned(indent, lS, lK, opK, lUns)
                             let rc = this.CoerceSigned(indent, rS, rK, opK, rUns)
                             // Emit `cf.assert` divisor guard ONLY if not statically discharged AND not SMT-discharged!
@@ -5433,7 +5606,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                 | PhgIntrinsicOp.Shr -> w.WriteAscii(if isUnsShr then " = arith.shrui " else " = arith.shrsi ")
                                 | _ -> w.WriteAscii(" = arith.addi ")
                             w.WriteSsa(lc); w.WriteAscii(", "); w.WriteSsa(rc); w.WriteAscii(" : "); writeValKind w opK; w.WriteByte('\n'B)
-                            struct (dst, opK)
+                            if isIntKind targetK && intBitsOf targetK < intBitsOf opK then
+                                let trunc = this.CoerceSigned(indent, dst, opK, targetK, isUnsignedNode ts rev g)
+                                struct (trunc, targetK)
+                            else
+                                struct (dst, opK)
                 else
                     let s = this.EmitZeroValue(indent, nodeMlirK)
                     struct (s, nodeMlirK)
@@ -5497,17 +5674,23 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                     ws.DefSsa.[bG] <- bG; ws.DefKind.[bG] <- gk; ws.DefIsSlot.[bG] <- 2uy
                                     this.BindPatternToGlobal(f, headPat, bG, gk)
                                 elif isMut && isScalarKind rhsK then
+                                    let bSlotK =
+                                        let bk = classifyNodeMlirKind rev ts regBits bG
+                                        if isIntKind bk && isIntKind rhsK then
+                                            if intBitsOf bk >= intBitsOf rhsK then bk else rhsK
+                                        else rhsK
+                                    let initC = this.CoerceSigned(indent, rhsS, rhsK, bSlotK, isUnsignedNode ts rev (baseId + rhsLocal))
                                     let slot = this.FreshSsa()
-                                    w.WriteIndent(indent); w.WriteSsa(slot); w.WriteAscii(" = memref.alloca() : memref<"); writeValKind w rhsK; w.WriteAscii(">\n")
-                                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(rhsS); w.WriteAscii(", "); w.WriteSsa(slot); w.WriteAscii("[] : memref<"); writeValKind w rhsK; w.WriteAscii(">\n")
-                                    ws.DefSsa.[bG] <- slot; ws.DefKind.[bG] <- rhsK; ws.DefIsSlot.[bG] <- 1uy
-                                    this.BindPatternToSsa(f, headPat, slot, rhsK, 1uy)
-                                elif isMut && rhsK = MlirValKind.MemRefI8 then
+                                    w.WriteIndent(indent); w.WriteSsa(slot); w.WriteAscii(" = memref.alloca() : memref<"); writeValKind w bSlotK; w.WriteAscii(">\n")
+                                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(initC); w.WriteAscii(", "); w.WriteSsa(slot); w.WriteAscii("[] : memref<"); writeValKind w bSlotK; w.WriteAscii(">\n")
+                                    ws.DefSsa.[bG] <- slot; ws.DefKind.[bG] <- bSlotK; ws.DefIsSlot.[bG] <- 1uy
+                                    this.BindPatternToSsa(f, headPat, slot, bSlotK, 1uy)
+                                elif isMut && rhsK >= MlirValKind.MemRefI8 then
                                     let slot = this.FreshSsa()
-                                    w.WriteIndent(indent); w.WriteSsa(slot); w.WriteAscii(" = memref.alloca() : memref<1xmemref<?xi8>>\n")
+                                    w.WriteIndent(indent); w.WriteSsa(slot); w.WriteAscii(" = memref.alloca() : memref<1x"); writeValKind w rhsK; w.WriteAscii(">\n")
                                     let c0 = this.FreshSsa()
                                     w.WriteIndent(indent); w.WriteSsa(c0); w.WriteAscii(" = arith.constant 0 : index\n")
-                                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(rhsS); w.WriteAscii(", "); w.WriteSsa(slot); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<1xmemref<?xi8>>\n")
+                                    w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(rhsS); w.WriteAscii(", "); w.WriteSsa(slot); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<1x"); writeValKind w rhsK; w.WriteAscii(">\n")
                                     ws.DefSsa.[bG] <- slot; ws.DefKind.[bG] <- rhsK; ws.DefIsSlot.[bG] <- 3uy
                                     this.BindPatternToSsa(f, headPat, slot, rhsK, 3uy)
                                 else
@@ -5545,8 +5728,9 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             let lastTok = a.Extra.[lhsN.Left + lhsN.Right - 1]
                             if curK = MlirValKind.MemRefI8 && lastTok >= 0 && lastTok < a.TokenCount then
                                 let struct (off, fk, _) = this.ResolveRecordFieldFull(curTy, a.TokenSpan(lastTok))
-                                let cv = if isScalarKind fk then this.Coerce(indent, valS, valK, fk) else valS
-                                let stK = if isScalarKind fk then fk else valK
+                                let rhsUns = isUnsignedNode ts rev (baseId + n.Right)
+                                let cv = if isScalarKind fk || (fk >= MlirValKind.MemRefI8 && valK >= MlirValKind.MemRefI8) then this.CoerceSigned(indent, valS, valK, fk, rhsUns) else valS
+                                let stK = if isScalarKind fk || (fk >= MlirValKind.MemRefI8 && valK >= MlirValKind.MemRefI8) then fk else valK
                                 this.StoreBytesPortable(indent, curS, off, cv, stK)
                     elif lhsK = NodeKind.ExprDotGet && lhsN.Left >= 0 && lhsN.Left < a.NodeCount then
                         let tgtG = baseId + lhsN.Left
@@ -5554,18 +5738,20 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let propTok = if lhsN.Right >= 0 && lhsN.Right < a.TokenCount then lhsN.Right else lhsN.Token
                         if tgtK = MlirValKind.MemRefI8 && propTok >= 0 && propTok < a.TokenCount then
                             let struct (off, fk, _) = this.ResolveRecordFieldFull(rev.NodeType.[tgtG], a.TokenSpan(propTok))
-                            let cv = if isScalarKind fk then this.Coerce(indent, valS, valK, fk) else valS
-                            let stK = if isScalarKind fk then fk else valK
+                            let rhsUns = isUnsignedNode ts rev (baseId + n.Right)
+                            let cv = if isScalarKind fk || (fk >= MlirValKind.MemRefI8 && valK >= MlirValKind.MemRefI8) then this.CoerceSigned(indent, valS, valK, fk, rhsUns) else valS
+                            let stK = if isScalarKind fk || (fk >= MlirValKind.MemRefI8 && valK >= MlirValKind.MemRefI8) then fk else valK
                             this.StoreBytesPortable(indent, tgtS, off, cv, stK)
                     elif defG >= 0 && defG < sn then
+                        let rhsUns = isUnsignedNode ts rev (baseId + n.Right)
                         if ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 1uy then
                             let dk = ws.DefKind.[defG]
-                            let cv = this.Coerce(indent, valS, valK, dk)
+                            let cv = this.CoerceSigned(indent, valS, valK, dk, rhsUns)
                             w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(cv); w.WriteAscii(", ")
                             w.WriteSsa(ws.DefSsa.[defG]); w.WriteAscii("[] : memref<"); writeValKind w dk; w.WriteAscii(">\n")
                         elif ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 3uy then
                             let dk = ws.DefKind.[defG]
-                            let cv = this.Coerce(indent, valS, valK, dk)
+                            let cv = this.CoerceSigned(indent, valS, valK, dk, rhsUns)
                             let c0 = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(c0); w.WriteAscii(" = arith.constant 0 : index\n")
                             w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(cv); w.WriteAscii(", ")
@@ -5573,7 +5759,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         elif ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 2uy then
                             let globG = ws.DefSsa.[defG]
                             let dk = ws.DefKind.[defG]
-                            let cv = this.Coerce(indent, valS, valK, dk)
+                            let cv = this.CoerceSigned(indent, valS, valK, dk, rhsUns)
                             let gRef = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(gRef); w.WriteAscii(" = memref.get_global @gmut_"); w.WriteInt(globG)
                             w.WriteAscii(" : memref<1x"); writeValKind w dk; w.WriteAscii(">\n")
@@ -5582,7 +5768,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(cv); w.WriteAscii(", "); w.WriteSsa(gRef); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<1x"); writeValKind w dk; w.WriteAscii(">\n")
                         elif ws.FnIsTop.[defG] = 2uy then
                             let gk = ws.FnRetKind.[defG]
-                            let cv = this.Coerce(indent, valS, valK, gk)
+                            let cv = this.CoerceSigned(indent, valS, valK, gk, rhsUns)
                             let gRef = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(gRef); w.WriteAscii(" = memref.get_global @gmut_"); w.WriteInt(defG)
                             w.WriteAscii(" : memref<1x"); writeValKind w gk; w.WriteAscii(">\n")
@@ -5600,14 +5786,16 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let resS = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(resS); w.WriteAscii(" = scf.if "); w.WriteSsa(c1)
                     w.WriteAscii(" -> ("); writeValKind w resK; w.WriteAscii(") {\n")
-                    let struct (tS, tK) = this.EmitExpr(baseId + a.Extra.[n.Left + 1], indent + 1, depth + 1)
-                    let tc = this.Coerce(indent + 1, tS, tK, resK)
+                    let tG = baseId + a.Extra.[n.Left + 1]
+                    let struct (tS, tK) = this.EmitExpr(tG, indent + 1, depth + 1)
+                    let tc = this.CoerceSigned(indent + 1, tS, tK, resK, isUnsignedNode ts rev tG)
                     w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(tc); w.WriteAscii(" : "); writeValKind w resK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteAscii("} else {\n")
                     let ec =
                         if n.Right >= 3 then
-                            let struct (eS, eK) = this.EmitExpr(baseId + a.Extra.[n.Left + 2], indent + 1, depth + 1)
-                            this.Coerce(indent + 1, eS, eK, resK)
+                            let eG = baseId + a.Extra.[n.Left + 2]
+                            let struct (eS, eK) = this.EmitExpr(eG, indent + 1, depth + 1)
+                            this.CoerceSigned(indent + 1, eS, eK, resK, isUnsignedNode ts rev eG)
                         else
                             this.EmitZeroValue(indent + 1, resK)
                     w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(ec); w.WriteAscii(" : "); writeValKind w resK; w.WriteByte('\n'B)
@@ -5620,10 +5808,12 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             | NodeKind.ExprFor ->
                 if n.Right >= 4 then
                     let isDownto = byte ((n.Header >>> 8) &&& 0xFF) <> 0uy
-                    let struct (loS, loK) = this.EmitExpr(baseId + a.Extra.[n.Left + 1], indent, depth + 1)
-                    let struct (hiS, hiK) = this.EmitExpr(baseId + a.Extra.[n.Left + 2], indent, depth + 1)
-                    let loVal = this.Coerce(indent, loS, loK, regKind)
-                    let hiVal = this.Coerce(indent, hiS, hiK, regKind)
+                    let loG = baseId + a.Extra.[n.Left + 1]
+                    let hiG = baseId + a.Extra.[n.Left + 2]
+                    let struct (loS, loK) = this.EmitExpr(loG, indent, depth + 1)
+                    let struct (hiS, hiK) = this.EmitExpr(hiG, indent, depth + 1)
+                    let loVal = this.CoerceSigned(indent, loS, loK, regKind, isUnsignedNode ts rev loG)
+                    let hiVal = this.CoerceSigned(indent, hiS, hiK, regKind, isUnsignedNode ts rev hiG)
                     let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                     let c1 = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -5705,7 +5895,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let seqExprLocal = a.Extra.[n.Left + 1]
                     let bodyLocal = a.Extra.[n.Left + 2]
                     let struct (seqDescS, seqDescK) = this.EmitExpr(baseId + seqExprLocal, indent, depth + 1)
-                    let patK = if patLocal >= 0 && patLocal < a.NodeCount then classifyPhgType ts regBits rev.NodeType.[baseId + patLocal] else regKind
+                    let patK = if patLocal >= 0 && patLocal < a.NodeCount then classifyNodeMlirKind rev ts regBits (baseId + patLocal) else regKind
                     let srcTy = ts.Find(rev.NodeType.[baseId + seqExprLocal])
                     let isArraySrc = seqDescK > MlirValKind.MemRefI8 || (seqDescK = MlirValKind.MemRefI8 && (ts.Kinds.[srcTy] = PhgTypeKind.Array || ts.Kinds.[srcTy] = PhgTypeKind.ByteArray))
                     if isArraySrc then
@@ -5717,7 +5907,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let iv = this.FreshSsa()
                         w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0)
                         w.WriteAscii(" to "); w.WriteSsa(dimS); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
-                        let struct (elS, elK) = this.EmitArrayRead(g, indent + 1, seqDescS, seqDescK, iv, patK)
+                        let struct (elS, elK) = this.EmitArrayRead(g, baseId + seqExprLocal, indent + 1, seqDescS, seqDescK, iv, patK)
                         this.BindPatternWithIndent(indent + 1, f, patLocal, elS, elK, 0uy)
                         this.EmitExpr(baseId + bodyLocal, indent + 1, depth + 1) |> ignore
                         w.WriteIndent(indent); w.WriteAscii("}\n")
@@ -5908,7 +6098,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let cn = a.Nodes.[childLocal]
                         let valLocal = cn.Right
                         if valLocal >= 0 && valLocal < a.NodeCount then
-                            let struct (vS, vK) = this.EmitExpr(baseId + valLocal, indent, depth + 1)
+                            let valG = baseId + valLocal
+                            let struct (vS, vK) = this.EmitExpr(valG, indent, depth + 1)
                             let fi = i - startI
                             let off, fk =
                                 if cn.Token >= 0 && cn.Token < a.TokenCount then
@@ -5916,16 +6107,25 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                     o, k2
                                 elif fi < fCnt then layouts.FieldOffsets.[fStart + fi], vK
                                 else fi * 8, vK
-                            let cv = if isScalarKind fk then this.Coerce(indent, vS, vK, fk) else vS
-                            let storeK = if isScalarKind fk then fk else vK
+                            let useFk = isScalarKind fk || (fk >= MlirValKind.MemRefI8 && vK >= MlirValKind.MemRefI8)
+                            let cv = if useFk then this.CoerceSigned(indent, vS, vK, fk, isUnsignedNode ts rev valG) else vS
+                            let storeK = if useFk then fk else vK
                             if off < sz then
                                 this.StoreBytesPortable(indent, cast, off, cv, storeK)
                     elif childLocal >= 0 && childLocal < a.NodeCount then
-                        let struct (vS, vK) = this.EmitExpr(baseId + childLocal, indent, depth + 1)
+                        let elG = baseId + childLocal
+                        let struct (vS, vK) = this.EmitExpr(elG, indent, depth + 1)
                         let fi = i - startI
                         let off = if k = NodeKind.ExprTuple then fi * 8 elif fi < fCnt then layouts.FieldOffsets.[fStart + fi] else fi * 8
+                        let slotK =
+                            if k = NodeKind.ExprTuple then
+                                let pk = classifyPhgType ts regBits rev.NodeType.[elG]
+                                if (isIntKind vK && vK <> MlirValKind.I1 && isIntKind pk) || (vK >= MlirValKind.MemRefI8 && pk >= MlirValKind.MemRefI8) then pk
+                                else vK
+                            else vK
+                        let cv = this.CoerceSigned(indent, vS, vK, slotK, isUnsignedNode ts rev elG)
                         if off < sz then
-                            this.StoreBytesPortable(indent, cast, off, vS, vK)
+                            this.StoreBytesPortable(indent, cast, off, cv, slotK)
                 struct (cast, MlirValKind.MemRefI8)
 
             | NodeKind.ExprDotGet ->
@@ -6042,13 +6242,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             | NodeKind.ExprArrayComp ->
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
-                let elemK =
-                    match arrK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let elemK = elemKindOfMemRef arrK
                 if n.Left >= 0 && n.Left < a.NodeCount && byte (a.Nodes.[n.Left].Header &&& 0xFF) = NodeKind.ExprIndexRange then
                     let rn = a.Nodes.[n.Left]
                     let isStepped = byte ((rn.Header >>> 8) &&& 0xFF) = 1uy
@@ -6139,13 +6333,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             | NodeKind.ExprArray ->
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
-                let elemK =
-                    match arrK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let elemK = elemKindOfMemRef arrK
                 if n.Right = 1 && a.Extra.[n.Left] >= 0 && a.Extra.[n.Left] < a.NodeCount && byte (a.Nodes.[a.Extra.[n.Left]].Header &&& 0xFF) = NodeKind.ExprIndexRange then
                     let rn = a.Nodes.[a.Extra.[n.Left]]
                     let isStepped = byte ((rn.Header >>> 8) &&& 0xFF) = 1uy
@@ -6237,13 +6425,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     struct (emp, arrK)
                 else
                 let count = n.Right
-                let elemK =
-                    match arrK with
-                    | MlirValKind.MemRefI64 -> MlirValKind.I64
-                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                    | MlirValKind.MemRefF64 -> MlirValKind.F64
-                    | MlirValKind.MemRefF32 -> MlirValKind.F32
-                    | _ -> MlirValKind.I8
+                let elemK = elemKindOfMemRef arrK
                 let raw = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(raw); w.WriteAscii(" = memref.alloc() : memref<"); w.WriteInt(count); w.WriteByte('x'B); writeValKind w elemK; w.WriteAscii(">\n")
                 let cast = this.FreshSsa()
@@ -6252,14 +6434,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 for i = 0 to n.Right - 1 do
                     let elLocal = a.Extra.[n.Left + i]
                     if elLocal >= 0 && elLocal < a.NodeCount then
-                        let struct (eS, eK) = this.EmitExpr(baseId + elLocal, indent, depth + 1)
+                        let elG = baseId + elLocal
+                        let struct (eS, eK) = this.EmitExpr(elG, indent, depth + 1)
                         let ce =
                             if arrK = MlirValKind.MemRefI64 && eK = MlirValKind.MemRefI8 then
                                 usesRefBoxing <- true
                                 let h = this.FreshSsa()
                                 w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(eS); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
                                 h
-                            else this.Coerce(indent, eS, eK, elemK)
+                            else this.CoerceSigned(indent, eS, eK, elemK, isUnsignedNode ts rev elG)
                         let idxS = this.FreshSsa()
                         w.WriteIndent(indent); w.WriteSsa(idxS); w.WriteAscii(" = arith.constant "); w.WriteInt(i); w.WriteAscii(" : index\n")
                         w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(ce); w.WriteAscii(", "); w.WriteSsa(cast)
@@ -6268,10 +6451,12 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             | NodeKind.ExprIndexGet ->
                 if n.Left >= 0 && n.Right >= 0 && n.Left < a.NodeCount && n.Right < a.NodeCount then
-                    let struct (arrS, arrK) = this.EmitExpr(baseId + n.Left, indent, depth + 1)
-                    let struct (idxS, idxK) = this.EmitExpr(baseId + n.Right, indent, depth + 1)
-                    let iIdx = this.Coerce(indent, idxS, idxK, MlirValKind.Index)
-                    this.EmitArrayRead(g, indent, arrS, arrK, iIdx, nodeMlirK)
+                    let arrG = baseId + n.Left
+                    let idxG = baseId + n.Right
+                    let struct (arrS, arrK) = this.EmitExpr(arrG, indent, depth + 1)
+                    let struct (idxS, idxK) = this.EmitExpr(idxG, indent, depth + 1)
+                    let iIdx = this.CoerceSigned(indent, idxS, idxK, MlirValKind.Index, isUnsignedNode ts rev idxG)
+                    this.EmitArrayRead(g, arrG, indent, arrS, arrK, iIdx, nodeMlirK)
                 else
                     let s = this.EmitZeroValue(indent, nodeMlirK)
                     struct (s, nodeMlirK)
@@ -6281,24 +6466,20 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let lhsN = a.Nodes.[n.Left]
                     if byte (lhsN.Header &&& 0xFF) = NodeKind.ExprIndexGet && lhsN.Left >= 0 && lhsN.Right >= 0 then
                         let struct (arrS, arrK) = this.EmitExpr(baseId + lhsN.Left, indent, depth + 1)
-                        let struct (idxS, idxK) = this.EmitExpr(baseId + lhsN.Right, indent, depth + 1)
-                        let struct (valS, valK) = this.EmitExpr(baseId + n.Right, indent, depth + 1)
-                        let iIdx = this.Coerce(indent, idxS, idxK, MlirValKind.Index)
+                        let idxG = baseId + lhsN.Right
+                        let struct (idxS, idxK) = this.EmitExpr(idxG, indent, depth + 1)
+                        let valG = baseId + n.Right
+                        let struct (valS, valK) = this.EmitExpr(valG, indent, depth + 1)
+                        let iIdx = this.CoerceSigned(indent, idxS, idxK, MlirValKind.Index, isUnsignedNode ts rev idxG)
                         if arrK >= MlirValKind.MemRefI8 then
-                            let elemK =
-                                match arrK with
-                                | MlirValKind.MemRefI64 -> MlirValKind.I64
-                                | MlirValKind.MemRefI32 -> MlirValKind.I32
-                                | MlirValKind.MemRefF64 -> MlirValKind.F64
-                                | MlirValKind.MemRefF32 -> MlirValKind.F32
-                                | _ -> MlirValKind.I8
+                            let elemK = elemKindOfMemRef arrK
                             let vC =
                                 if arrK = MlirValKind.MemRefI64 && valK = MlirValKind.MemRefI8 then
                                     usesRefBoxing <- true
                                     let h = this.FreshSsa()
                                     w.WriteIndent(indent); w.WriteSsa(h); w.WriteAscii(" = func.call @__phg_box_ref("); w.WriteSsa(valS); w.WriteAscii(") : (memref<?xi8>) -> i64\n")
                                     h
-                                else this.Coerce(indent, valS, valK, elemK)
+                                else this.CoerceSigned(indent, valS, valK, elemK, isUnsignedNode ts rev valG)
                             w.WriteIndent(indent); w.WriteAscii("memref.store "); w.WriteSsa(vC); w.WriteAscii(", "); w.WriteSsa(arrS)
                             w.WriteByte('['B); w.WriteSsa(iIdx); w.WriteAscii("] : "); writeValKind w arrK; w.WriteByte('\n'B)
                 let u = this.EmitZeroValue(indent, MlirValKind.I32)
@@ -6509,7 +6690,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 struct (s, nodeMlirK)
 
     /// Helper for `Array.get` and `arr.[idx]` with Phase 3 static + Phase 5 `cvc5-1.3.0` SMT guard elision!
-    member private this.EmitArrayRead(siteG: int, indent: int, arrS: int, arrK: byte, iIdx: int, nodeMlirK: byte) : struct (int * byte) =
+    member private this.EmitArrayRead(siteG: int, arrG: int, indent: int, arrS: int, arrK: byte, iIdx: int, nodeMlirK: byte) : struct (int * byte) =
         let copIdx = ws.CollOpByNode.[siteG]
         let staticSafe = copIdx >= 0 && copIdx < rev.Regions.OpCount && rev.Regions.Ops.[copIdx].BoundsProvenSafe
         let smtSafe = isSiteKindSmtDischarged &smtElision siteG PhgObligationKind.ArrayIndexBounds
@@ -6519,13 +6700,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             w.WriteIndent(indent); w.WriteSsa(ge0); w.WriteAscii(" = arith.cmpi sge, "); w.WriteSsa(iIdx); w.WriteAscii(", "); w.WriteSsa(zIdx); w.WriteAscii(" : index\n")
             w.WriteIndent(indent); w.WriteAscii("cf.assert "); w.WriteSsa(ge0); w.WriteAscii(", \"array index negative\"\n")
         if arrK >= MlirValKind.MemRefI8 then
-            let elemK =
-                match arrK with
-                | MlirValKind.MemRefI64 -> MlirValKind.I64
-                | MlirValKind.MemRefI32 -> MlirValKind.I32
-                | MlirValKind.MemRefF64 -> MlirValKind.F64
-                | MlirValKind.MemRefF32 -> MlirValKind.F32
-                | _ -> MlirValKind.I8
+            let elemK = elemKindOfMemRef arrK
             let ld = this.FreshSsa()
             w.WriteIndent(indent); w.WriteSsa(ld); w.WriteAscii(" = memref.load "); w.WriteSsa(arrS)
             w.WriteByte('['B); w.WriteSsa(iIdx); w.WriteAscii("] : "); writeValKind w arrK; w.WriteByte('\n'B)
@@ -6534,6 +6709,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let unboxed = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(unboxed); w.WriteAscii(" = func.call @__phg_unbox_ref("); w.WriteSsa(ld); w.WriteAscii(") : (i64) -> memref<?xi8>\n")
                 struct (unboxed, MlirValKind.MemRefI8)
+            elif isIntKind elemK && isIntKind nodeMlirK && elemK <> nodeMlirK then
+                let arrIsStr = arrG >= 0 && arrG < sn && ts.KindOf(rev.NodeType.[arrG]) = PhgTypeKind.String
+                let isUns = arrIsStr || isUnsignedArrayElem rev arrG || isUnsignedNode ts rev siteG
+                let coerced = this.CoerceSigned(indent, ld, elemK, nodeMlirK, isUns)
+                struct (coerced, nodeMlirK)
             else
                 struct (ld, elemK)
         else
@@ -7328,12 +7508,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                 let baseId = rev.FileNodeBases.[f]
                                 for j = 0 to pCount - 1 do
                                     let pLocal = a.Extra.[pn.Left + 1 + j]
-                                    ws.FnParamKinds.[pStart + j] <- classifyPhgType ts regBits rev.NodeType.[baseId + pLocal]
+                                    ws.FnParamKinds.[pStart + j] <- classifyNodeMlirKind rev ts regBits (baseId + pLocal)
                                 ws.FnParamKindsCount <- pStart + pCount
                             let mutable retTy = ts.Find(rev.NodeType.[g])
                             for _ = 1 to pCount do
                                 if ts.Kinds.[retTy] = PhgTypeKind.Fun then retTy <- ts.Find(ts.Data1.[retTy])
-                            let mutable retK = classifyPhgType ts regBits retTy
+                            let mutable retK =
+                                let settledK = classifyNodeMlirKind rev ts regBits g
+                                if (rev.SelectedFlags.[g] &&& (PhgNumericFlags.Settled ||| PhgNumericFlags.ElemSettled)) <> 0uy then settledK
+                                else classifyPhgType ts regBits retTy
                             if rhsLocal >= 0 && rhsLocal < a.NodeCount then
                                 let rk = byte (a.Nodes.[rhsLocal].Header &&& 0xFF)
                                 if rk = NodeKind.ExprLazy || rk = NodeKind.ExprCompExpr || rk = NodeKind.ExprLambda || rk = NodeKind.ExprMatchLambda || rk = NodeKind.ExprInterpString || rk = NodeKind.ExprList || rk = NodeKind.ExprListComp then
@@ -7407,12 +7590,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                         let baseId = rev.FileNodeBases.[f]
                                         for j = 0 to pCount - 1 do
                                             let pLocal = a.Extra.[pn.Left + 1 + j]
-                                            ws.FnParamKinds.[pStart + j] <- classifyPhgType ts regBits rev.NodeType.[baseId + pLocal]
+                                            ws.FnParamKinds.[pStart + j] <- classifyNodeMlirKind rev ts regBits (baseId + pLocal)
                                         ws.FnParamKindsCount <- pStart + pCount
                                         let mutable retTy = ts.Find(rev.NodeType.[g])
                                         for _ = 1 to pCount do
                                             if ts.Kinds.[retTy] = PhgTypeKind.Fun then retTy <- ts.Find(ts.Data1.[retTy])
-                                        let mutable retK = classifyPhgType ts regBits retTy
+                                        let mutable retK =
+                                            let settledK = classifyNodeMlirKind rev ts regBits g
+                                            if (rev.SelectedFlags.[g] &&& (PhgNumericFlags.Settled ||| PhgNumericFlags.ElemSettled)) <> 0uy then settledK
+                                            else classifyPhgType ts regBits retTy
                                         if rhsLocal >= 0 && rhsLocal < a.NodeCount then
                                             let rk = byte (a.Nodes.[rhsLocal].Header &&& 0xFF)
                                             if rk = NodeKind.ExprLambda || rk = NodeKind.ExprLazy || rk = NodeKind.ExprCompExpr then
@@ -7717,7 +7903,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             ws.DefSsa.[mg] <- mg; ws.DefKind.[mg] <- ws.FnRetKind.[mg]; ws.DefIsSlot.[mg] <- 2uy
                             this.BindPatternToGlobal(mf, arenas.[mf].Extra.[mbn.Left], mg, ws.FnRetKind.[mg])
                 let struct (rhsS, rhsK) = this.EmitExpr(baseId + rhsLocal, 2, 0)
-                let retS = this.Coerce(2, rhsS, rhsK, retK)
+                let retS = this.CoerceSigned(2, rhsS, rhsK, retK, isUnsignedNode ts rev (baseId + rhsLocal))
                 w.WriteAscii("    func.return "); w.WriteSsa(retS); w.WriteAscii(" : "); writeValKind w retK; w.WriteByte('\n'B)
                 w.WriteAscii("  }\n")
                 emittedFns <- emittedFns + 1
@@ -8281,23 +8467,37 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                         ws.FnParamKinds.[pStart + curCi] = MlirValKind.MemRefI64 &&
                                         ts.Kinds.[clefParamTys.[curCi]] = PhgTypeKind.Array &&
                                         ts.KindOf(ts.Data0.[clefParamTys.[curCi]]) = PhgTypeKind.Option
-                                    // Check `CountedByParam` / `ReadOnlyBufferDescriptor` or `ByRef` `MemRefI8` (zero-copy buffer crossing!)
+                                    // Check `CountedByParam` / `ReadOnlyBufferDescriptor` or `ByRef` zero-copy matching MemRef width!
                                     let isExplicitCountBuf =
                                         curCi < pCount &&
-                                        ws.FnParamKinds.[pStart + curCi] = MlirValKind.MemRefI8 &&
-                                        (let ptk = ts.Kinds.[clefParamTys.[curCi]]
-                                         (isByRef && (ptk = PhgTypeKind.Array || ptk = PhgTypeKind.ByteArray || ptk = PhgTypeKind.ReadOnlyView || ptk = PhgTypeKind.String)) ||
-                                         ((ptk = PhgTypeKind.String || ptk = PhgTypeKind.ReadOnlyView || ptk = PhgTypeKind.ByteArray) &&
-                                          (match readOnlyBufBySlot.TryGetValue($"f:{f}:{bName}:{j}") with
-                                           | true, { Extent = ReadOnlyBufferExtentKind.ExplicitCount _ } -> true
-                                           | _ -> false)))
-                                    // Pure NTU: `[<ByRef(...); Abi(Uint8|Sint8|Uint32|Sint32|Float32)>] int/float array` narrowed buffer marshalling!
+                                        (let pk = ws.FnParamKinds.[pStart + curCi]
+                                         let ptk = ts.Kinds.[clefParamTys.[curCi]]
+                                         let exactByRefMemRef =
+                                             isByRef && ptk = PhgTypeKind.Array &&
+                                             match pk, dp.Type with
+                                             | MlirValKind.MemRefI8, (AbiTypeKind.UnsignedInt 8 | AbiTypeKind.SignedInt 8 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | MlirValKind.MemRefI16, (AbiTypeKind.UnsignedInt 16 | AbiTypeKind.SignedInt 16 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | MlirValKind.MemRefI32, (AbiTypeKind.UnsignedInt 32 | AbiTypeKind.SignedInt 32 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | MlirValKind.MemRefI64, (AbiTypeKind.UnsignedInt 64 | AbiTypeKind.SignedInt 64 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | MlirValKind.MemRefF32, (AbiTypeKind.Float 32 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | MlirValKind.MemRefF64, (AbiTypeKind.Float 64 | AbiTypeKind.Pointer _ | AbiTypeKind.Void) -> true
+                                             | _ -> false
+                                         exactByRefMemRef ||
+                                         (pk = MlirValKind.MemRefI8 &&
+                                          ((isByRef && (ptk = PhgTypeKind.ByteArray || ptk = PhgTypeKind.ReadOnlyView || ptk = PhgTypeKind.String)) ||
+                                           ((ptk = PhgTypeKind.String || ptk = PhgTypeKind.ReadOnlyView || ptk = PhgTypeKind.ByteArray) &&
+                                            (match readOnlyBufBySlot.TryGetValue($"f:{f}:{bName}:{j}") with
+                                             | true, { Extent = ReadOnlyBufferExtentKind.ExplicitCount _ } -> true
+                                             | _ -> false)))))
+                                    // Pure NTU: `[<ByRef(...); Abi(Uint8|Sint8|Uint16|Sint16|Uint32|Sint32|Float32)>] int/float array` narrowed buffer marshalling when wider than ABI!
                                     let narrowedByRefSpec =
-                                        if isByRef && not isOutOptHandleArr && curCi < pCount then
+                                        if isByRef && not isOutOptHandleArr && not isExplicitCountBuf && curCi < pCount then
                                             let pk = ws.FnParamKinds.[pStart + curCi]
                                             match pk, dp.Type with
-                                            | MlirValKind.MemRefI64, AbiTypeKind.UnsignedInt 8 -> ValueSome (struct (MlirValKind.MemRefI8, MlirValKind.I8, true))
-                                            | MlirValKind.MemRefI64, AbiTypeKind.SignedInt 8 -> ValueSome (struct (MlirValKind.MemRefI8, MlirValKind.I8, false))
+                                            | (MlirValKind.MemRefI64 | MlirValKind.MemRefI32 | MlirValKind.MemRefI16), AbiTypeKind.UnsignedInt 8 -> ValueSome (struct (MlirValKind.MemRefI8, MlirValKind.I8, true))
+                                            | (MlirValKind.MemRefI64 | MlirValKind.MemRefI32 | MlirValKind.MemRefI16), AbiTypeKind.SignedInt 8 -> ValueSome (struct (MlirValKind.MemRefI8, MlirValKind.I8, false))
+                                            | (MlirValKind.MemRefI64 | MlirValKind.MemRefI32), AbiTypeKind.UnsignedInt 16 -> ValueSome (struct (MlirValKind.MemRefI16, MlirValKind.I16, true))
+                                            | (MlirValKind.MemRefI64 | MlirValKind.MemRefI32), AbiTypeKind.SignedInt 16 -> ValueSome (struct (MlirValKind.MemRefI16, MlirValKind.I16, false))
                                             | MlirValKind.MemRefI64, AbiTypeKind.UnsignedInt 32 -> ValueSome (struct (MlirValKind.MemRefI32, MlirValKind.I32, true))
                                             | MlirValKind.MemRefI64, AbiTypeKind.SignedInt 32 -> ValueSome (struct (MlirValKind.MemRefI32, MlirValKind.I32, false))
                                             | MlirValKind.MemRefF64, AbiTypeKind.Float 32 -> ValueSome (struct (MlirValKind.MemRefF32, MlirValKind.F32, false))
@@ -8314,14 +8514,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                             outOptHandleSlots.Add(struct (slot, paramSsas.[curCi]))
                                             addr
                                         elif isExplicitCountBuf then
+                                            let pk = ws.FnParamKinds.[pStart + curCi]
                                             let addr = this.FreshSsa()
-                                            w.WriteAscii("    "); w.WriteSsa(addr); w.WriteAscii(" = memref.extract_aligned_pointer_as_index "); w.WriteSsa(paramSsas.[curCi]); w.WriteAscii(" : memref<?xi8> -> index\n")
+                                            w.WriteAscii("    "); w.WriteSsa(addr); w.WriteAscii(" = memref.extract_aligned_pointer_as_index "); w.WriteSsa(paramSsas.[curCi]); w.WriteAscii(" : "); writeValKind w pk; w.WriteAscii(" -> index\n")
                                             addr
                                         elif narrowedByRefSpec.IsSome then
                                             let struct (tmpMemK, tmpElemK, isUnsElem) = narrowedByRefSpec.Value
                                             let clefArrS = paramSsas.[curCi]
                                             let clefArrK = ws.FnParamKinds.[pStart + curCi]
-                                            let clefElemK = if clefArrK = MlirValKind.MemRefF64 then MlirValKind.F64 else MlirValKind.I64
+                                            let clefElemK = elemKindOfMemRef clefArrK
                                             let c0 = this.EmitZeroValue(2, MlirValKind.Index)
                                             let c1 = this.FreshSsa()
                                             w.WriteAscii("    "); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -8382,12 +8583,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         for bi = 0 to byRefTempBufs.Count - 1 do
                             let struct (tmpS, tmpMemK, clefArrS, clefArrK, isUnsElem, needsWb) = byRefTempBufs.[bi]
                             if needsWb then
-                                let tmpElemK =
-                                    match tmpMemK with
-                                    | MlirValKind.MemRefI8 -> MlirValKind.I8
-                                    | MlirValKind.MemRefI32 -> MlirValKind.I32
-                                    | _ -> MlirValKind.F32
-                                let clefElemK = if clefArrK = MlirValKind.MemRefF64 then MlirValKind.F64 else MlirValKind.I64
+                                let tmpElemK = elemKindOfMemRef tmpMemK
+                                let clefElemK = elemKindOfMemRef clefArrK
                                 let c0 = this.EmitZeroValue(2, MlirValKind.Index)
                                 let c1 = this.FreshSsa()
                                 w.WriteAscii("    "); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -8547,7 +8744,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         w.WriteAscii("    "); w.WriteSsa(uninit); w.WriteAscii(" = arith.cmpi eq, "); w.WriteSsa(fl); w.WriteAscii(", "); w.WriteSsa(z8); w.WriteAscii(" : i8\n")
                         w.WriteAscii("    scf.if "); w.WriteSsa(uninit); w.WriteAscii(" {\n")
                         let struct (rhsS, rhsK) = this.EmitExpr(baseId + rhsLocal, 3, 0)
-                        let coerced = this.Coerce(3, rhsS, rhsK, retK)
+                        let coerced = this.CoerceSigned(3, rhsS, rhsK, retK, isUnsignedNode ts rev (baseId + rhsLocal))
                         let bits = this.EmitToBits64(3, coerced, retK)
                         w.WriteAscii("      memref.store "); w.WriteSsa(bits); w.WriteAscii(", "); w.WriteSsa(gvRef); w.WriteByte('['B); w.WriteSsa(c0); w.WriteAscii("] : memref<1xi64>\n")
                         let one8 = this.FreshSsa()
@@ -8560,7 +8757,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         w.WriteAscii("    func.return "); w.WriteSsa(resV); w.WriteAscii(" : "); writeValKind w retK; w.WriteByte('\n'B)
                     else
                         let struct (rhsS, rhsK) = this.EmitExpr(baseId + rhsLocal, 2, 0)
-                        let retS = this.Coerce(2, rhsS, rhsK, retK)
+                        let retS = this.CoerceSigned(2, rhsS, rhsK, retK, isUnsignedNode ts rev (baseId + rhsLocal))
                         w.WriteAscii("    func.return "); w.WriteSsa(retS); w.WriteAscii(" : "); writeValKind w retK; w.WriteByte('\n'B)
                 w.WriteAscii("  }\n")
                 emittedFns <- emittedFns + 1
@@ -8685,7 +8882,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     if j > 0 then w.WriteAscii(", ")
                     writeValKind w ws.ArgKindScratch.[j]
                 w.WriteAscii(") -> "); writeValKind w retK; w.WriteByte('\n'B)
-                let exit32 = this.Coerce(2, callS, retK, MlirValKind.I32)
+                let exit32 = this.CoerceSigned(2, callS, retK, MlirValKind.I32, isUnsignedNode ts rev entryBindingG)
                 w.WriteAscii("    func.return "); w.WriteSsa(exit32); w.WriteAscii(" : i32\n")
                 w.WriteAscii("  }\n")
                 emittedFns <- emittedFns + 1
@@ -11014,6 +11211,50 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles : memref<262144xmemref<?xi8>>\n")
                 w.WriteAscii("    %v = memref.load %tbl[%idx] : memref<262144xmemref<?xi8>>\n")
                 w.WriteAscii("    func.return %v : memref<?xi8>\n")
+                w.WriteAscii("  }\n")
+
+            if usesRef16Boxing then
+                w.WriteAscii("  memref.global \"private\" @__phg_handles16 : memref<65536xmemref<?xi16>> = uninitialized\n")
+                w.WriteAscii("  memref.global \"private\" @__phg_htop16 : memref<1xi64> = dense<1>\n")
+                w.WriteAscii("  func.func private @__phg_box_ref16(%v: memref<?xi16>) -> i64 {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %topRef = memref.get_global @__phg_htop16 : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
+                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
+                w.WriteAscii("    %tbl = memref.get_global @__phg_handles16 : memref<65536xmemref<?xi16>>\n")
+                w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi16>>\n")
+                w.WriteAscii("    func.return %id : i64\n")
+                w.WriteAscii("  }\n")
+                w.WriteAscii("  func.func private @__phg_unbox_ref16(%id: i64) -> memref<?xi16> {\n")
+                w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
+                w.WriteAscii("    %tbl = memref.get_global @__phg_handles16 : memref<65536xmemref<?xi16>>\n")
+                w.WriteAscii("    %v = memref.load %tbl[%idx] : memref<65536xmemref<?xi16>>\n")
+                w.WriteAscii("    func.return %v : memref<?xi16>\n")
+                w.WriteAscii("  }\n")
+
+            if usesRef32Boxing then
+                w.WriteAscii("  memref.global \"private\" @__phg_handles32 : memref<65536xmemref<?xi32>> = uninitialized\n")
+                w.WriteAscii("  memref.global \"private\" @__phg_htop32 : memref<1xi64> = dense<1>\n")
+                w.WriteAscii("  func.func private @__phg_box_ref32(%v: memref<?xi32>) -> i64 {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %topRef = memref.get_global @__phg_htop32 : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
+                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
+                w.WriteAscii("    %tbl = memref.get_global @__phg_handles32 : memref<65536xmemref<?xi32>>\n")
+                w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi32>>\n")
+                w.WriteAscii("    func.return %id : i64\n")
+                w.WriteAscii("  }\n")
+                w.WriteAscii("  func.func private @__phg_unbox_ref32(%id: i64) -> memref<?xi32> {\n")
+                w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
+                w.WriteAscii("    %tbl = memref.get_global @__phg_handles32 : memref<65536xmemref<?xi32>>\n")
+                w.WriteAscii("    %v = memref.load %tbl[%idx] : memref<65536xmemref<?xi32>>\n")
+                w.WriteAscii("    func.return %v : memref<?xi32>\n")
                 w.WriteAscii("  }\n")
 
             if usesRef64Boxing then
