@@ -1410,8 +1410,40 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 res <- emitCoerce out st indent stk.[baseTop] aTy ty
             elif ck = CK_IGNORE then
                 res <- emitZero out st indent TY_UNIT
+            elif ck = CK_ABS then
+                // Branchless constant-time integer `abs` via `arith.select`!
+                let xS = emitCoerce out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
+                let z0 = emitConstI64 out st indent 0
+                let negS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st negS
+                emitStr out st " = arith.subi "
+                emitSsa out st z0
+                emitStr out st ", "
+                emitSsa out st xS
+                emitStr out st " : i64\n"
+                let isNeg = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isNeg
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st xS
+                emitStr out st ", "
+                emitSsa out st z0
+                emitStr out st " : i64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.select "
+                emitSsa out st isNeg
+                emitStr out st ", "
+                emitSsa out st negS
+                emitStr out st ", "
+                emitSsa out st xS
+                emitStr out st " : i64\n"
             elif ck = CK_PROOF_EQUALS || ck = CK_PROOF_ATMOST then
                 res <- stk.[baseTop]
+            elif ck >= CK_TRACE_OF && ck <= CK_TRACE_SAME_RESULT then
+                res <- emitZero out st indent TY_UNIT
             elif ck = CK_ARR_ZERO then
                 let nNode = ex.[argStart]
                 let nIdx = emitToIndex out st indent stk.[baseTop] ast.[nNode * 8 + 6]
@@ -3084,7 +3116,19 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
         sigId <- sigId + 1
 
 let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
-    emitStr out st "module {\n"
+    let t4f = st.[ST_T4_FLAGS]
+    if t4f <> 0 then
+        emitStr out st "module attributes { "
+        let mutable needComma = false
+        if (t4f &&& 1) <> 0 then
+            emitStr out st "clef.t4_no_fastmath = true"
+            needComma <- true
+        if (t4f &&& 2) <> 0 then
+            if needComma then emitStr out st ", "
+            emitStr out st "clef.t4_branchless_select = true"
+        emitStr out st " } {\n"
+    else
+        emitStr out st "module {\n"
     emitRuntimeHelpers st out
     // Emit extern C function declarations
     let fnCnt = st.[ST_FN_CNT]
