@@ -794,6 +794,19 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitInt out st fi
                     emitStr out st " : i64\n"
                     s
+                elif vk = 6 then
+                    // Zero-parameter top-level / module value (`let empty : int = 0`)
+                    let fi = ast.[o + 5]
+                    let retTy = sym.[SYM_FN_BASE + fi * 8 + 5]
+                    let s = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st s
+                    emitStr out st " = func.call "
+                    emitFnSymName fi src sym out st
+                    emitStr out st "() : () -> "
+                    emitMlirType out st retTy
+                    emitStr out st "\n"
+                    s
                 else
                     let ci = findConst src sym st ns nl
                     if ci >= 0 then
@@ -820,6 +833,19 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.constant "
                 emitInt out st fi
                 emitStr out st " : i64\n"
+                s
+            elif fk = 3 then
+                // Module-qualified 0-param value (`IntAddMonoid.empty`)
+                let fi = ast.[o + 5]
+                let retTy = sym.[SYM_FN_BASE + fi * 8 + 5]
+                let s = freshSsa st
+                emitIndent out st indent
+                emitSsa out st s
+                emitStr out st " = func.call "
+                emitFnSymName fi src sym out st
+                emitStr out st "() : () -> "
+                emitMlirType out st retTy
+                emitStr out st "\n"
                 s
             else
                 let lhsS = emitExpr ast.[o + 1] indent src tok ast ex stk sym strBuf st out
