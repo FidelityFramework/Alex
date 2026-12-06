@@ -2632,7 +2632,6 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
 prove rocq_at_ord_le_refl (aq: int) (rl: int) (sc: int) =
     require (0 <= aq && aq <= 1 && 0 <= rl && rl <= 1 && 0 <= sc && sc <= 1)
     ensure (aq <= aq && rl <= rl && sc <= sc)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.ord_le_trans [DIRECT]
 prove rocq_at_ord_le_trans (aq1: int) (rl1: int) (sc1: int) (aq2: int) (rl2: int) (sc2: int) (aq3: int) (rl3: int) (sc3: int) =
@@ -2642,19 +2641,16 @@ prove rocq_at_ord_le_trans (aq1: int) (rl1: int) (sc1: int) (aq2: int) (rl2: int
     require (aq1 <= aq2 && rl1 <= rl2 && sc1 <= sc2)
     require (aq2 <= aq3 && rl2 <= rl3 && sc2 <= sc3)
     ensure (aq1 <= aq3 && rl1 <= rl3 && sc1 <= sc3)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.ord_relaxed_bottom [DIRECT]
 prove rocq_at_ord_relaxed_bottom (aq: int) (rl: int) (sc: int) =
     require (0 <= aq && aq <= 1 && 0 <= rl && rl <= 1 && 0 <= sc && sc <= 1)
     ensure (0 <= aq && 0 <= rl && 0 <= sc)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.ord_seqcst_top [DIRECT]
 prove rocq_at_ord_seqcst_top (aq: int) (rl: int) (sc: int) =
     require (0 <= aq && aq <= 1 && 0 <= rl && rl <= 1 && 0 <= sc && sc <= 1)
     ensure (aq <= 1 && rl <= 1 && sc <= 1)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.release_acquire_synchronizes [DIRECT]
 prove (((2 &&& 2) <> 0 && (1 &&& 1) <> 0) && ((3 &&& 2) <> 0 && (1 &&& 1) <> 0) && ((7 &&& 2) <> 0 && (7 &&& 1) <> 0) && not ((0 &&& 2) <> 0 && (1 &&& 1) <> 0))
@@ -2707,7 +2703,6 @@ prove rocq_at_frame_extent_shift (a: int) (b: int) (s0: int) (s1: int) (s2: int)
     let shifted = (((a + b) + s0) + s1) + s2
     let baseExt = ((a + s0) + s1) + s2
     ensure (shifted = baseExt + b)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.dcont_vc_ext_exact [DECIDABLE-MODEL]
 prove rocq_at_dcont_vc_ext_exact (hdr: int) (s0: int) (s1: int) (s2: int) =
@@ -2715,7 +2710,6 @@ prove rocq_at_dcont_vc_ext_exact (hdr: int) (s0: int) (s1: int) (s2: int) =
     let tailRec = (((hdr + s0) + s1) + s2)
     let foldSum = hdr + (s0 + (s1 + (s2 + 0)))
     ensure (tailRec = foldSum)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.dcont_vc_acc_sound [DECIDABLE-MODEL]
 prove rocq_at_dcont_vc_acc_sound (reads: int array) (liveLen: int) (n: int) (k: int) =
@@ -2723,7 +2717,6 @@ prove rocq_at_dcont_vc_acc_sound (reads: int array) (liveLen: int) (n: int) (k: 
     require (for i in 0 .. n - 1 -> reads.[i] >= 0)
     require (for i in 0 .. n - 1 -> reads.[i] < liveLen)
     ensure (reads.[k] >= 0 && reads.[k] < liveLen)
-    ()
 
 // Rocq: Semantics.AtomicAndDcont.base64_len_multiple_of_4 [DIRECT]
 prove (for n in 0 .. 63 -> (((n + 2) / 3) * 4) % 4 = 0)

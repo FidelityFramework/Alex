@@ -592,7 +592,6 @@ prove rocq_p4_mmio_bind_requires_established_and_bounds (wf: int) (regionSize: i
     require (0 <= grantPerm && grantPerm <= 3 && 0 <= reqDemand && reqDemand <= 3)
     require (wf = 1 && predSt = 0 && regOff % width = 0 && regOff + width <= regionSize && (reqDemand &&& grantPerm) = reqDemand)
     ensure (wf = 1 && predSt = 0 && regOff + width <= regionSize && (reqDemand &&& grantPerm) = reqDemand)
-    ()
 
 // Rocq: Semantics.Phase4Substrates.mmio_pending_always_rejected [DIRECT]
 prove rocq_p4_mmio_pending_always_rejected (wf: int) (predSt: int) =
@@ -624,7 +623,6 @@ prove (for a1 in 0 .. 2 -> (for a2 in 0 .. 2 -> not ((a1 + 10) = (a2 + 10)) || a
 prove rocq_p4_boundary_grade_zero_transitive (g1: int) (g2: int) (joinG: int) =
     require (g1 >= 0 && g2 >= 0 && joinG >= g1 && joinG >= g2 && joinG = 0)
     ensure (g1 = 0 && g2 = 0)
-    ()
 
 // Rocq: Semantics.Phase4Substrates.boundary_grade_propagates_contact [DIRECT]
 prove rocq_p4_boundary_grade_propagates_contact (g1: int) (g2: int) =
@@ -656,13 +654,11 @@ prove rocq_p4_mbs_put_never_exceeds_capacity (cap: int) (used: int) =
     let nextUsed = used + 1
     let nextCap = cap
     ensure (nextUsed <= nextCap && nextCap = cap)
-    ()
 
 // Rocq: Semantics.Phase4Substrates.mbs_full_returns_error [DIRECT]
 prove rocq_p4_mbs_full_returns_error (cap: int) (used: int) =
     require (cap >= 0 && used >= cap)
     ensure (not (used < cap))
-    ()
 
 // Rocq: Semantics.Phase4Substrates.missing_sealing_fails_durability_gate [DIRECT]
 prove (for nv in 0 .. 1 -> (for aw in 0 .. 1 -> not (nv = 1 && aw = 1 && 0 = 1)))
@@ -691,13 +687,11 @@ prove rocq_p4_attenuate_is_monotonic (parentScope: int) (parentEpoch: int) (pare
     let childScope = reqScope
     let childEpoch = reqEpoch
     ensure ((childScope &&& parentScope) = childScope && childEpoch <= parentEpoch && parentDel = 1)
-    ()
 
 // Rocq: Semantics.Phase4Substrates.attenuate_rejects_broadening_epoch [DIRECT]
 prove rocq_p4_attenuate_rejects_broadening_epoch (parentEpoch: int) (reqEpoch: int) =
     require (parentEpoch >= 0 && reqEpoch > parentEpoch)
     ensure (not (reqEpoch <= parentEpoch))
-    ()
 
 // Rocq: Semantics.Phase4Substrates.artifact_class_injective [DIRECT]
 prove (for p1 in 0 .. 3 -> (for p2 in 0 .. 3 -> not ((p1 + 10) = (p2 + 10)) || p1 = p2))
@@ -1099,7 +1093,6 @@ prove rocq_fb_check_extent_wf_sound (ne: int) (pLen: int) (hasSelf: int) (selfId
 prove rocq_fb_check_edge_target_sound (arity: int) (ord: int) =
     require (arity >= 0 && ord >= 0 && ord < arity)
     ensure (ord < arity)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.check_lifetime_wf_sound [DECIDABLE-MODEL]
 prove rocq_fb_check_lifetime_wf_sound (lTag: int) (ownerIsHandle: int) (edgeOk: int) =
@@ -1125,7 +1118,6 @@ prove rocq_fb_check_params_wf_sound (carrierOk: int array) (extentOk: int array)
     require (for i in 0 .. n - 1 -> extentOk.[i] = 1)
     require (for i in 0 .. n - 1 -> nullOk.[i] = 1)
     ensure (carrierOk.[k] = 1 && extentOk.[k] = 1 && nullOk.[k] = 1)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.boundary_store_well_formed [DECIDABLE-MODEL]
 prove rocq_fb_boundary_store_well_formed (extOk: int array) (cbOk: int array) (ne: int) (nc: int) (ei: int) (ci: int) =
@@ -1134,7 +1126,6 @@ prove rocq_fb_boundary_store_well_formed (extOk: int array) (cbOk: int array) (n
     require (for i in 0 .. ne - 1 -> extOk.[i] = 1)
     require (for j in 0 .. nc - 1 -> cbOk.[j] = 1)
     ensure (extOk.[ei] = 1 && cbOk.[ci] = 1)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.check_fields_wf_sound [DECIDABLE-MODEL]
 prove rocq_fb_check_fields_wf_sound (isUnion: int) (minOff: int) (totalSz: int) (fOff: int) (fSz: int) (fAlign: int) =
@@ -1153,7 +1144,6 @@ prove rocq_fb_check_fields_wf_sound (isUnion: int) (minOff: int) (totalSz: int) 
 prove rocq_fb_struct_layout_wf (slSize: int) (slAlign: int) (fieldsOk: int) =
     require (slSize >= 0 && slAlign > 0 && slSize % slAlign = 0 && fieldsOk = 1)
     ensure (slAlign > 0 && slSize % slAlign = 0 && fieldsOk = 1)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.zigzag_roundtrip [DECIDABLE-MODEL]
 prove (for z in -31 .. 31 -> (z >= 0 && (((2 * z) % 2 = 0) && ((2 * z) / 2 = z))) || (z < 0 && (((2 * (-z) - 1) % 2 <> 0) && (-(((2 * (-z) - 1) + 1) / 2) = z))))
@@ -1165,14 +1155,12 @@ prove rocq_fb_take_exact_app (nsLen: int) (restLen: int) =
     let taken = nsLen
     let remaining = totalLen - taken
     ensure (taken <= totalLen && taken = nsLen && remaining = restLen)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.bare_boundary_roundtrip_exact [DECIDABLE-MODEL]
 prove rocq_fb_bare_boundary_roundtrip_exact (cTag: int) (wTag: int) (rTag: int) (eTag: int) (nTag: int) =
     require (0 <= cTag && cTag <= 7 && 0 <= wTag && wTag <= 3 && 0 <= rTag && rTag <= 2 && 0 <= eTag && eTag <= 3 && 0 <= nTag && nTag <= 1)
     let packed = (cTag &&& 7) ||| ((wTag &&& 3) <<< 3) ||| ((rTag &&& 3) <<< 5) ||| ((eTag &&& 3) <<< 7) ||| ((nTag &&& 1) <<< 9)
     prove ((packed &&& 7) = cTag && ((packed >>> 3) &&& 3) = wTag && ((packed >>> 5) &&& 3) = rTag && ((packed >>> 7) &&& 3) = eTag && ((packed >>> 9) &&& 1) = nTag)
-    ()
 
 // Rocq: Boundary.FarscapeBoundary.handle_opaque_and_niche_bijective [DIRECT]
 prove rocq_fb_handle_opaque_and_niche_bijective (w: int) (hasVal: int) (h: int) =
