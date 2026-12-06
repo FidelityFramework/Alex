@@ -1,8 +1,6 @@
 module ClefCompiler.MlirEmitter
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
+open ClefCompiler.PhgIrContract
+open ClefCompiler.PhgStore
 
 // =========================================================================
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)

@@ -1,8 +1,6 @@
 module ClefCompiler.Targets
-open ClefCompiler.Core
-open ClefCompiler.Lexer
-open ClefCompiler.Parser
-open ClefCompiler.TypeChecker
+open ClefCompiler.PhgIrContract
+open ClefCompiler.PhgStore
 open ClefCompiler.MlirEmitter
 
 // =========================================================================

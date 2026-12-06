@@ -10,8 +10,6 @@ word_size = 64
 
 [dependencies]
 Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
-ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
-ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
 
 [build]
 output_kind = "library"
