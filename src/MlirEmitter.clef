@@ -12,13 +12,13 @@ let isI64MemRefTy (ty: int) : bool =
     ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_FN_BASE)
 
 let isMemRefTy (ty: int) : bool =
-    ty = TY_STR || isI64MemRefTy ty
+    ty = TY_STR || ty = TY_OCTET_ARR || isI64MemRefTy ty
 
 let emitMlirType (out: int array) (st: int array) (ty: int) : unit =
     if ty = TY_INT then emitStr out st "i64"
     elif ty = TY_BOOL then emitStr out st "i1"
     elif ty = TY_UNIT || ty = TY_CHAR then emitStr out st "i32"
-    elif ty = TY_STR then emitStr out st "memref<?xi8>"
+    elif ty = TY_STR || ty = TY_OCTET_ARR then emitStr out st "memref<?xi8>"
     elif isI64MemRefTy ty then emitStr out st "memref<?xi64>"
     else emitStr out st "i64"
 
@@ -93,7 +93,7 @@ let emitCoerce (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy:
 let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
     if ty = TY_INT || ty >= TY_FN_BASE then
         ssa
-    elif ty = TY_STR then
+    elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
         emitIndent out st indent
         emitSsa out st r
@@ -123,7 +123,7 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
 let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
     if ty = TY_INT || ty >= TY_FN_BASE then
         ssa
-    elif ty = TY_STR then
+    elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
         emitIndent out st indent
         emitSsa out st r
@@ -1171,6 +1171,14 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st ld
                 emitStr out st " : i8 to i32\n"
                 ch
+            elif at = TY_OCTET_ARR then
+                let bv = freshSsa st
+                emitIndent out st indent
+                emitSsa out st bv
+                emitStr out st " = arith.extui "
+                emitSsa out st ld
+                emitStr out st " : i8 to i64\n"
+                bv
             else
                 ld
         elif k = NK_LENGTH then
@@ -1487,7 +1495,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitSsa out st c1
                 emitStr out st " = arith.constant 1 : index\n"
-                let zElem = emitZero out st indent TY_INT
+                let zElem =
+                    if ty = TY_OCTET_ARR then
+                        let z8 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st z8
+                        emitStr out st " = arith.constant 0 : i8\n"
+                        z8
+                    else
+                        emitZero out st indent TY_INT
                 let iv = freshSsa st
                 emitIndent out st indent
                 emitStr out st "scf.for "
@@ -1565,9 +1581,28 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st "] : "
                 emitMlirType out st srcTy
                 emitStr out st "\n"
+                let stVal =
+                    if srcTy = TY_OCTET_ARR && dstTy <> TY_OCTET_ARR then
+                        let extS = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st extS
+                        emitStr out st " = arith.extui "
+                        emitSsa out st ld
+                        emitStr out st " : i8 to i64\n"
+                        extS
+                    elif srcTy <> TY_OCTET_ARR && dstTy = TY_OCTET_ARR then
+                        let trS = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st trS
+                        emitStr out st " = arith.trunci "
+                        emitSsa out st ld
+                        emitStr out st " : i64 to i8\n"
+                        trS
+                    else
+                        ld
                 emitIndent out st (indent + 1)
                 emitStr out st "memref.store "
-                emitSsa out st ld
+                emitSsa out st stVal
                 emitStr out st ", "
                 emitSsa out st dstS
                 emitStr out st "["
@@ -1630,6 +1665,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitSsa out st stk.[baseTop + 1]
                         emitStr out st ") : (memref<?xi8>) -> i64\n"
                         bx
+                    elif ty = TY_OCTET_ARR then
+                        let v64 = emitCoerce out st indent stk.[baseTop + 1] ast.[vNode * 8 + 6] TY_INT
+                        let v8 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st v8
+                        emitStr out st " = arith.trunci "
+                        emitSsa out st v64
+                        emitStr out st " : i64 to i8\n"
+                        v8
                     else
                         emitCoerce out st indent stk.[baseTop + 1] ast.[vNode * 8 + 6] TY_INT
                 let iv = freshSsa st
@@ -1695,7 +1739,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st dst
                 emitStr out st " = memref.alloc("
                 emitSsa out st lenIdx
-                emitStr out st ") : memref<?xi64>\n"
+                emitStr out st ") : "
+                emitMlirType out st ty
+                emitStr out st "\n"
                 let iv = freshSsa st
                 emitIndent out st indent
                 emitStr out st "scf.for "
@@ -1715,25 +1761,36 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st "["
                 emitSsa out st iv
                 emitStr out st "] : memref<?xi8>\n"
-                let v64 = freshSsa st
-                emitIndent out st (indent + 1)
-                emitSsa out st v64
-                emitStr out st " = arith.extui "
-                emitSsa out st b8
-                emitStr out st " : i8 to i64\n"
-                emitIndent out st (indent + 1)
-                emitStr out st "memref.store "
-                emitSsa out st v64
-                emitStr out st ", "
-                emitSsa out st dst
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : memref<?xi64>\n"
+                if ty = TY_OCTET_ARR then
+                    emitIndent out st (indent + 1)
+                    emitStr out st "memref.store "
+                    emitSsa out st b8
+                    emitStr out st ", "
+                    emitSsa out st dst
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
+                else
+                    let v64 = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st v64
+                    emitStr out st " = arith.extui "
+                    emitSsa out st b8
+                    emitStr out st " : i8 to i64\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "memref.store "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st dst
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi64>\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- dst
             elif ck = CK_STR_FROMBYTES then
                 let sBuf = stk.[baseTop]
+                let srcTy = ast.[ex.[argStart] * 8 + 6]
                 let c0 = freshSsa st
                 emitIndent out st indent
                 emitSsa out st c0
@@ -1749,7 +1806,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st sBuf
                 emitStr out st ", "
                 emitSsa out st c0
-                emitStr out st " : memref<?xi64>\n"
+                emitStr out st " : "
+                emitMlirType out st srcTy
+                emitStr out st "\n"
                 let dst = freshSsa st
                 emitIndent out st indent
                 emitSsa out st dst
@@ -1767,28 +1826,46 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " step "
                 emitSsa out st c1
                 emitStr out st " {\n"
-                let v64 = freshSsa st
-                emitIndent out st (indent + 1)
-                emitSsa out st v64
-                emitStr out st " = memref.load "
-                emitSsa out st sBuf
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : memref<?xi64>\n"
-                let b8 = freshSsa st
-                emitIndent out st (indent + 1)
-                emitSsa out st b8
-                emitStr out st " = arith.trunci "
-                emitSsa out st v64
-                emitStr out st " : i64 to i8\n"
-                emitIndent out st (indent + 1)
-                emitStr out st "memref.store "
-                emitSsa out st b8
-                emitStr out st ", "
-                emitSsa out st dst
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : memref<?xi8>\n"
+                if srcTy = TY_OCTET_ARR then
+                    let b8 = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st b8
+                    emitStr out st " = memref.load "
+                    emitSsa out st sBuf
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "memref.store "
+                    emitSsa out st b8
+                    emitStr out st ", "
+                    emitSsa out st dst
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
+                else
+                    let v64 = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st v64
+                    emitStr out st " = memref.load "
+                    emitSsa out st sBuf
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi64>\n"
+                    let b8 = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st b8
+                    emitStr out st " = arith.trunci "
+                    emitSsa out st v64
+                    emitStr out st " : i64 to i8\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "memref.store "
+                    emitSsa out st b8
+                    emitStr out st ", "
+                    emitSsa out st dst
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- dst
@@ -2157,6 +2234,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitSsa out st rhsS0
                     emitStr out st ") : (memref<?xi8>) -> i64\n"
                     bx
+                elif at = TY_OCTET_ARR then
+                    let v64 = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] TY_INT
+                    let v8 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st v8
+                    emitStr out st " = arith.trunci "
+                    emitSsa out st v64
+                    emitStr out st " : i64 to i8\n"
+                    v8
                 else
                     emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] TY_INT
             emitIndent out st indent
