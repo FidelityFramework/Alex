@@ -1503,7 +1503,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let mutable pSteps = 0
                         while curP >= 0 && curP < sn && tgtBind < 0 && pSteps < 8 do
                             let pk = rev.NodeKind.[curP]
-                            if pk = NodeKind.Binding then tgtBind <- curP
+                            if pk = NodeKind.Binding || pk = NodeKind.ValDecl then tgtBind <- curP
                             elif pk = NodeKind.PatNamed || pk = NodeKind.PatTyped || pk = NodeKind.PatParen || pk = NodeKind.PatAttrib || pk = NodeKind.PatAs || pk = NodeKind.PatLongIdent then
                                 curP <- rev.Parent.[curP]
                             else pSteps <- 8
@@ -1954,7 +1954,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let mutable st = 0
                         while cp >= 0 && cp < sn && bG < 0 && st < 6 do
                             let pk = rev.NodeKind.[cp]
-                            if pk = NodeKind.Binding then bG <- cp
+                            if pk = NodeKind.Binding || pk = NodeKind.ValDecl then bG <- cp
                             elif pk = NodeKind.PatNamed || pk = NodeKind.PatTyped || pk = NodeKind.PatParen || pk = NodeKind.PatAttrib || pk = NodeKind.PatLongIdent then
                                 cp <- rev.Parent.[cp]
                             else st <- 6
@@ -2126,7 +2126,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                             let mutable cp = defG
                             let mutable st = 0
                             while cp >= 0 && cp < sn && bG < 0 && st < 6 do
-                                if rev.NodeKind.[cp] = NodeKind.Binding then bG <- cp
+                                if rev.NodeKind.[cp] = NodeKind.Binding || rev.NodeKind.[cp] = NodeKind.ValDecl then bG <- cp
                                 else cp <- rev.Parent.[cp]
                                 st <- st + 1
                             if bG >= 0 then
@@ -7481,7 +7481,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         let ta = arenas.[tf]
                         let tbn = ta.Nodes.[rev.SyntaxOrigin.[targetG]]
                         let tAttrsId = if tbn.Right >= 4 then ta.Extra.[tbn.Left + 3] else -1
-                        if tbn.Right >= 2 && (tryExtractFidelityExternSymbol &arenas.[tf] tAttrsId).IsNone then
+                        if rev.NodeKind.[targetG] = NodeKind.Binding && tbn.Right >= 2 && (tryExtractFidelityExternSymbol &arenas.[tf] tAttrsId).IsNone then
                             let thp = ta.Extra.[tbn.Left]
                             if thp >= 0 && thp < ta.NodeCount && i + 1 < ta.Nodes.[thp].Right then
                                 if this.ParamHasZeroRefs(tf, ta.Extra.[ta.Nodes.[thp].Left + 1 + i]) then
@@ -8775,6 +8775,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         if tgt >= 0 && tgt < sn then
                             Bitset.set rev.Reachable tgt
                             fnPtrTargetSet.Add(tgt) |> ignore
+                elif rev.NodeKind.[g] = NodeKind.ValDecl then
+                    let f = int rev.NodeFile.[g]
+                    let a = arenas.[f]
+                    let bn = a.Nodes.[rev.SyntaxOrigin.[g]]
+                    if (byte ((bn.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && bn.Right >= 4 then
+                        let nameSp = this.ExtractBindingNameSpan(g)
+                        if nameSp.Length > 0 then
+                            let nm = System.Text.Encoding.UTF8.GetString(nameSp)
+                            bindingByShortKey.[$"f:{f}:{nm}"] <- g
                 elif rev.NodeKind.[g] = NodeKind.Binding then
                     let p = rev.Parent.[g]
                     if p >= 0 && p < sn && rev.NodeKind.[p] = NodeKind.LetDecl then
@@ -8969,16 +8978,47 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     | BorrowedNulTerminated -> ()
                 | _ -> ()
 
-            // Pass 1a: Collect reachable top-level `Binding` functions, values, and module-level mutable globals!
+            // Helper to resolve attributes of a top-level `Binding` or callable `ValDecl` (including anonymous-module first-decl fallback attrs!)
+            let getTopDeclAttrsId (f: int) (g: int) : int =
+                let a = arenas.[f]
+                let loc = rev.SyntaxOrigin.[g]
+                let bn = a.Nodes.[loc]
+                let direct = if bn.Right >= 4 then a.Extra.[bn.Left + 3] else -1
+                if direct >= 0 then direct
+                else
+                    let pG = rev.Parent.[g]
+                    if pG >= 0 && pG < sn && rev.NodeKind.[pG] = NodeKind.Module then
+                        let pLoc = rev.SyntaxOrigin.[pG]
+                        let pn = a.Nodes.[pLoc]
+                        if pn.Right >= 3 && a.Extra.[pn.Left] < 0 && a.Extra.[pn.Left + 2] = loc then a.Extra.[pn.Left + 1]
+                        else -1
+                    elif pG >= 0 && pG < sn && rev.NodeKind.[pG] = NodeKind.LetDecl then
+                        let gpG = rev.Parent.[pG]
+                        if gpG >= 0 && gpG < sn && rev.NodeKind.[gpG] = NodeKind.Module then
+                            let gpLoc = rev.SyntaxOrigin.[gpG]
+                            let gpn = a.Nodes.[gpLoc]
+                            if gpn.Right >= 3 && a.Extra.[gpn.Left] < 0 && a.Extra.[gpn.Left + 2] = rev.SyntaxOrigin.[pG] then a.Extra.[gpn.Left + 1]
+                            else -1
+                        else -1
+                    else -1
+
+            // Pass 1a: Collect reachable top-level `Binding` / callable `ValDecl` externs, values, and module-level mutable globals!
             // Guaranteed closed under calls by `PhgInvariants.reachable_closure_emission_closed`!
             for g = 0 to sn - 1 do
-                if rev.NodeKind.[g] = NodeKind.Binding && Bitset.test rev.Reachable g then
-                    let p = rev.Parent.[g]
-                    if p >= 0 && p < sn && rev.NodeKind.[p] = NodeKind.LetDecl then
+                let nkG = rev.NodeKind.[g]
+                let isTopBind =
+                    nkG = NodeKind.Binding &&
+                    (let p = rev.Parent.[g] in p >= 0 && p < sn && rev.NodeKind.[p] = NodeKind.LetDecl)
+                let isTopCallableVal =
+                    nkG = NodeKind.ValDecl &&
+                    (let f0 = int rev.NodeFile.[g]
+                     let n0 = arenas.[f0].Nodes.[rev.SyntaxOrigin.[g]]
+                     (byte ((n0.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && n0.Right >= 4)
+                if (isTopBind || isTopCallableVal) && Bitset.test rev.Reachable g then
                         let f = int rev.NodeFile.[g]
                         let a = arenas.[f]
                         let bn = a.Nodes.[rev.SyntaxOrigin.[g]]
-                        if bn.Right >= 2 && not (isDescriptorQuoteBinding &arenas.[f] ts &rev g) then
+                        if bn.Right >= 2 && (isTopCallableVal || not (isDescriptorQuoteBinding &arenas.[f] ts &rev g)) then
                             let headPat = a.Extra.[bn.Left]
                             let rhsLocal = a.Extra.[bn.Left + 1]
                             let isMut = (byte ((bn.Header >>> 8) &&& 0xFF) &&& 2uy) <> 0uy
@@ -9673,9 +9713,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             for fi = 0 to topFuncCount - 1 do
                 let bG = ws.TopFuncs.[fi]
                 let f = int rev.NodeFile.[bG]
-                let a = arenas.[f]
-                let bn = a.Nodes.[rev.SyntaxOrigin.[bG]]
-                let attrsId = if bn.Right >= 4 then a.Extra.[bn.Left + 3] else -1
+                let attrsId = getTopDeclAttrsId f bG
                 match tryExtractFidelityExtern &arenas.[f] attrsId with
                 | Some (struct (extLib, extSym)) ->
                     if extSym <> "malloc" && extSym <> "calloc" && extSym <> "free" then
@@ -9879,7 +9917,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let bn = a.Nodes.[rev.SyntaxOrigin.[bG]]
                 let headPat = a.Extra.[bn.Left]
                 let rhsLocal = a.Extra.[bn.Left + 1]
-                let attrsId = if bn.Right >= 4 then a.Extra.[bn.Left + 3] else -1
+                let attrsId = getTopDeclAttrsId f bG
                 let extSymOpt = tryExtractFidelityExternSymbol &arenas.[f] attrsId
                 let pStart = ws.FnParamStart.[bG]
                 let pCount = ws.FnParamCount.[bG]
