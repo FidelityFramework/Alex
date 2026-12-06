@@ -1442,7 +1442,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " : i64\n"
             elif ck = CK_PROOF_EQUALS || ck = CK_PROOF_ATMOST then
                 res <- stk.[baseTop]
-            elif ck >= CK_TRACE_OF && ck <= CK_TRACE_SAME_RESULT then
+            elif ck >= CK_TRACE_OF && ck <= CK_DIST_DIVERGENCE then
                 res <- emitZero out st indent TY_UNIT
             elif ck = CK_ARR_ZERO then
                 let nNode = ex.[argStart]
