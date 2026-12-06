@@ -18,6 +18,7 @@ let emitMlirType (out: int array) (st: int array) (ty: int) : unit =
     if ty = TY_INT then emitStr out st "i64"
     elif ty = TY_BOOL then emitStr out st "i1"
     elif ty = TY_UNIT || ty = TY_CHAR then emitStr out st "i32"
+    elif isFloatTy ty then emitStr out st "f64"
     elif ty = TY_STR || ty = TY_OCTET_ARR then emitStr out st "memref<?xi8>"
     elif isI64MemRefTy ty then emitStr out st "memref<?xi64>"
     else emitStr out st "i64"
@@ -51,6 +52,8 @@ let emitZero (out: int array) (st: int array) (indent: int) (ty: int) : int =
         emitSsa out st s
         if ty = TY_BOOL then
             emitStr out st " = arith.constant false\n"
+        elif isFloatTy ty then
+            emitStr out st " = arith.constant 0.0 : f64\n"
         else
             emitStr out st " = arith.constant 0 : "
             emitMlirType out st ty
@@ -59,6 +62,7 @@ let emitZero (out: int array) (st: int array) (indent: int) (ty: int) : int =
 
 let emitCoerce (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) (dstTy: int) : int =
     if srcTy = dstTy then ssa
+    elif isFloatTy srcTy && isFloatTy dstTy then ssa
     elif isMemRefTy srcTy || isMemRefTy dstTy then ssa
     else
         let sb = mlirBits srcTy
@@ -91,7 +95,15 @@ let emitCoerce (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy:
             r
 
 let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
-    if ty = TY_INT || ty >= TY_FN_BASE then
+    if isFloatTy ty then
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = arith.bitcast "
+        emitSsa out st ssa
+        emitStr out st " : f64 to i64\n"
+        r
+    elif ty = TY_INT || ty >= TY_FN_BASE then
         ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
@@ -121,7 +133,15 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
         r
 
 let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
-    if ty = TY_INT || ty >= TY_FN_BASE then
+    if isFloatTy ty then
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = arith.bitcast "
+        emitSsa out st ssa
+        emitStr out st " : i64 to f64\n"
+        r
+    elif ty = TY_INT || ty >= TY_FN_BASE then
         ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
@@ -761,6 +781,30 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             emitMlirType out st ty
             emitStr out st "\n"
             s
+        elif k = NK_FLOAT then
+            let ti = ast.[o + 1]
+            let fs = tokStart tok ti
+            let fl = tokLen tok ti
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant "
+            let mutable hasDot = false
+            let mutable ePos = -1
+            let mutable fi2 = 0
+            while fi2 < fl do
+                let ch = src.[fs + fi2]
+                if ch = 46 then hasDot <- true
+                elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                fi2 <- fi2 + 1
+            if not hasDot && ePos >= 0 then
+                emitSlice out st src fs ePos
+                emitStr out st ".0"
+                emitSlice out st src (fs + ePos) (fl - ePos)
+            else
+                emitSlice out st src fs fl
+            emitStr out st " : f64\n"
+            s
         elif k = NK_BOOL then
             let s = freshSsa st
             emitIndent out st indent
@@ -963,18 +1007,27 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let subS = emitExpr subN indent src tok ast ex stk sym strBuf st out
                 let subTy = ast.[subN * 8 + 6]
                 if op = TK_MINUS then
-                    let z = emitZero out st indent subTy
-                    let r = freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st r
-                    emitStr out st " = arith.subi "
-                    emitSsa out st z
-                    emitStr out st ", "
-                    emitSsa out st subS
-                    emitStr out st " : "
-                    emitMlirType out st subTy
-                    emitStr out st "\n"
-                    r
+                    if isFloatTy subTy then
+                        let r = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st r
+                        emitStr out st " = arith.negf "
+                        emitSsa out st subS
+                        emitStr out st " : f64\n"
+                        r
+                    else
+                        let z = emitZero out st indent subTy
+                        let r = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st r
+                        emitStr out st " = arith.subi "
+                        emitSsa out st z
+                        emitStr out st ", "
+                        emitSsa out st subS
+                        emitStr out st " : "
+                        emitMlirType out st subTy
+                        emitStr out st "\n"
+                        r
                 elif op = TK_NOT then
                     let t1 = freshSsa st
                     emitIndent out st indent
@@ -1141,7 +1194,36 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 else
                     let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
                     let rS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
-                    if (op = TK_EQ || op = TK_NEQ) && lt = TY_STR then
+                    if op = TK_PLUS && lt = TY_STR && rt = TY_STR then
+                        let catS = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st catS
+                        emitStr out st " = func.call @__phg_str_concat2("
+                        emitSsa out st lS
+                        emitStr out st ", "
+                        emitSsa out st rS0
+                        emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> memref<?xi8>\n"
+                        catS
+                    elif isFloatTy lt then
+                        let res = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st res
+                        if op = TK_PLUS then emitStr out st " = arith.addf "
+                        elif op = TK_MINUS then emitStr out st " = arith.subf "
+                        elif op = TK_STAR then emitStr out st " = arith.mulf "
+                        elif op = TK_SLASH then emitStr out st " = arith.divf "
+                        elif op = TK_EQ then emitStr out st " = arith.cmpf oeq, "
+                        elif op = TK_NEQ then emitStr out st " = arith.cmpf one, "
+                        elif op = TK_LT then emitStr out st " = arith.cmpf olt, "
+                        elif op = TK_LE then emitStr out st " = arith.cmpf ole, "
+                        elif op = TK_GT then emitStr out st " = arith.cmpf ogt, "
+                        else emitStr out st " = arith.cmpf oge, "
+                        emitSsa out st lS
+                        emitStr out st ", "
+                        emitSsa out st rS0
+                        emitStr out st " : f64\n"
+                        res
+                    elif (op = TK_EQ || op = TK_NEQ) && lt = TY_STR then
                         let eqS = freshSsa st
                         emitIndent out st indent
                         emitSsa out st eqS
@@ -1798,6 +1880,156 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = func.call @__phg_format_int("
                 emitSsa out st v64
                 emitStr out st ") : (i64) -> memref<?xi8>\n"
+            elif ck = CK_FMT_FLOAT then
+                let i64v = freshSsa st
+                emitIndent out st indent
+                emitSsa out st i64v
+                emitStr out st " = arith.fptosi "
+                emitSsa out st stk.[baseTop]
+                emitStr out st " : f64 to i64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_format_int("
+                emitSsa out st i64v
+                emitStr out st ") : (i64) -> memref<?xi8>\n"
+            elif ck = CK_FLOAT_CONV then
+                let aTy = ast.[ex.[argStart] * 8 + 6]
+                if isFloatTy aTy then
+                    res <- stk.[baseTop]
+                else
+                    let v64 = emitCoerce out st indent stk.[baseTop] aTy TY_INT
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.sitofp "
+                    emitSsa out st v64
+                    emitStr out st " : i64 to f64\n"
+            elif ck = CK_FLOAT_FLOOR || ck = CK_FLOAT_CEIL || ck = CK_FLOAT_ROUND || ck = CK_FLOAT_TRUNC then
+                let i64v = freshSsa st
+                emitIndent out st indent
+                emitSsa out st i64v
+                emitStr out st " = arith.fptosi "
+                emitSsa out st stk.[baseTop]
+                emitStr out st " : f64 to i64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.sitofp "
+                emitSsa out st i64v
+                emitStr out st " : i64 to f64\n"
+            elif ck = CK_MIN || ck = CK_MAX then
+                let aTy = ast.[ex.[argStart] * 8 + 6]
+                let aS = stk.[baseTop]
+                let bS = stk.[baseTop + 1]
+                let cmpS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmpS
+                if isFloatTy aTy then
+                    if ck = CK_MIN then emitStr out st " = arith.cmpf olt, "
+                    else emitStr out st " = arith.cmpf ogt, "
+                else
+                    if ck = CK_MIN then emitStr out st " = arith.cmpi slt, "
+                    else emitStr out st " = arith.cmpi sgt, "
+                emitSsa out st aS
+                emitStr out st ", "
+                emitSsa out st bS
+                emitStr out st " : "
+                emitMlirType out st aTy
+                emitStr out st "\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.select "
+                emitSsa out st cmpS
+                emitStr out st ", "
+                emitSsa out st aS
+                emitStr out st ", "
+                emitSsa out st bS
+                emitStr out st " : "
+                emitMlirType out st aTy
+                emitStr out st "\n"
+            elif ck = CK_SIGN then
+                let v64 = emitCoerce out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
+                let c0 = emitConstI64 out st indent 0
+                let c1 = emitConstI64 out st indent 1
+                let cm1 = emitConstI64 out st indent (-1)
+                let isPos = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isPos
+                emitStr out st " = arith.cmpi sgt, "
+                emitSsa out st v64
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : i64\n"
+                let isNeg = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isNeg
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st v64
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : i64\n"
+                let p1 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st p1
+                emitStr out st " = arith.select "
+                emitSsa out st isPos
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : i64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.select "
+                emitSsa out st isNeg
+                emitStr out st ", "
+                emitSsa out st cm1
+                emitStr out st ", "
+                emitSsa out st p1
+                emitStr out st " : i64\n"
+            elif ck = CK_CLAMP then
+                let loS = stk.[baseTop]
+                let hiS = stk.[baseTop + 1]
+                let xS = stk.[baseTop + 2]
+                let isLt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isLt
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st xS
+                emitStr out st ", "
+                emitSsa out st loS
+                emitStr out st " : i64\n"
+                let c1 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st c1
+                emitStr out st " = arith.select "
+                emitSsa out st isLt
+                emitStr out st ", "
+                emitSsa out st loS
+                emitStr out st ", "
+                emitSsa out st xS
+                emitStr out st " : i64\n"
+                let isGt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isGt
+                emitStr out st " = arith.cmpi sgt, "
+                emitSsa out st c1
+                emitStr out st ", "
+                emitSsa out st hiS
+                emitStr out st " : i64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.select "
+                emitSsa out st isGt
+                emitStr out st ", "
+                emitSsa out st hiS
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : i64\n"
             elif ck = CK_STR_TOBYTES then
                 let sBuf = stk.[baseTop]
                 let c0 = freshSsa st
