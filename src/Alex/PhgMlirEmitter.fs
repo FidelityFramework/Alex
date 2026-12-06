@@ -99,7 +99,7 @@ let private classifyPhgType (ts: PhgTypeStore) (regBits: int) (tyId: int) : byte
             | PhgTypeKind.NativeInt | PhgTypeKind.UNativeInt | PhgTypeKind.CHandle -> MlirValKind.Index
             | PhgTypeKind.Float32 -> MlirValKind.F32
             | PhgTypeKind.Float64 | PhgTypeKind.Decimal -> MlirValKind.F64
-            | PhgTypeKind.Measure -> go ts.Data0.[cur] (depth + 1)
+            | PhgTypeKind.Measure | PhgTypeKind.Neg | PhgTypeKind.Frac -> go ts.Data0.[cur] (depth + 1)
             | PhgTypeKind.String | PhgTypeKind.ByteArray | PhgTypeKind.ReadOnlyView | PhgTypeKind.Record | PhgTypeKind.Union
             | PhgTypeKind.Tuple | PhgTypeKind.Option | PhgTypeKind.Result | PhgTypeKind.List | PhgTypeKind.Seq
             | PhgTypeKind.Map | PhgTypeKind.Set | PhgTypeKind.Async
@@ -148,7 +148,7 @@ let private isUnsignedPhgType (ts: PhgTypeStore) (tyId: int) : bool =
             match ts.Kinds.[cur] with
             | PhgTypeKind.UInt8 | PhgTypeKind.UInt16 | PhgTypeKind.UInt32 | PhgTypeKind.UInt64
             | PhgTypeKind.UInt | PhgTypeKind.UNativeInt | PhgTypeKind.Char | PhgTypeKind.Bool -> true
-            | PhgTypeKind.Measure -> go ts.Data0.[cur] (depth + 1)
+            | PhgTypeKind.Measure | PhgTypeKind.Neg | PhgTypeKind.Frac -> go ts.Data0.[cur] (depth + 1)
             | _ -> false
     go tyId 0
 
@@ -1772,6 +1772,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     else 0
                 elif spanEq ms "Subscription" then
                     if spanEq os "dispose" then 303 else 0
+                elif spanEq ms "Neg" then
+                    if spanEq os "eta" then 310
+                    elif spanEq os "eps" then 311
+                    elif spanEq os "adjoint" then 312
+                    else 0
+                elif spanEq ms "Frac" then
+                    if spanEq os "alloc" then 313
+                    elif spanEq os "discharge" then 314
+                    else 0
                 elif spanEq ms "FnPtr" then
                     if spanEq os "ofFunction" || spanEq os "ofExtern" then 57
                     elif spanEq os "fromSymbol" then 58
@@ -3891,6 +3900,62 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 | _ ->
                     let u = this.EmitZeroValue(indent, MlirValKind.I64)
                     struct (u, MlirValKind.I64)
+            // --- Stage 2: Compact-Closed Neg<'A> & Value-Indexed Frac<'A> Lowering (310..314) ---
+            elif qualCall >= 310 && qualCall <= 314 then
+                match qualCall with
+                | 310 -> // Neg.eta () -> 16-byte dual pair (0, 0)
+                    let buf = this.AllocHeapBytes(indent, 16)
+                    let z = this.EmitZeroValue(indent, regKind)
+                    this.StoreBytesPortable(indent, buf, 0, z, regKind)
+                    this.StoreBytesPortable(indent, buf, 8, z, regKind)
+                    struct (buf, MlirValKind.MemRefI8)
+                | 311 -> // Neg.eps x n -> zero-instruction additive annihilation ()
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
+                | 312 when cnt >= 1 -> // Neg.adjoint f -> forward function handle
+                    struct (ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase])
+                | 313 when cnt >= 1 -> // Frac.alloc v -> 16-byte value-indexed pair (v, debt=v)
+                    let vS = ws.ArgSsaScratch.[argBase]
+                    let vK = ws.ArgKindScratch.[argBase]
+                    let buf = this.AllocHeapBytes(indent, 16)
+                    this.StoreBytesPortable(indent, buf, 0, vS, vK)
+                    this.StoreBytesPortable(indent, buf, 8, vS, vK)
+                    struct (buf, MlirValKind.MemRefI8)
+                | 314 when cnt >= 2 -> // Frac.discharge w debt -> Tier 0 static elision or Tier 1 runtime Result
+                    if rev.Fractional.IsStaticallyCancelled(g) then
+                        // Tier 0: Baker proved v = w statically -> zero comparison, direct Ok ()!
+                        let z = this.EmitZeroValue(indent, MlirValKind.I32)
+                        let okBuf = this.EmitResultAlloc(indent, false, z, MlirValKind.I32)
+                        struct (okBuf, MlirValKind.MemRefI8)
+                    else
+                        // Tier 1: dynamic value-matching check returning Result<unit, int>
+                        let wS0 = ws.ArgSsaScratch.[argBase]
+                        let wK0 = ws.ArgKindScratch.[argBase]
+                        let dS0 = ws.ArgSsaScratch.[argBase + 1]
+                        let dK0 = ws.ArgKindScratch.[argBase + 1]
+                        let cmpK = if wK0 = MlirValKind.F64 || dK0 = MlirValKind.F64 then MlirValKind.F64 else regKind
+                        let wC = this.Coerce(indent, wS0, wK0, cmpK)
+                        let dC = this.Coerce(indent, dS0, dK0, cmpK)
+                        let eqS = this.FreshSsa()
+                        if cmpK = MlirValKind.F64 then
+                            w.WriteIndent(indent); w.WriteSsa(eqS); w.WriteAscii(" = arith.cmpf oeq, "); w.WriteSsa(wC); w.WriteAscii(", "); w.WriteSsa(dC); w.WriteAscii(" : f64\n")
+                        else
+                            w.WriteIndent(indent); w.WriteSsa(eqS); w.WriteAscii(" = arith.cmpi eq, "); w.WriteSsa(wC); w.WriteAscii(", "); w.WriteSsa(dC); w.WriteAscii(" : "); writeValKind w cmpK; w.WriteByte('\n'B)
+                        let resS = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(resS); w.WriteAscii(" = scf.if "); w.WriteSsa(eqS); w.WriteAscii(" -> (memref<?xi8>) {\n")
+                        let zOk = this.EmitZeroValue(indent + 1, MlirValKind.I32)
+                        let okBuf = this.EmitResultAlloc(indent + 1, false, zOk, MlirValKind.I32)
+                        w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(okBuf); w.WriteAscii(" : memref<?xi8>\n")
+                        w.WriteIndent(indent); w.WriteAscii("} else {\n")
+                        let c1 = this.FreshSsa()
+                        w.WriteIndent(indent + 1); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : "); writeValKind w regKind; w.WriteByte('\n'B)
+                        let errBuf = this.EmitResultAlloc(indent + 1, true, c1, regKind)
+                        w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(errBuf); w.WriteAscii(" : memref<?xi8>\n")
+                        w.WriteIndent(indent); w.WriteAscii("}\n")
+                        struct (resS, MlirValKind.MemRefI8)
+                | _ ->
+                    let u = this.EmitZeroValue(indent, MlirValKind.I32)
+                    struct (u, MlirValKind.I32)
             elif qualCall = 268 && cnt = 1 then // Bits.htons / Bits.ntohs (16-bit byte swap, portable arith)
                 let x64 = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.I64, true)
                 let c255 = this.FreshSsa()
@@ -7023,7 +7088,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             | NodeKind.ExprLetOrUse | NodeKind.ExprLetBang ->
                 let bindCount = n.Right - 1
                 for j = 0 to bindCount - 1 do
-                    let bLocal = a.Extra.[n.Left + j]
+                    let rawBLocal = a.Extra.[n.Left + j]
+                    let bLocal =
+                        if rawBLocal >= 0 && rawBLocal < a.NodeCount && byte (a.Nodes.[rawBLocal].Header &&& 0xFF) = NodeKind.ExprAndBang then
+                            a.Nodes.[rawBLocal].Left
+                        else rawBLocal
                     if bLocal >= 0 && bLocal < a.NodeCount then
                         let bn = a.Nodes.[bLocal]
                         if byte (bn.Header &&& 0xFF) = NodeKind.Binding && bn.Right >= 2 then
@@ -9924,6 +9993,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let retK = ws.FnRetKind.[bG]
 
                 nextSsa <- 0
+                match rev.Fractional.GetLane(bG) with
+                | PhgExecutionLane.DContSequential -> w.WriteAscii("  // clef.lane = dcont\n")
+                | PhgExecutionLane.TensorParallel  -> w.WriteAscii("  // clef.lane = tensor\n")
+                | PhgExecutionLane.InetParallel    -> w.WriteAscii("  // clef.lane = inet\n")
+                | _ -> ()
                 w.WriteAscii("  func.func ")
                 this.WriteBindingSymbol(bG)
                 w.WriteByte('('B)
