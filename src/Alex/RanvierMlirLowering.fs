@@ -49,6 +49,7 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     emit "  memref.global \"private\" @__rv_owner_hmark : memref<256xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_live_roots : memref<1xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_base_hmark : memref<1xi64> = dense<0>\n"
+    emit "  memref.global \"private\" @__rv_base_heap_mark : memref<1xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_children : memref<256x32xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_child_acq : memref<256x32xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_child_cnt : memref<256xi64> = dense<0>\n"
@@ -1232,6 +1233,9 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
         %prevRoots = memref.atomic_rmw addi %neg1, %lrRef[%c0] : (i64, memref<1xi64>) -> i64
         %isLastRoot = arith.cmpi eq, %prevRoots, %c1 : i64
         scf.if %isLastRoot {
+          %bhmRef = memref.get_global @__rv_base_heap_mark : memref<1xi64>
+          %bhm = memref.atomic_rmw assign %z64, %bhmRef[%c0] : (i64, memref<1xi64>) -> i64
+          func.call @__phg_heap_reclaim(%bhm) : (i64) -> ()
           %bhRef = memref.get_global @__rv_base_hmark : memref<1xi64>
           %bh = memref.atomic_rmw assign %z64, %bhRef[%c0] : (i64, memref<1xi64>) -> i64
           %bhPos = arith.cmpi sgt, %bh, %z64 : i64
@@ -2184,8 +2188,8 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
   }
 """
 
-    // @__root_create(%fid: i64, %hMark: i64) -> i64
-    emit """  func.func private @__root_create(%fid: i64, %hMark: i64) -> i64 {
+    // @__root_create(%fid: i64, %hMark: i64, %heapMark: i64) -> i64
+    emit """  func.func private @__root_create(%fid: i64, %hMark: i64, %heapMark: i64) -> i64 {
     %c0 = arith.constant 0 : index
     %z64 = arith.constant 0 : i64
     %c1 = arith.constant 1 : i64
@@ -2205,6 +2209,8 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     scf.if %recMark {
       %bhRef = memref.get_global @__rv_base_hmark : memref<1xi64>
       %ignBh = memref.atomic_rmw assign %hMark, %bhRef[%c0] : (i64, memref<1xi64>) -> i64
+      %bhmRef = memref.get_global @__rv_base_heap_mark : memref<1xi64>
+      %ignBhm = memref.atomic_rmw assign %heapMark, %bhmRef[%c0] : (i64, memref<1xi64>) -> i64
     }
     memref.store %root, %coRef[%c0] : memref<1xi64>
     memref.store %z64, %curRef[%c0] : memref<1xi64>

@@ -533,6 +533,10 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let mutable usesRef16Boxing = false
     let mutable usesRef32Boxing = false
     let mutable usesRef64Boxing = false
+    let mutable usesHeapTrackI8 = false
+    let mutable usesHeapTrackI64 = false
+    let mutable pendingRootHMark = -1
+    let mutable pendingRootHeapMark = -1
     let mutable usesSignals = false
     let mutable usesSignalClosures = false
     let mutable usesSignalsExtended = false
@@ -1358,6 +1362,15 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             r
         | _ -> this.Coerce(indent, bitsSsa, MlirValKind.I64, targetK)
 
+    /// Track a freshly `memref.alloc`'d buffer for Owner-scoped & exit-time deterministic reclamation.
+    member private this.TrackHeapAlloc(indent: int, ssa: int, kind: byte) =
+        if kind = MlirValKind.MemRefI8 then
+            usesHeapTrackI8 <- true
+            w.WriteIndent(indent); w.WriteAscii("func.call @__phg_track_i8("); w.WriteSsa(ssa); w.WriteAscii(") : (memref<?xi8>) -> ()\n")
+        elif kind = MlirValKind.MemRefI64 then
+            usesHeapTrackI64 <- true
+            w.WriteIndent(indent); w.WriteAscii("func.call @__phg_track_i64("); w.WriteSsa(ssa); w.WriteAscii(") : (memref<?xi64>) -> ()\n")
+
     /// Emit portable heap-bump allocation `memref.alloc() : memref<sz xi8>` cast to `memref<?xi8>`.
     member private this.AllocHeapBytes(indent: int, sz: int) : int =
         let n = max 8 sz
@@ -1366,6 +1379,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         let cast = this.FreshSsa()
         w.WriteIndent(indent); w.WriteSsa(cast); w.WriteAscii(" = memref.cast "); w.WriteSsa(raw)
         w.WriteAscii(" : memref<"); w.WriteInt(n); w.WriteAscii("xi8> to memref<?xi8>\n")
+        this.TrackHeapAlloc(indent, cast, MlirValKind.MemRefI8)
         cast
 
     /// Copy `countBytes` from `srcBuf` to `dstBuf` via portable `scf.for`.
@@ -3212,6 +3226,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let arrS = this.FreshSsa()
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
                 w.WriteIndent(indent); w.WriteSsa(arrS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(nIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
+                this.TrackHeapAlloc(indent, arrS, arrK)
                 let elemK = elemKindOfMemRef arrK
                 let initV =
                     if cnt >= 2 then
@@ -3303,6 +3318,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let arrK = if nodeMlirK >= MlirValKind.MemRefI8 then nodeMlirK else MlirValKind.MemRefI64
                 let arrS = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(arrS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(nIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
+                this.TrackHeapAlloc(indent, arrS, arrK)
                 struct (arrS, arrK)
             elif qualCall = 42 && cnt >= 2 then
                 let srcS = ws.ArgSsaScratch.[argBase]
@@ -3455,11 +3471,28 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             elif qualCall = 221 && cnt = 1 then // Owner.createRoot fnPtr / fn / lambda -> rootOwnerId: i64
                 usesSignals <- true
                 usesRefBoxing <- true
-                let hMark = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(hMark); w.WriteAscii(" = func.call @__phg_htop_get() : () -> i64\n")
+                usesHeapTrackI8 <- true
+                let hMark =
+                    if pendingRootHMark >= 0 then
+                        let m = pendingRootHMark
+                        pendingRootHMark <- -1
+                        m
+                    else
+                        let m = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(m); w.WriteAscii(" = func.call @__phg_htop_get() : () -> i64\n")
+                        m
+                let heapMark =
+                    if pendingRootHeapMark >= 0 then
+                        let m = pendingRootHeapMark
+                        pendingRootHeapMark <- -1
+                        m
+                    else
+                        let m = this.FreshSsa()
+                        w.WriteIndent(indent); w.WriteSsa(m); w.WriteAscii(" = func.call @__phg_heap_mark() : () -> i64\n")
+                        m
                 let fid = this.ResolveReactiveFnId(f, baseId, indent, argBase)
                 let oid = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(oid); w.WriteAscii(" = func.call @__root_create("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(hMark); w.WriteAscii(") : (i64, i64) -> i64\n")
+                w.WriteIndent(indent); w.WriteSsa(oid); w.WriteAscii(" = func.call @__root_create("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(hMark); w.WriteAscii(", "); w.WriteSsa(heapMark); w.WriteAscii(") : (i64, i64, i64) -> i64\n")
                 struct (oid, MlirValKind.I64)
             elif qualCall = 222 && cnt = 1 then // Owner.dispose rootOwnerId -> unit (i32)
                 usesSignals <- true
@@ -4130,6 +4163,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(srcS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w srcK; w.WriteByte('\n'B)
                     let dst = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
+                    this.TrackHeapAlloc(indent, dst, MlirValKind.MemRefI8)
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
                     let elemK = elemKindOfMemRef srcK
@@ -4529,6 +4563,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(sBuf); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : memref<?xi8>\n")
                     let dst = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : "); writeValKind w dstArrK; w.WriteByte('\n'B)
+                    this.TrackHeapAlloc(indent, dst, dstArrK)
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
                     let b8 = this.FreshSsa()
@@ -4550,6 +4585,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(lenIdx); w.WriteAscii(" = memref.dim "); w.WriteSsa(srcS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w srcK; w.WriteByte('\n'B)
                     let dst = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
+                    this.TrackHeapAlloc(indent, dst, MlirValKind.MemRefI8)
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0); w.WriteAscii(" to "); w.WriteSsa(lenIdx); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
                     let elemK = elemKindOfMemRef srcK
@@ -4568,6 +4604,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let lenIdx = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 2], ws.ArgKindScratch.[argBase + 2], MlirValKind.Index, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 2]))
                 let dst = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : memref<?xi8>\n")
+                this.TrackHeapAlloc(indent, dst, MlirValKind.MemRefI8)
                 let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                 let c1 = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -4663,6 +4700,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 if arrK >= MlirValKind.MemRefI8 then
                     let dst = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dst); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
+                    this.TrackHeapAlloc(indent, dst, arrK)
                     let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                     let c1 = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -4700,8 +4738,9 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteIndent(indent); w.WriteSsa(resBits); w.WriteAscii(" = func.call @__seq_fold(")
                 w.WriteSsa(fnB); w.WriteAscii(", "); w.WriteSsa(stateBits); w.WriteAscii(", "); w.WriteSsa(srcB)
                 w.WriteAscii(") : (memref<?xi8>, i64, memref<?xi8>) -> i64\n")
-                let resV = this.EmitFromBits64(indent, resBits, stateK)
-                struct (resV, stateK)
+                let outK = if isIntKind stateK then (if isIntKind nodeMlirK then nodeMlirK else regKind) else stateK
+                let resV = this.EmitFromBits64(indent, resBits, outK)
+                struct (resV, outK)
             elif qualCall = 66 && cnt = 2 then // Seq.iter action src
                 usesSeqRuntime <- true
                 let fnB = this.Coerce(indent, ws.ArgSsaScratch.[argBase], ws.ArgKindScratch.[argBase], MlirValKind.MemRefI8)
@@ -4945,6 +4984,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let elemK = elemKindOfMemRef arrK
                 let arrS = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(arrS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(nIdx); w.WriteAscii(") : "); writeValKind w arrK; w.WriteByte('\n'B)
+                this.TrackHeapAlloc(indent, arrS, arrK)
                 let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                 let c1 = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(c1); w.WriteAscii(" = arith.constant 1 : index\n")
@@ -4969,6 +5009,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     w.WriteIndent(indent); w.WriteSsa(dimS); w.WriteAscii(" = memref.dim "); w.WriteSsa(srcS); w.WriteAscii(", "); w.WriteSsa(c0); w.WriteAscii(" : "); writeValKind w srcK; w.WriteByte('\n'B)
                     let dstS = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(dstS); w.WriteAscii(" = memref.alloc("); w.WriteSsa(dimS); w.WriteAscii(") : "); writeValKind w srcK; w.WriteByte('\n'B)
+                    this.TrackHeapAlloc(indent, dstS, srcK)
                     let iv = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteAscii("scf.for "); w.WriteSsa(iv); w.WriteAscii(" = "); w.WriteSsa(c0)
                     w.WriteAscii(" to "); w.WriteSsa(dimS); w.WriteAscii(" step "); w.WriteSsa(c1); w.WriteAscii(" {\n")
@@ -7414,6 +7455,20 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let targetG = if curLocal >= 0 && curLocal < a.NodeCount then rev.RefTarget.[baseId + curLocal] else -1
                 let isTopFnTarget = targetG >= 0 && targetG < sn && ws.FnIsTop.[targetG] = 1uy && ws.FnParamCount.[targetG] = cnt
                 let preQual = this.ClassifyQualifiedCallDeep(f, curLocal)
+                let mutable savedRootHMark = -1
+                let mutable savedRootHeapMark = -1
+                if preQual = 221 && cnt = 1 then
+                    usesSignals <- true
+                    usesRefBoxing <- true
+                    usesHeapTrackI8 <- true
+                    savedRootHMark <- pendingRootHMark
+                    savedRootHeapMark <- pendingRootHeapMark
+                    let hm = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(hm); w.WriteAscii(" = func.call @__phg_htop_get() : () -> i64\n")
+                    let hpm = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(hpm); w.WriteAscii(" = func.call @__phg_heap_mark() : () -> i64\n")
+                    pendingRootHMark <- hm
+                    pendingRootHeapMark <- hpm
                 let mutable walk = loc
                 for i = cnt - 1 downto 0 do
                     ws.ArgLocalScratch.[argBase + i] <- a.Nodes.[walk].Right
@@ -7462,6 +7517,9 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         ws.ArgKindScratch.[argBase + i] <- aK
 
                 let appResult = this.EmitDispatchedApp(f, g, nodeMlirK, curLocal, argBase, cnt, indent, depth)
+                if preQual = 221 && cnt = 1 then
+                    pendingRootHMark <- savedRootHMark
+                    pendingRootHeapMark <- savedRootHeapMark
                 argTop <- argBase
                 appResult
 
@@ -7821,6 +7879,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let cast = this.FreshSsa()
                 w.WriteIndent(indent); w.WriteSsa(cast); w.WriteAscii(" = memref.cast "); w.WriteSsa(raw)
                 w.WriteAscii(" : memref<"); w.WriteInt(count); w.WriteByte('x'B); writeValKind w elemK; w.WriteAscii("> to "); writeValKind w arrK; w.WriteByte('\n'B)
+                this.TrackHeapAlloc(indent, cast, arrK)
                 for i = 0 to n.Right - 1 do
                     let elLocal = a.Extra.[n.Left + i]
                     if elLocal >= 0 && elLocal < a.NodeCount then
@@ -8031,6 +8090,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         w.WriteIndent(indent); w.WriteSsa(lenS); w.WriteAscii(" = arith.constant "); w.WriteInt(decoded.Count); w.WriteAscii(" : index\n")
                         let buf = this.FreshSsa()
                         w.WriteIndent(indent); w.WriteSsa(buf); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenS); w.WriteAscii(") : memref<?xi8>\n")
+                        this.TrackHeapAlloc(indent, buf, MlirValKind.MemRefI8)
                         for j = 0 to decoded.Count - 1 do
                             let idxS = this.FreshSsa()
                             w.WriteIndent(indent); w.WriteSsa(idxS); w.WriteAscii(" = arith.constant "); w.WriteInt(j); w.WriteAscii(" : index\n")
@@ -8090,6 +8150,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                     let emp = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(emp); w.WriteAscii(" = memref.alloc("); w.WriteSsa(c0); w.WriteAscii(") : memref<?xi8>\n")
+                    this.TrackHeapAlloc(indent, emp, MlirValKind.MemRefI8)
                     accS <- emp
                 struct (accS, MlirValKind.MemRefI8)
 
@@ -10556,6 +10617,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     writeValKind w ws.ArgKindScratch.[j]
                 w.WriteAscii(") -> "); writeValKind w retK; w.WriteByte('\n'B)
                 let exit32 = this.CoerceSigned(2, callS, retK, MlirValKind.I32, isUnsignedNode ts rev entryBindingG)
+                w.WriteAscii("    func.call @__phg_heap_drain_all() : () -> ()\n")
                 w.WriteAscii("    func.return "); w.WriteSsa(exit32); w.WriteAscii(" : i32\n")
                 w.WriteAscii("  }\n")
                 emittedFns <- emittedFns + 1
@@ -12496,6 +12558,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %tot = memref.load %len[] : memref<index>\n")
                 w.WriteAscii("    %tot1 = arith.addi %tot, %c1i : index\n")
                 w.WriteAscii("    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n")
+                usesHeapTrackI8 <- true
+                w.WriteAscii("    func.call @__phg_track_i8(%outRaw) : (memref<?xi8>) -> ()\n")
                 w.WriteAscii("    %last = arith.subi %tot, %c1i : index\n")
                 w.WriteAscii("    scf.for %i = %c0i to %tot step %c1i {\n")
                 w.WriteAscii("      %srcI = arith.subi %last, %i : index\n")
@@ -12517,6 +12581,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %tot = arith.addi %la, %lb : index\n")
                 w.WriteAscii("    %tot1 = arith.addi %tot, %c1 : index\n")
                 w.WriteAscii("    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n")
+                usesHeapTrackI8 <- true
+                w.WriteAscii("    func.call @__phg_track_i8(%outRaw) : (memref<?xi8>) -> ()\n")
                 w.WriteAscii("    scf.for %i = %c0 to %la step %c1 {\n")
                 w.WriteAscii("      %ch = memref.load %a[%i] : memref<?xi8>\n")
                 w.WriteAscii("      memref.store %ch, %outRaw[%i] : memref<?xi8>\n")
@@ -12626,6 +12692,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %tot = arith.addi %t1, %flen : index\n")
                 w.WriteAscii("    %tot1 = arith.addi %tot, %c1 : index\n")
                 w.WriteAscii("    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n")
+                usesHeapTrackI8 <- true
+                w.WriteAscii("    func.call @__phg_track_i8(%outRaw) : (memref<?xi8>) -> ()\n")
                 w.WriteAscii("    scf.if %isNeg {\n")
                 w.WriteAscii("      %dash = arith.constant 45 : i8\n")
                 w.WriteAscii("      memref.store %dash, %outRaw[%c0] : memref<?xi8>\n")
@@ -12662,10 +12730,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %nIdx = arith.index_cast %n64 : i64 to index\n")
                 w.WriteAscii("    %nPlus1 = arith.addi %nIdx, %c1 : index\n")
                 w.WriteAscii("    %outRaw = memref.alloc(%nPlus1) : memref<?xi8>\n")
+                usesHeapTrackI8 <- true
+                w.WriteAscii("    func.call @__phg_track_i8(%outRaw) : (memref<?xi8>) -> ()\n")
                 w.WriteAscii("    scf.for %i = %c0 to %nIdx step %c1 {\n")
                 w.WriteAscii("      %ch = memref.load %tmp[%i] : memref<?xi8>\n")
                 w.WriteAscii("      memref.store %ch, %outRaw[%i] : memref<?xi8>\n")
                 w.WriteAscii("    }\n")
+                w.WriteAscii("    memref.dealloc %tmp : memref<?xi8>\n")
                 w.WriteAscii("    %nul = arith.constant 0 : i8\n")
                 w.WriteAscii("    memref.store %nul, %outRaw[%nIdx] : memref<?xi8>\n")
                 w.WriteAscii("    %out = memref.subview %outRaw[0][%nIdx][1] : memref<?xi8> to memref<?xi8>\n")
@@ -12833,6 +12904,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("      "); w.WriteSsa(lenP); w.WriteAscii(" = memref.dim "); w.WriteSsa(tasksArr); w.WriteAscii(", "); w.WriteSsa(c0p); w.WriteAscii(" : memref<?xi64>\n")
                 let outP = this.FreshSsa()
                 w.WriteAscii("      "); w.WriteSsa(outP); w.WriteAscii(" = memref.alloc("); w.WriteSsa(lenP); w.WriteAscii(") : memref<?xi64>\n")
+                this.TrackHeapAlloc(3, outP, MlirValKind.MemRefI64)
                 let ivP = this.FreshSsa()
                 w.WriteAscii("      scf.for "); w.WriteSsa(ivP); w.WriteAscii(" = "); w.WriteSsa(c0p); w.WriteAscii(" to "); w.WriteSsa(lenP); w.WriteAscii(" step "); w.WriteSsa(c1p); w.WriteAscii(" {\n")
                 let tH = this.FreshSsa()
@@ -12910,6 +12982,7 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             if usesSignals then
                 usesRefBoxing <- true
+                usesHeapTrackI8 <- true
             if usesRefBoxing then
                 w.WriteAscii("  memref.global \"private\" @__phg_handles : memref<262144xmemref<?xi8>> = uninitialized\n")
                 w.WriteAscii("  memref.global \"private\" @__phg_htop : memref<1xi64> = dense<1>\n")
@@ -13020,6 +13093,118 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles64 : memref<65536xmemref<?xi64>>\n")
                 w.WriteAscii("    %v = memref.load %tbl[%idx] : memref<65536xmemref<?xi64>>\n")
                 w.WriteAscii("    func.return %v : memref<?xi64>\n")
+                w.WriteAscii("  }\n")
+
+            if usesHeapTrackI8 then
+                w.WriteAscii("  memref.global \"private\" @__phg_heap_i8 : memref<262144xmemref<?xi8>> = uninitialized\n")
+                w.WriteAscii("  memref.global \"private\" @__phg_heap_i8_top : memref<1xi64> = dense<0>\n")
+                w.WriteAscii("  func.func private @__phg_track_i8(%v: memref<?xi8>) {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 262144 : i64\n")
+                w.WriteAscii("    %topRef = memref.get_global @__phg_heap_i8_top : memref<1xi64>\n")
+                w.WriteAscii("    %slot = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %ok = arith.cmpi slt, %slot, %cMax : i64\n")
+                w.WriteAscii("    scf.if %ok {\n")
+                w.WriteAscii("      %idx = arith.index_cast %slot : i64 to index\n")
+                w.WriteAscii("      %tbl = memref.get_global @__phg_heap_i8 : memref<262144xmemref<?xi8>>\n")
+                w.WriteAscii("      memref.store %v, %tbl[%idx] : memref<262144xmemref<?xi8>>\n")
+                w.WriteAscii("    }\n")
+                w.WriteAscii("    func.return\n")
+                w.WriteAscii("  }\n")
+
+            if usesHeapTrackI64 then
+                w.WriteAscii("  memref.global \"private\" @__phg_heap_i64 : memref<65536xmemref<?xi64>> = uninitialized\n")
+                w.WriteAscii("  memref.global \"private\" @__phg_heap_i64_top : memref<1xi64> = dense<0>\n")
+                w.WriteAscii("  func.func private @__phg_track_i64(%v: memref<?xi64>) {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 65536 : i64\n")
+                w.WriteAscii("    %topRef = memref.get_global @__phg_heap_i64_top : memref<1xi64>\n")
+                w.WriteAscii("    %slot = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %ok = arith.cmpi slt, %slot, %cMax : i64\n")
+                w.WriteAscii("    scf.if %ok {\n")
+                w.WriteAscii("      %idx = arith.index_cast %slot : i64 to index\n")
+                w.WriteAscii("      %tbl = memref.get_global @__phg_heap_i64 : memref<65536xmemref<?xi64>>\n")
+                w.WriteAscii("      memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi64>>\n")
+                w.WriteAscii("    }\n")
+                w.WriteAscii("    func.return\n")
+                w.WriteAscii("  }\n")
+
+            if usesHeapTrackI8 || usesHeapTrackI64 then
+                w.WriteAscii("  func.func private @__phg_heap_mark() -> i64 {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %z64 = arith.constant 0 : i64\n")
+                if usesHeapTrackI8 then
+                    w.WriteAscii("    %r8 = memref.get_global @__phg_heap_i8_top : memref<1xi64>\n")
+                    w.WriteAscii("    %t8 = memref.atomic_rmw addi %z64, %r8[%c0] : (i64, memref<1xi64>) -> i64\n")
+                else
+                    w.WriteAscii("    %t8 = arith.constant 0 : i64\n")
+                if usesHeapTrackI64 then
+                    w.WriteAscii("    %r64 = memref.get_global @__phg_heap_i64_top : memref<1xi64>\n")
+                    w.WriteAscii("    %t64 = memref.atomic_rmw addi %z64, %r64[%c0] : (i64, memref<1xi64>) -> i64\n")
+                    w.WriteAscii("    %c32 = arith.constant 32 : i64\n")
+                    w.WriteAscii("    %hi = arith.shli %t64, %c32 : i64\n")
+                    w.WriteAscii("    %packed = arith.ori %hi, %t8 : i64\n")
+                    w.WriteAscii("    func.return %packed : i64\n")
+                else
+                    w.WriteAscii("    func.return %t8 : i64\n")
+                w.WriteAscii("  }\n")
+                w.WriteAscii("  func.func private @__phg_heap_reclaim(%mark: i64) {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1i = arith.constant 1 : index\n")
+                w.WriteAscii("    %z64 = arith.constant 0 : i64\n")
+                w.WriteAscii("    %mask32 = arith.constant 4294967295 : i64\n")
+                w.WriteAscii("    %c32 = arith.constant 32 : i64\n")
+                if usesHeapTrackI8 then
+                    w.WriteAscii("    %m8 = arith.andi %mark, %mask32 : i64\n")
+                    w.WriteAscii("    %cMax8 = arith.constant 262144 : i64\n")
+                    w.WriteAscii("    %r8 = memref.get_global @__phg_heap_i8_top : memref<1xi64>\n")
+                    w.WriteAscii("    %t8Raw = memref.atomic_rmw addi %z64, %r8[%c0] : (i64, memref<1xi64>) -> i64\n")
+                    w.WriteAscii("    %ov8 = arith.cmpi sgt, %t8Raw, %cMax8 : i64\n")
+                    w.WriteAscii("    %t8 = arith.select %ov8, %cMax8, %t8Raw : i64\n")
+                    w.WriteAscii("    %ok8a = arith.cmpi sge, %m8, %z64 : i64\n")
+                    w.WriteAscii("    %ok8b = arith.cmpi slt, %m8, %t8 : i64\n")
+                    w.WriteAscii("    %do8 = arith.andi %ok8a, %ok8b : i1\n")
+                    w.WriteAscii("    scf.if %do8 {\n")
+                    w.WriteAscii("      %tbl8 = memref.get_global @__phg_heap_i8 : memref<262144xmemref<?xi8>>\n")
+                    w.WriteAscii("      %lo8 = arith.index_cast %m8 : i64 to index\n")
+                    w.WriteAscii("      %hi8 = arith.index_cast %t8 : i64 to index\n")
+                    w.WriteAscii("      scf.for %i = %lo8 to %hi8 step %c1i {\n")
+                    w.WriteAscii("        %buf = memref.load %tbl8[%i] : memref<262144xmemref<?xi8>>\n")
+                    w.WriteAscii("        memref.dealloc %buf : memref<?xi8>\n")
+                    w.WriteAscii("      }\n")
+                    w.WriteAscii("      %ign8 = memref.atomic_rmw assign %m8, %r8[%c0] : (i64, memref<1xi64>) -> i64\n")
+                    w.WriteAscii("    }\n")
+                if usesHeapTrackI64 then
+                    w.WriteAscii("    %m64 = arith.shrui %mark, %c32 : i64\n")
+                    w.WriteAscii("    %cMax64 = arith.constant 65536 : i64\n")
+                    w.WriteAscii("    %r64 = memref.get_global @__phg_heap_i64_top : memref<1xi64>\n")
+                    w.WriteAscii("    %t64Raw = memref.atomic_rmw addi %z64, %r64[%c0] : (i64, memref<1xi64>) -> i64\n")
+                    w.WriteAscii("    %ov64 = arith.cmpi sgt, %t64Raw, %cMax64 : i64\n")
+                    w.WriteAscii("    %t64 = arith.select %ov64, %cMax64, %t64Raw : i64\n")
+                    w.WriteAscii("    %ok64a = arith.cmpi sge, %m64, %z64 : i64\n")
+                    w.WriteAscii("    %ok64b = arith.cmpi slt, %m64, %t64 : i64\n")
+                    w.WriteAscii("    %do64 = arith.andi %ok64a, %ok64b : i1\n")
+                    w.WriteAscii("    scf.if %do64 {\n")
+                    w.WriteAscii("      %tbl64 = memref.get_global @__phg_heap_i64 : memref<65536xmemref<?xi64>>\n")
+                    w.WriteAscii("      %lo64 = arith.index_cast %m64 : i64 to index\n")
+                    w.WriteAscii("      %hi64 = arith.index_cast %t64 : i64 to index\n")
+                    w.WriteAscii("      scf.for %j = %lo64 to %hi64 step %c1i {\n")
+                    w.WriteAscii("        %buf = memref.load %tbl64[%j] : memref<65536xmemref<?xi64>>\n")
+                    w.WriteAscii("        memref.dealloc %buf : memref<?xi64>\n")
+                    w.WriteAscii("      }\n")
+                    w.WriteAscii("      %ign64 = memref.atomic_rmw assign %m64, %r64[%c0] : (i64, memref<1xi64>) -> i64\n")
+                    w.WriteAscii("    }\n")
+                w.WriteAscii("    func.return\n")
+                w.WriteAscii("  }\n")
+
+            if entryBindingG >= 0 then
+                w.WriteAscii("  func.func private @__phg_heap_drain_all() {\n")
+                if usesHeapTrackI8 || usesHeapTrackI64 then
+                    w.WriteAscii("    %z64 = arith.constant 0 : i64\n")
+                    w.WriteAscii("    func.call @__phg_heap_reclaim(%z64) : (i64) -> ()\n")
+                w.WriteAscii("    func.return\n")
                 w.WriteAscii("  }\n")
 
             if usesAtomicFence then
