@@ -761,8 +761,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 let logId = emitJsirMember conId "log" st out
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- a0
-                let _ = emitJsirCallIds logId args 1 st out
-                emitJsirNumLit 0 st out
+                emitJsirCallIds logId args 1 st out
             elif ck = CK_CON_WRITE then
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let s0 = emitJsirCall1 "String" a0 st out
@@ -771,16 +770,14 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 let wrId = emitJsirMember outId "write" st out
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- s0
-                let _ = emitJsirCallIds wrId args 1 st out
-                emitJsirNumLit 0 st out
+                emitJsirCallIds wrId args 1 st out
             elif ck = CK_CON_EWRITELN then
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let conId = emitJsirIdent "console" st out
                 let errId = emitJsirMember conId "error" st out
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- a0
-                let _ = emitJsirCallIds errId args 1 st out
-                emitJsirNumLit 0 st out
+                emitJsirCallIds errId args 1 st out
             elif ck = CK_FMT_INT || ck = CK_FMT_FLOAT then
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "String" a0 st out
@@ -833,28 +830,47 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 emitJsirBin ">>>" a0 a1 st out
             elif ck = CK_CTOR_DU then
                 let dci = ast.[o + 5]
-                let tag = sym.[SYM_DU_CASE_BASE + dci * 8 + 3]
+                let co = SYM_DU_CASE_BASE + dci * 8
+                let tag = sym.[co + 3]
+                let payCnt = sym.[co + 4]
+                let unpackTup = payCnt > 1 && argCnt = 1 && ast.[ex.[argStart] * 8 + 6] >= TY_TUP_BASE && ast.[ex.[argStart] * 8 + 6] < TY_OPT_BASE
+                let fldCnt = if unpackTup then payCnt else argCnt
                 let objId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_expression\"() ({\n"
-                let pIds : int array = Array.zeroCreate (argCnt + 1)
+                let pIds : int array = Array.zeroCreate (fldCnt + 1)
                 let tVal = emitJsirNumLit tag st out
                 let tpId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.object_property\"("
                 emitSsa out st tVal
                 emitStr out st ") <{literal_key = #jsir.identifier<name = \"tag\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
                 pIds.[0] <- tpId
-                let mutable di = 0
-                while di < argCnt do
-                    let fvId = emitJsirExpr ex.[argStart + di] src tok ast ex sym strBuf st out
-                    let dpId = emitJsirSsaDef st out
-                    emitStr out st "\"jsir.object_property\"("
-                    emitSsa out st fvId
-                    emitStr out st ") <{literal_key = #jsir.identifier<name = \"v"
-                    emitInt out st di
-                    emitStr out st "\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
-                    pIds.[di + 1] <- dpId
-                    di <- di + 1
-                emitJsirExprsEnd pIds (argCnt + 1) st out
+                if unpackTup then
+                    let tupId = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                    let mutable di = 0
+                    while di < payCnt do
+                        let idxLit = emitJsirNumLit di st out
+                        let fvId = emitJsirMemberIdx tupId idxLit st out
+                        let dpId = emitJsirSsaDef st out
+                        emitStr out st "\"jsir.object_property\"("
+                        emitSsa out st fvId
+                        emitStr out st ") <{literal_key = #jsir.identifier<name = \"v"
+                        emitInt out st di
+                        emitStr out st "\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
+                        pIds.[di + 1] <- dpId
+                        di <- di + 1
+                else
+                    let mutable di = 0
+                    while di < argCnt do
+                        let fvId = emitJsirExpr ex.[argStart + di] src tok ast ex sym strBuf st out
+                        let dpId = emitJsirSsaDef st out
+                        emitStr out st "\"jsir.object_property\"("
+                        emitSsa out st fvId
+                        emitStr out st ") <{literal_key = #jsir.identifier<name = \"v"
+                        emitInt out st di
+                        emitStr out st "\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
+                        pIds.[di + 1] <- dpId
+                        di <- di + 1
+                emitJsirExprsEnd pIds (fldCnt + 1) st out
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
             else
