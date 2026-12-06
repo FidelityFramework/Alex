@@ -1408,6 +1408,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let aNode = ex.[argStart]
                 let aTy = ast.[aNode * 8 + 6]
                 res <- emitCoerce out st indent stk.[baseTop] aTy ty
+            elif ck = CK_IGNORE then
+                res <- emitZero out st indent TY_UNIT
+            elif ck = CK_PROOF_EQUALS || ck = CK_PROOF_ATMOST then
+                res <- stk.[baseTop]
             elif ck = CK_ARR_ZERO then
                 let nNode = ex.[argStart]
                 let nIdx = emitToIndex out st indent stk.[baseTop] ast.[nNode * 8 + 6]
@@ -2259,9 +2263,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let packed = emitPackToI64 out st indent rhsS fTy
             emitStoreI64Slot out st indent recS fIdx packed
             emitZero out st indent TY_UNIT
-        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES then
-            // RFC 0004: 100% static erasure (zero MLIR ops!)
+        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
+            // RFC 0004 & T3/T4: 100% static erasure (zero MLIR ops!)
             emitZero out st indent TY_UNIT
+        elif k = NK_FORALL then
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant true\n"
+            s
         elif k = NK_CHECK then
             if ast.[o + 7] <> 0 then
                 // Statically proved `check` -> 100% elided (zero MLIR ops!)
@@ -2311,8 +2321,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let stmtN = ex.[bStart + i]
                 let so = stmtN * 8
                 let sk = ast.[so]
-                if sk = NK_REQUIRE || sk = NK_ENSURE || sk = NK_PROVE || sk = NK_INVARIANT || sk = NK_DECREASES then
-                    // RFC 0004 static erasure: emit 0 ops!
+                if sk = NK_REQUIRE || sk = NK_ENSURE || sk = NK_PROVE || sk = NK_INVARIANT || sk = NK_DECREASES || sk = NK_PROVE_LET then
+                    // RFC 0004 & T3/T4 static erasure: emit 0 ops!
                     i <- i + 1
                 elif sk = NK_CHECK && ast.[so + 7] <> 0 then
                     // Proved-elided `check`: emit 0 ops!
