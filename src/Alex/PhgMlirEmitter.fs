@@ -6,6 +6,7 @@ open ClefArena.SyntaxKinds
 open Fidelity.PHG.GeneratedBoundaryPlan
 open Fidelity.PHG.PhgTypes
 open Fidelity.PHG.PhgTypeStore
+open Fidelity.PHG.PhgCsrGraph
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgBehavioralStores
 open Fidelity.PHG.PhgBoundaryStore
@@ -584,6 +585,13 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
     let fnPtrTargetSet = System.Collections.Generic.HashSet<int>()
     let arenaPosSsa = System.Collections.Generic.Dictionary<int, int>()
     let viewSliceOrigin = System.Collections.Generic.Dictionary<int, struct (int * int)>()
+    let externDeclSeen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    let nullFnIdBySig = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
+    let nullFnDecls = ResizeArray<struct (int * AbiParam[] * AbiTypeKind)>()
+    let cbTrampolines = ResizeArray<struct (string * int * FarscapeCallbackContract)>()
+    let cbTrampolineSeen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    let mutable pTysBuf = Array.zeroCreate<int> 32
+    let mutable paramSsasBuf = Array.zeroCreate<int> 32
     let mutable usedPartialIntrinsics = 0UL
     let mutable usedSeqPartials = 0u
     let mutable lastEmittedRetKind = 255uy
@@ -664,6 +672,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
         fnPtrTargetSet.Clear()
         arenaPosSsa.Clear()
         viewSliceOrigin.Clear()
+        externDeclSeen.Clear()
+        nullFnIdBySig.Clear()
+        nullFnDecls.Clear()
+        cbTrampolines.Clear()
+        cbTrampolineSeen.Clear()
         usedPartialIntrinsics <- 0UL
         usedSeqPartials <- 0u
         lastEmittedRetKind <- 255uy
@@ -7074,16 +7087,48 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
             | NodeKind.ExprSeq ->
                 // Walk right-recursive `ExprSeq` statement chains iteratively without bumping `depth` so large `main` functions (>96 statements) never hit recursion depth caps!
                 let mutable curS = loc
-                while curS >= 0 && curS < a.NodeCount && byte (a.Nodes.[curS].Header &&& 0xFF) = NodeKind.ExprSeq do
+                let mutable earlyResult : struct (int * byte) voption = ValueNone
+                while earlyResult.IsNone && curS >= 0 && curS < a.NodeCount && byte (a.Nodes.[curS].Header &&& 0xFF) = NodeKind.ExprSeq do
                     let snS = a.Nodes.[curS]
                     if snS.Left >= 0 && snS.Left < a.NodeCount then
-                        this.EmitExpr(baseId + snS.Left, indent, depth + 1) |> ignore
+                        let lk = byte (a.Nodes.[snS.Left].Header &&& 0xFF)
+                        let lhsG = baseId + snS.Left
+                        // RFC 0004: 100% static erasure for require/ensure/prove/invariant/decreases AND proved-elided `check`!
+                        if lk = NodeKind.ExprRequire || lk = NodeKind.ExprEnsure || lk = NodeKind.ExprProve ||
+                           lk = NodeKind.ExprInvariant || lk = NodeKind.ExprDecreases ||
+                           (lk = NodeKind.ExprCheck && rev.Contracts.IsCheckElided(lhsG)) then
+                            ()
+                        elif lk = NodeKind.ExprCheck && a.Nodes.[snS.Left].Right >= 0 then
+                            // Dynamic `check P else errExpr; <rest>` -> single `scf.if %cond { <rest> } else { <errExpr> }`!
+                            let chkN = a.Nodes.[snS.Left]
+                            let struct (condS, condK) = this.EmitExpr(baseId + chkN.Left, indent, depth + 1)
+                            let c1 = this.Coerce(indent, condS, condK, MlirValKind.I1)
+                            let resK = nodeMlirK
+                            let resS = this.FreshSsa()
+                            w.WriteIndent(indent); w.WriteSsa(resS); w.WriteAscii(" = scf.if "); w.WriteSsa(c1)
+                            w.WriteAscii(" -> ("); writeValKind w resK; w.WriteAscii(") {\n")
+                            let restG = baseId + snS.Right
+                            let struct (tS, tK) = this.EmitExpr(restG, indent + 1, depth + 1)
+                            let tc = this.CoerceSigned(indent + 1, tS, tK, resK, isUnsignedNode ts rev restG)
+                            w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(tc); w.WriteAscii(" : "); writeValKind w resK; w.WriteByte('\n'B)
+                            w.WriteIndent(indent); w.WriteAscii("} else {\n")
+                            let errG = baseId + chkN.Right
+                            let struct (eS, eK) = this.EmitExpr(errG, indent + 1, depth + 1)
+                            let ec = this.CoerceSigned(indent + 1, eS, eK, resK, isUnsignedNode ts rev errG)
+                            w.WriteIndent(indent + 1); w.WriteAscii("scf.yield "); w.WriteSsa(ec); w.WriteAscii(" : "); writeValKind w resK; w.WriteByte('\n'B)
+                            w.WriteIndent(indent); w.WriteAscii("}\n")
+                            earlyResult <- ValueSome (struct (resS, resK))
+                        else
+                            this.EmitExpr(lhsG, indent, depth + 1) |> ignore
                     curS <- snS.Right
-                if curS >= 0 && curS < a.NodeCount then
-                    this.EmitExpr(baseId + curS, indent, depth + 1)
-                else
-                    let s = this.EmitZeroValue(indent, MlirValKind.I32)
-                    struct (s, MlirValKind.I32)
+                match earlyResult with
+                | ValueSome r -> r
+                | ValueNone ->
+                    if curS >= 0 && curS < a.NodeCount then
+                        this.EmitExpr(baseId + curS, indent, depth + 1)
+                    else
+                        let s = this.EmitZeroValue(indent, MlirValKind.I32)
+                        struct (s, MlirValKind.I32)
 
             | NodeKind.ExprLetOrUse | NodeKind.ExprLetBang ->
                 let bindCount = n.Right - 1
@@ -7585,7 +7630,45 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         ws.ArgSsaScratch.[argBase + i] <- aS
                         ws.ArgKindScratch.[argBase + i] <- aK
 
-                let appResult = this.EmitDispatchedApp(f, g, nodeMlirK, curLocal, argBase, cnt, indent, depth)
+                let appResult =
+                    if targetG >= 0 && targetG < sn && rev.Contracts.IsNamedRequire(targetG) then
+                        // RFC 0004: Inline-unfold named `require` predicate inside dynamic `check` (erased from runtime symbols!)
+                        let tf = int rev.NodeFile.[targetG]
+                        let ta = arenas.[tf]
+                        let tBase = rev.FileNodeBases.[tf]
+                        let tbn = ta.Nodes.[rev.SyntaxOrigin.[targetG]]
+                        if tbn.Right >= 2 then
+                            let thp = ta.Extra.[tbn.Left]
+                            let bodyLoc = ta.Extra.[tbn.Left + 1]
+                            let mutable savedSsa = Array.empty<int * int * byte * byte>
+                            if thp >= 0 && thp < ta.NodeCount && byte (ta.Nodes.[thp].Header &&& 0xFF) = NodeKind.PatLongIdent then
+                                let hp = ta.Nodes.[thp]
+                                let pc = min cnt (hp.Right - 1)
+                                savedSsa <- Array.zeroCreate pc
+                                for pi = 0 to pc - 1 do
+                                    let mutable pLoc = ta.Extra.[hp.Left + 1 + pi]
+                                    while pLoc >= 0 && pLoc < ta.NodeCount &&
+                                          (byte (ta.Nodes.[pLoc].Header &&& 0xFF) = NodeKind.PatParen || byte (ta.Nodes.[pLoc].Header &&& 0xFF) = NodeKind.PatTyped) do
+                                        pLoc <- ta.Nodes.[pLoc].Left
+                                    if pLoc >= 0 && pLoc < ta.NodeCount then
+                                        let pG = tBase + pLoc
+                                        savedSsa.[pi] <- (pG, ws.DefSsa.[pG], ws.DefKind.[pG], ws.DefIsSlot.[pG])
+                                        ws.DefSsa.[pG] <- ws.ArgSsaScratch.[argBase + pi]
+                                        ws.DefKind.[pG] <- ws.ArgKindScratch.[argBase + pi]
+                                        ws.DefIsSlot.[pG] <- 0uy
+                                    else savedSsa.[pi] <- (-1, -1, 0uy, 0uy)
+                            let res = this.EmitExpr(tBase + bodyLoc, indent, depth + 1)
+                            for (pG, oldS, oldK, oldSlot) in savedSsa do
+                                if pG >= 0 then
+                                    ws.DefSsa.[pG] <- oldS
+                                    ws.DefKind.[pG] <- oldK
+                                    ws.DefIsSlot.[pG] <- oldSlot
+                            res
+                        else
+                            let s = this.EmitZeroValue(indent, MlirValKind.I1)
+                            struct (s, MlirValKind.I1)
+                    else
+                        this.EmitDispatchedApp(f, g, nodeMlirK, curLocal, argBase, cnt, indent, depth)
                 if preQual = 221 && cnt = 1 then
                     pendingRootHMark <- savedRootHMark
                     pendingRootHeapMark <- savedRootHeapMark
@@ -8237,6 +8320,20 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 let s = this.EmitZeroValue(indent, MlirValKind.I32)
                 struct (s, MlirValKind.I32)
 
+            | NodeKind.ExprRequire | NodeKind.ExprEnsure | NodeKind.ExprProve
+            | NodeKind.ExprInvariant | NodeKind.ExprDecreases ->
+                // RFC 0004: 100% erased at codegen — zero runtime instructions emitted!
+                let s = this.EmitZeroValue(indent, MlirValKind.I32)
+                struct (s, MlirValKind.I32)
+
+            | NodeKind.ExprCheck ->
+                if not (rev.Contracts.IsCheckElided(g)) && n.Left >= 0 && n.Left < a.NodeCount then
+                    let struct (cS, cK) = this.EmitExpr(baseId + n.Left, indent, depth + 1)
+                    let cond = this.Coerce(indent, cS, cK, MlirValKind.I1)
+                    w.WriteIndent(indent); w.WriteAscii("cf.assert "); w.WriteSsa(cond); w.WriteAscii(", \"contract check failed\"\n")
+                let s = this.EmitZeroValue(indent, MlirValKind.I32)
+                struct (s, MlirValKind.I32)
+
             | _ ->
                 if k <> NodeKind.ExprNull then
                     this.RecordUnsupported(g, $"unsupported expression kind {int k}")
@@ -8834,30 +8931,35 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
 
             // Ensure any top-level function referenced by `FnPtr.ofFunction fn` AND any top-level 0-arg module startup initializer (including unreferenced ones like `16g_SequenceStartup`) are marked reachable!
             // Also index Farscape sibling `<binding>Descriptor : Expr<FunctionDescriptor>` quotations and `FnPtr.fromSymbol` / `FnPtr.ofFunction` bindings!
+            // AVX2 SimdScan fast check: skip per-binding string allocations completely when compilation unit has zero FFI/ValDecl/ExprQuote!
+            let hasAnyExternOrQuote =
+                rev.Boundaries.ExternCount > 0 ||
+                SimdScan.anyKind4 rev.NodeKind sn NodeKind.ValDecl NodeKind.ExprQuote NodeKind.ValDecl NodeKind.ExprQuote
             for g = 0 to sn - 1 do
-                if rev.NodeKind.[g] = NodeKind.ExprApp then
+                let nkG0 = rev.NodeKind.[g]
+                if nkG0 = NodeKind.ExprApp then
                     let f = int rev.NodeFile.[g]
-                    let a = arenas.[f]
+                    let a = &arenas.[f]
                     let nd = a.Nodes.[rev.SyntaxOrigin.[g]]
                     if this.ClassifyQualifiedCall(&arenas.[f], nd.Left) = 57 && nd.Right >= 0 && nd.Right < a.NodeCount then
                         let tgt = rev.RefTarget.[rev.FileNodeBases.[f] + nd.Right]
                         if tgt >= 0 && tgt < sn then
                             Bitset.set rev.Reachable tgt
                             fnPtrTargetSet.Add(tgt) |> ignore
-                elif rev.NodeKind.[g] = NodeKind.ValDecl then
+                elif nkG0 = NodeKind.ValDecl && hasAnyExternOrQuote then
                     let f = int rev.NodeFile.[g]
-                    let a = arenas.[f]
+                    let a = &arenas.[f]
                     let bn = a.Nodes.[rev.SyntaxOrigin.[g]]
                     if (byte ((bn.Header >>> 8) &&& 0xFF) &&& 64uy) <> 0uy && bn.Right >= 4 then
                         let nameSp = this.ExtractBindingNameSpan(g)
                         if nameSp.Length > 0 then
                             let nm = System.Text.Encoding.UTF8.GetString(nameSp)
                             bindingByShortKey.[$"f:{f}:{nm}"] <- g
-                elif rev.NodeKind.[g] = NodeKind.Binding then
+                elif nkG0 = NodeKind.Binding then
                     let p = rev.Parent.[g]
                     if p >= 0 && p < sn && rev.NodeKind.[p] = NodeKind.LetDecl then
                         let f = int rev.NodeFile.[g]
-                        let a = arenas.[f]
+                        let a = &arenas.[f]
                         let bn = a.Nodes.[rev.SyntaxOrigin.[g]]
                         if bn.Right >= 2 then
                             let headPat = a.Extra.[bn.Left]
@@ -8869,31 +8971,32 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                                  byte (pn.Header &&& 0xFF) = NodeKind.PatLongIdent &&
                                  (let fl = byte ((pn.Header >>> 8) &&& 0xFF) in fl = 1uy || fl = 2uy) &&
                                  pn.Right >= 2)
-                            // Index sibling Farscape descriptor quotations (even if unreachable!)
-                            let nameSp = this.ExtractBindingNameSpan(g)
-                            if nameSp.Length > 0 then
-                                let nm = System.Text.Encoding.UTF8.GetString(nameSp)
-                                bindingByShortKey.[$"f:{f}:{nm}"] <- g
-                                if not isFunc then
-                                    if nm.EndsWith("Descriptor", StringComparison.Ordinal) && nm.Length > 10 then
-                                        match tryParseFunctionDescriptor &arenas.[f] rhsLocal g with
-                                        | Some descRes ->
-                                            let baseNm = nm.Substring(0, nm.Length - 10)
-                                            externDescByKey.[$"f:{f}:{baseNm}"] <- descRes
-                                        | None -> ()
-                                    match tryParseCallbackInvocationContract &arenas.[f] rhsLocal g with
-                                    | Some (Ok cc) ->
-                                        callbackContractByName.[nm] <- cc
-                                        callbackContractBySlot.[$"f:{f}:{shortBindingName cc.Binding}:{cc.Parameter}"] <- cc
-                                    | _ -> ()
-                                    match tryParseReadOnlyBufferDescriptor &arenas.[f] rhsLocal g with
-                                    | Some (Ok rb) ->
-                                        readOnlyBufBySlot.[$"f:{f}:{shortBindingName rb.Binding}:{rb.Parameter}"] <- rb
-                                    | _ -> ()
-                                    match tryParseBorrowedResultViewDescriptor &arenas.[f] rhsLocal g with
-                                    | Some (Ok br) ->
-                                        borrowedResultByBinding.[$"f:{f}:{shortBindingName br.Binding}"] <- br
-                                    | _ -> ()
+                            // Index sibling Farscape descriptor quotations only when FFI/ValDecl/ExprQuote exists in unit!
+                            if hasAnyExternOrQuote then
+                                let nameSp = this.ExtractBindingNameSpan(g)
+                                if nameSp.Length > 0 then
+                                    let nm = System.Text.Encoding.UTF8.GetString(nameSp)
+                                    bindingByShortKey.[$"f:{f}:{nm}"] <- g
+                                    if not isFunc then
+                                        if nm.EndsWith("Descriptor", StringComparison.Ordinal) && nm.Length > 10 then
+                                            match tryParseFunctionDescriptor &arenas.[f] rhsLocal g with
+                                            | Some descRes ->
+                                                let baseNm = nm.Substring(0, nm.Length - 10)
+                                                externDescByKey.[$"f:{f}:{baseNm}"] <- descRes
+                                            | None -> ()
+                                        match tryParseCallbackInvocationContract &arenas.[f] rhsLocal g with
+                                        | Some (Ok cc) ->
+                                            callbackContractByName.[nm] <- cc
+                                            callbackContractBySlot.[$"f:{f}:{shortBindingName cc.Binding}:{cc.Parameter}"] <- cc
+                                        | _ -> ()
+                                        match tryParseReadOnlyBufferDescriptor &arenas.[f] rhsLocal g with
+                                        | Some (Ok rb) ->
+                                            readOnlyBufBySlot.[$"f:{f}:{shortBindingName rb.Binding}:{rb.Parameter}"] <- rb
+                                        | _ -> ()
+                                        match tryParseBorrowedResultViewDescriptor &arenas.[f] rhsLocal g with
+                                        | Some (Ok br) ->
+                                            borrowedResultByBinding.[$"f:{f}:{shortBindingName br.Binding}"] <- br
+                                        | _ -> ()
                             // Index `let sym_ptr = FnPtr.fromSymbol<'F> "c_sym"` and `let cb = FnPtr.ofFunction topFn`
                             if not isFunc && rhsLocal >= 0 && rhsLocal < a.NodeCount then
                                 let mutable rCur = rhsLocal
@@ -9720,18 +9823,20 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 emittedFns <- emittedFns + 1
 
             // Emit `[<FidelityExtern>]` & `FnPtr.fromSymbol` private extern C declarations before function bodies!
-            let externDeclSeen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
             let tryLookupExternDesc (f: int) (bG: int) : Result<FarscapeFunctionDesc, string> option =
-                let sp = this.ExtractBindingNameSpan(bG)
-                if sp.Length = 0 then None
+                if externDescByKey.Count = 0 then None
                 else
-                    let key = $"f:{f}:{System.Text.Encoding.UTF8.GetString(sp)}"
-                    match externDescByKey.TryGetValue(key) with
-                    | true, v -> Some v
-                    | false, _ -> None
+                    let sp = this.ExtractBindingNameSpan(bG)
+                    if sp.Length = 0 then None
+                    else
+                        let key = $"f:{f}:{System.Text.Encoding.UTF8.GetString(sp)}"
+                        match externDescByKey.TryGetValue(key) with
+                        | true, v -> Some v
+                        | false, _ -> None
 
             let getClefParamTypes (bG: int) (pCount: int) : int[] * int =
-                let pTys = Array.zeroCreate<int> pCount
+                if pCount > pTysBuf.Length then pTysBuf <- Array.zeroCreate<int> (max pCount (pTysBuf.Length * 2))
+                let pTys = pTysBuf
                 let mutable curTy = ts.Find(rev.NodeType.[bG])
                 for j = 0 to pCount - 1 do
                     if ts.Kinds.[curTy] = PhgTypeKind.Fun then
@@ -9754,10 +9859,6 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                         | true, cc -> Some cc
                         | false, _ -> None
 
-            let nullFnIdBySig = System.Collections.Generic.Dictionary<string, int>(StringComparer.Ordinal)
-            let nullFnDecls = ResizeArray<struct (int * AbiParam[] * AbiTypeKind)>()
-            let cbTrampolines = ResizeArray<struct (string * int * FarscapeCallbackContract)>()
-            let cbTrampolineSeen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
             let mutable needsStrlenHelper = false
             let mutable needsViewFromRawHelper = false
 
@@ -10001,7 +10102,8 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("  func.func ")
                 this.WriteBindingSymbol(bG)
                 w.WriteByte('('B)
-                let paramSsas = Array.zeroCreate<int> pCount
+                if pCount > paramSsasBuf.Length then paramSsasBuf <- Array.zeroCreate<int> (max pCount (paramSsasBuf.Length * 2))
+                let paramSsas = paramSsasBuf
                 if pCount > 0 then
                     let pn = a.Nodes.[headPat]
                     for j = 0 to pCount - 1 do
