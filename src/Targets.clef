@@ -1,0 +1,861 @@
+module ClefCompiler.Targets
+open ClefCompiler.Core
+open ClefCompiler.Lexer
+open ClefCompiler.Parser
+open ClefCompiler.TypeChecker
+open ClefCompiler.MlirEmitter
+
+// =========================================================================
+// 10. Multi-Target Non-LLVM Emitters (JSIR, GPU, CIRCT FPGA, MLIR-AIE NPU)
+// =========================================================================
+
+let emitJsirStringLit (sid: int) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+    let so = SYM_STR_BASE + sid * 2
+    let off = sym.[so]
+    let slen = sym.[so + 1]
+    emitOctet out st 34
+    let mutable i = 0
+    while i < slen do
+        let c = strBuf.[off + i]
+        if c = 34 then emitStr out st "\\\""
+        elif c = 92 then emitStr out st "\\\\"
+        elif c = 10 then emitStr out st "\\n"
+        elif c = 13 then emitStr out st "\\r"
+        elif c = 9 then emitStr out st "\\t"
+        else emitOctet out st c
+        i <- i + 1
+    emitOctet out st 34
+
+let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+    if nid < 0 then
+        emitStr out st "0"
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            emitInt out st (parseIntVal src tok ast.[o + 1])
+        elif k = NK_BOOL then
+            if ast.[o + 1] <> 0 then emitStr out st "true" else emitStr out st "false"
+        elif k = NK_UNIT then
+            emitStr out st "0"
+        elif k = NK_STR then
+            emitJsirStringLit ast.[o + 7] sym strBuf st out
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let vk = ast.[o + 4]
+            if vk = 4 then emitStr out st "__clef_none()"
+            elif vk = 5 then
+                let dci = ast.[o + 5]
+                let tag = sym.[SYM_DU_CASE_BASE + dci * 8 + 3]
+                emitStr out st "{ tag: "
+                emitInt out st tag
+                emitStr out st " }"
+            else
+                emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+        elif k = NK_UNARY then
+            let op = ast.[o + 1]
+            emitStr out st "("
+            if op = TK_MINUS then emitStr out st "-"
+            elif op = TK_NOT then emitStr out st "!"
+            else emitStr out st "~"
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st ")"
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lhsN = ast.[o + 2]
+            let rhsN = ast.[o + 3]
+            if op = TK_SLASH then
+                emitStr out st "Math.trunc("
+                emitJsirExpr lhsN src tok ast ex sym strBuf st out
+                emitStr out st " / "
+                emitJsirExpr rhsN src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            else
+                emitStr out st "("
+                emitJsirExpr lhsN src tok ast ex sym strBuf st out
+                if op = TK_PLUS then emitStr out st " + "
+                elif op = TK_MINUS then emitStr out st " - "
+                elif op = TK_STAR then emitStr out st " * "
+                elif op = TK_MOD then emitStr out st " % "
+                elif op = TK_EQ then emitStr out st " === "
+                elif op = TK_NEQ then emitStr out st " !== "
+                elif op = TK_LT then emitStr out st " < "
+                elif op = TK_LE then emitStr out st " <= "
+                elif op = TK_GT then emitStr out st " > "
+                elif op = TK_GE then emitStr out st " >= "
+                elif op = TK_AND then emitStr out st " && "
+                elif op = TK_OR then emitStr out st " || "
+                elif op = TK_BAND then emitStr out st " & "
+                elif op = TK_BOR then emitStr out st " | "
+                elif op = TK_BXOR then emitStr out st " ^ "
+                elif op = TK_SHL then emitStr out st " << "
+                elif op = TK_SHR then emitStr out st " >> "
+                else emitStr out st " + "
+                emitJsirExpr rhsN src tok ast ex sym strBuf st out
+                emitStr out st ")"
+        elif k = NK_IF then
+            emitStr out st "("
+            emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+            emitStr out st " ? "
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st " : "
+            if ast.[o + 3] >= 0 then
+                emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
+            else
+                emitStr out st "0"
+            emitStr out st ")"
+        elif k = NK_WHILE then
+            emitStr out st "((() => { while ("
+            emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+            emitStr out st ") { "
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st "; } return 0; })())"
+        elif k = NK_FOR then
+            let varTok = ast.[o + 1]
+            let isDown = ast.[o + 4]
+            emitStr out st "((() => { const __hi = "
+            emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
+            emitStr out st "; for (let "
+            if varTok >= 0 then emitSlice out st src (tokStart tok varTok) (tokLen tok varTok)
+            else emitStr out st "__iv"
+            emitStr out st " = "
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st "; "
+            if varTok >= 0 then emitSlice out st src (tokStart tok varTok) (tokLen tok varTok)
+            else emitStr out st "__iv"
+            if isDown <> 0 then emitStr out st " >= __hi; "
+            else emitStr out st " <= __hi; "
+            if varTok >= 0 then emitSlice out st src (tokStart tok varTok) (tokLen tok varTok)
+            else emitStr out st "__iv"
+            if isDown <> 0 then emitStr out st "--) { "
+            else emitStr out st "++) { "
+            emitJsirExpr ast.[o + 5] src tok ast ex sym strBuf st out
+            emitStr out st "; } return 0; })())"
+        elif k = NK_ARR_LIT then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            emitStr out st "["
+            let mutable i = 0
+            while i < cnt do
+                if i > 0 then emitStr out st ", "
+                emitJsirExpr ex.[eStart + i] src tok ast ex sym strBuf st out
+                i <- i + 1
+            emitStr out st "]"
+        elif k = NK_ASSIGN_FIELD then
+            emitStr out st "("
+            emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+            emitStr out st "."
+            let fTok = ast.[o + 2]
+            emitSlice out st src (tokStart tok fTok) (tokLen tok fTok)
+            emitStr out st " = "
+            emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
+            emitStr out st ")"
+        elif k = NK_ASSIGN_VAR then
+            let ti = ast.[o + 1]
+            emitStr out st "("
+            emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+            emitStr out st " = "
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st ")"
+        elif k = NK_ASSIGN_IDX then
+            emitStr out st "("
+            emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+            emitStr out st "["
+            emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+            emitStr out st "] = "
+            emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
+            emitStr out st ")"
+        elif k = NK_INDEX then
+            let arrN = ast.[o + 1]
+            let at = ast.[arrN * 8 + 6]
+            if at = TY_STR then
+                emitJsirExpr arrN src tok ast ex sym strBuf st out
+                emitStr out st ".charCodeAt("
+                emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            else
+                emitJsirExpr arrN src tok ast ex sym strBuf st out
+                emitStr out st "["
+                emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
+                emitStr out st "]"
+        elif k = NK_LENGTH then
+            emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+            emitStr out st ".length"
+        elif k = NK_FIELD then
+            let fk = ast.[o + 4]
+            if fk = 2 then
+                let fi = ast.[o + 5]
+                let fo = SYM_FN_BASE + fi * 8
+                emitSlice out st src sym.[fo] sym.[fo + 1]
+            else
+                emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+                emitStr out st "."
+                let fTok = ast.[o + 2]
+                emitSlice out st src (tokStart tok fTok) (tokLen tok fTok)
+        elif k = NK_RECORD then
+            let baseN = ast.[o + 1]
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            emitStr out st "({ "
+            if baseN >= 0 then
+                emitStr out st "..."
+                emitJsirExpr baseN src tok ast ex sym strBuf st out
+                if fCnt > 0 then emitStr out st ", "
+            let mutable i = 0
+            while i < fCnt do
+                if i > 0 then emitStr out st ", "
+                let fTok = ex.[fStart + i * 2]
+                emitSlice out st src (tokStart tok fTok) (tokLen tok fTok)
+                emitStr out st ": "
+                emitJsirExpr ex.[fStart + i * 2 + 1] src tok ast ex sym strBuf st out
+                i <- i + 1
+            emitStr out st " })"
+        elif k = NK_TUPLE then
+            let eStart = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            emitStr out st "["
+            let mutable i = 0
+            while i < cnt do
+                if i > 0 then emitStr out st ", "
+                emitJsirExpr ex.[eStart + i] src tok ast ex sym strBuf st out
+                i <- i + 1
+            emitStr out st "]"
+        elif k = NK_LAMBDA then
+            let pStart = ast.[o + 1]
+            let pCnt = ast.[o + 2]
+            emitStr out st "(("
+            let mutable i = 0
+            while i < pCnt do
+                if i > 0 then emitStr out st ", "
+                let pn = ex.[pStart + i]
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else emitStr out st "_u"
+                i <- i + 1
+            emitStr out st ") => "
+            emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
+            emitStr out st ")"
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            emitStr out st "((() => { "
+            let mutable i = 0
+            while i < bCnt do
+                let sn = ex.[bStart + i]
+                let sk = ast.[sn * 8]
+                if i = bCnt - 1 && sk <> NK_LET && sk <> NK_LET_TUP then
+                    emitStr out st "return "
+                    emitJsirExpr sn src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                elif sk = NK_LET then
+                    let nt = ast.[sn * 8 + 1]
+                    if nt >= 0 then
+                        emitStr out st "let "
+                        emitSlice out st src (tokStart tok nt) (tokLen tok nt)
+                        emitStr out st " = "
+                    emitJsirExpr ast.[sn * 8 + 4] src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                    if i = bCnt - 1 then emitStr out st "return 0; "
+                elif sk = NK_LET_TUP then
+                    let nStart = ast.[sn * 8 + 1]
+                    let arity = ast.[sn * 8 + 2]
+                    emitStr out st "let ["
+                    let mutable ti = 0
+                    while ti < arity do
+                        if ti > 0 then emitStr out st ", "
+                        let nt = ex.[nStart + ti]
+                        if nt >= 0 then emitSlice out st src (tokStart tok nt) (tokLen tok nt)
+                        else
+                            emitStr out st "_u"
+                            emitInt out st ti
+                        ti <- ti + 1
+                    emitStr out st "] = "
+                    emitJsirExpr ast.[sn * 8 + 3] src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                    if i = bCnt - 1 then emitStr out st "return 0; "
+                else
+                    emitJsirExpr sn src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                i <- i + 1
+            emitStr out st "})())"
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            let argStart = ast.[o + 2]
+            let argCnt = ast.[o + 3]
+            if ck = CK_CON_WRITELN then
+                emitStr out st "(console.log("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st "), 0)"
+            elif ck = CK_CON_WRITE then
+                emitStr out st "(process.stdout.write(String("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")), 0)"
+            elif ck = CK_CON_EWRITELN then
+                emitStr out st "(console.error("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st "), 0)"
+            elif ck = CK_FMT_INT then
+                emitStr out st "String("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_STR_CAT2 then
+                emitStr out st "(String("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ") + String("
+                if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                emitStr out st "))"
+            elif ck = CK_STR_LEN then
+                emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ".length"
+            elif ck = CK_ARR_ZERO then
+                emitStr out st "new Array("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ").fill(0)"
+            elif ck = CK_ARR_LEN then
+                emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ".length"
+            elif ck = CK_ARR_CREATE then
+                emitStr out st "new Array("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ").fill("
+                if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                else emitStr out st "0"
+                emitStr out st ")"
+            elif ck = CK_CTOR_SOME then
+                emitStr out st "__clef_some("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_CTOR_OK then
+                emitStr out st "__clef_ok("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_CTOR_ERR then
+                emitStr out st "__clef_err("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_FST then
+                emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st "[0]"
+            elif ck = CK_SND then
+                emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st "[1]"
+            elif ck = CK_CAST_INT then
+                emitStr out st "Number("
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_BITS_SHR_U then
+                emitStr out st "("
+                emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                emitStr out st " >>> "
+                emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                emitStr out st ")"
+            elif ck = CK_CTOR_DU then
+                let dci = ast.[o + 5]
+                let tag = sym.[SYM_DU_CASE_BASE + dci * 8 + 3]
+                emitStr out st "({ tag: "
+                emitInt out st tag
+                let mutable di = 0
+                while di < argCnt do
+                    emitStr out st ", v"
+                    emitInt out st di
+                    emitStr out st ": "
+                    emitJsirExpr ex.[argStart + di] src tok ast ex sym strBuf st out
+                    di <- di + 1
+                emitStr out st " })"
+            else
+                emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+                emitStr out st "("
+                let mutable i = 0
+                while i < argCnt do
+                    if i > 0 then emitStr out st ", "
+                    emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
+                    i <- i + 1
+                emitStr out st ")"
+        elif k = NK_MATCH then
+            let scrutN = ast.[o + 1]
+            let armStart = ast.[o + 2]
+            let armCnt = ast.[o + 3]
+            emitStr out st "(((__s) => { "
+            let mutable ai = 0
+            while ai < armCnt do
+                let armN = ex.[armStart + ai]
+                let patN = ast.[armN * 8 + 1]
+                let guardN = ast.[armN * 8 + 2]
+                let bodyN = ast.[armN * 8 + 3]
+                let pk = ast.[patN * 8]
+                if pk = NK_PAT_WILD then
+                    if guardN >= 0 then
+                        emitStr out st "if ("
+                        emitJsirExpr guardN src tok ast ex sym strBuf st out
+                        emitStr out st ") "
+                    emitStr out st "return "
+                    emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                elif pk = NK_PAT_INT then
+                    emitStr out st "if (__s === "
+                    if ast.[patN * 8 + 2] <> 0 then emitStr out st "-"
+                    emitInt out st (parseIntVal src tok ast.[patN * 8 + 1])
+                    emitStr out st ") { "
+                    if guardN >= 0 then
+                        emitStr out st "if ("
+                        emitJsirExpr guardN src tok ast ex sym strBuf st out
+                        emitStr out st ") "
+                    emitStr out st "return "
+                    emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                    emitStr out st "; } "
+                elif pk = NK_PAT_VAR then
+                    let pnt = ast.[patN * 8 + 1]
+                    if ast.[patN * 8 + 4] = 0 then
+                        emitStr out st "{ const "
+                        emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                        emitStr out st " = __s; "
+                        if guardN >= 0 then
+                            emitStr out st "if ("
+                            emitJsirExpr guardN src tok ast ex sym strBuf st out
+                            emitStr out st ") "
+                        emitStr out st "return "
+                        emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                        emitStr out st "; } "
+                    else
+                        emitStr out st "if (__s.tag === "
+                        emitInt out st ast.[patN * 8 + 5]
+                        emitStr out st ") return "
+                        emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                        emitStr out st "; "
+                elif pk = NK_PAT_CTOR then
+                    let cKind = ast.[patN * 8 + 4]
+                    let tag = ast.[patN * 8 + 5]
+                    let sStart = ast.[patN * 8 + 2]
+                    let sCnt = ast.[patN * 8 + 3]
+                    emitStr out st "if (__s.tag === "
+                    emitInt out st tag
+                    emitStr out st ") { "
+                    let mutable si = 0
+                    while si < sCnt do
+                        let sp = ex.[sStart + si]
+                        if ast.[sp * 8] = NK_PAT_VAR then
+                            let pnt = ast.[sp * 8 + 1]
+                            emitStr out st "const "
+                            emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                            if cKind = 1 || (cKind = 2 && tag = 0) then
+                                emitStr out st " = __s.value; "
+                            elif cKind = 2 && tag = 1 then
+                                emitStr out st " = __s.error; "
+                            else
+                                emitStr out st " = __s.v"
+                                emitInt out st si
+                                emitStr out st "; "
+                        si <- si + 1
+                    if guardN >= 0 then
+                        emitStr out st "if ("
+                        emitJsirExpr guardN src tok ast ex sym strBuf st out
+                        emitStr out st ") "
+                    emitStr out st "return "
+                    emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                    emitStr out st "; } "
+                else
+                    emitStr out st "return "
+                    emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                    emitStr out st "; "
+                ai <- ai + 1
+            emitStr out st "return 0; })("
+            emitJsirExpr scrutN src tok ast ex sym strBuf st out
+            emitStr out st "))"
+        else
+            emitStr out st "0"
+
+let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+    emitStr out st "// === Clef JSIR Declared Boundary Preamble (spec/javascript-boundary.md S3-S8) ===\n"
+    emitStr out st "export const __clef_ok = (value) => ({ tag: 0, value });\n"
+    emitStr out st "export const __clef_err = (error) => ({ tag: 1, error });\n"
+    emitStr out st "export const __clef_some = (value) => ({ tag: 1, value });\n"
+    emitStr out st "export const __clef_none = () => ({ tag: 0 });\n"
+    emitStr out st "export function __clef_of_int(v) { return v; }\n"
+    emitStr out st "export function __clef_of_string(v) { return v; }\n"
+    emitStr out st "export function __clef_of_bool(v) { return v; }\n"
+    emitStr out st "export function __clef_narrow_int(v) {\n"
+    emitStr out st "  if (typeof v === 'number' && Number.isInteger(v)) return __clef_ok(v);\n"
+    emitStr out st "  return __clef_err('narrowInt: expected integer');\n"
+    emitStr out st "}\n"
+    emitStr out st "export function __clef_narrow_string(v) {\n"
+    emitStr out st "  if (typeof v === 'string') return __clef_ok(v);\n"
+    emitStr out st "  return __clef_err('narrowString: expected string');\n"
+    emitStr out st "}\n"
+    emitStr out st "export function __clef_narrow_bool(v) {\n"
+    emitStr out st "  if (typeof v === 'boolean') return __clef_ok(v);\n"
+    emitStr out st "  return __clef_err('narrowBool: expected bool');\n"
+    emitStr out st "}\n"
+    emitStr out st "export function __clef_is_undefined(v) { return v === undefined; }\n"
+    emitStr out st "export function __clef_is_null(v) { return v === null; }\n"
+    emitStr out st "export function __clef_is_absent(v) { return v === undefined || v === null; }\n"
+    emitStr out st "export function __clef_call_host(fnName, arg) {\n"
+    emitStr out st "  try {\n"
+    emitStr out st "    const hostFn = globalThis.__clefHost && globalThis.__clefHost[fnName];\n"
+    emitStr out st "    if (typeof hostFn !== 'function') return __clef_err('host missing: ' + fnName);\n"
+    emitStr out st "    return __clef_ok(hostFn(arg));\n"
+    emitStr out st "  } catch (ex) {\n"
+    emitStr out st "    return __clef_err('host threw: ' + String(ex && ex.message ? ex.message : ex));\n"
+    emitStr out st "  }\n"
+    emitStr out st "}\n"
+    emitStr out st "export function __clef_run_entry(fn) { return fn([]); }\n"
+    emitStr out st "// === End Declared Boundary Preamble — Interior Clef Functions Below (Zero null/undefined!) ===\n"
+    let cCnt = st.[ST_CONST_CNT]
+    let mutable ci = 0
+    while ci < cCnt do
+        let co = SYM_CONST_BASE + ci * 4
+        emitStr out st "export const "
+        emitSlice out st src sym.[co] sym.[co + 1]
+        emitStr out st " = "
+        emitInt out st sym.[co + 2]
+        emitStr out st ";\n"
+        ci <- ci + 1
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            emitStr out st "export function "
+            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitStr out st "("
+            let mutable pi = 0
+            while pi < pCnt do
+                if pi > 0 then emitStr out st ", "
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "_p"
+                    emitInt out st pi
+                pi <- pi + 1
+            emitStr out st ") { return "
+            emitJsirExpr ast.[dn * 8 + 5] src tok ast ex sym strBuf st out
+            emitStr out st "; }\n"
+        fi <- fi + 1
+    if runEntry && st.[ST_ENTRY_FN] >= 0 then
+        let efo = SYM_FN_BASE + st.[ST_ENTRY_FN] * 8
+        emitStr out st "__clef_run_entry("
+        emitSlice out st src sym.[efo] sym.[efo + 1]
+        emitStr out st ");\n"
+
+let rec emitGpuExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (st: int array) (out: int array) : int =
+    if nid < 0 then
+        let v = freshSsa st
+        emitStr out st "      "
+        emitSsa out st v
+        emitStr out st " = arith.constant 0 : i64\n"
+        v
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.constant "
+            emitInt out st (parseIntVal src tok ast.[o + 1])
+            emitStr out st " : i64\n"
+            v
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.addi %"
+            emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+            let z = freshSsa st
+            emitStr out st ", %c0_gpu : i64\n"
+            let _ = z
+            v
+        elif k = NK_BINOP then
+            let lv = emitGpuExpr ast.[o + 2] src tok ast ex st out
+            let rv = emitGpuExpr ast.[o + 3] src tok ast ex st out
+            let op = ast.[o + 1]
+            let r = freshSsa st
+            emitStr out st "      "
+            emitSsa out st r
+            if op = TK_MINUS then emitStr out st " = arith.subi "
+            elif op = TK_STAR then emitStr out st " = arith.muli "
+            elif op = TK_SLASH then emitStr out st " = arith.divsi "
+            else emitStr out st " = arith.addi "
+            emitSsa out st lv
+            emitStr out st ", "
+            emitSsa out st rv
+            emitStr out st " : i64\n"
+            r
+        elif k = NK_BLOCK then
+            let bStart = ast.[o + 1]
+            let bCnt = ast.[o + 2]
+            if bCnt > 0 then emitGpuExpr ex.[bStart + bCnt - 1] src tok ast ex st out
+            else emitGpuExpr (-1) src tok ast ex st out
+        else
+            let v = freshSsa st
+            emitStr out st "      "
+            emitSsa out st v
+            emitStr out st " = arith.constant 0 : i64\n"
+            v
+
+let emitGpuFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
+    emitStr out st "module attributes {gpu.container_module} {\n"
+    emitStr out st "  gpu.module @clef_kernels {\n"
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && fi <> st.[ST_ENTRY_FN] then
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            st.[ST_SSA] <- 0
+            emitStr out st "    gpu.func @"
+            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitStr out st "(%out_buf: memref<?xi64>"
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi
+                emitStr out st ": i64"
+                pi <- pi + 1
+            emitStr out st ") kernel {\n"
+            emitStr out st "      %c0_gpu = arith.constant 0 : i64\n"
+            let resS = emitGpuExpr ast.[dn * 8 + 5] src tok ast ex st out
+            let tid = freshSsa st
+            emitStr out st "      "
+            emitSsa out st tid
+            emitStr out st " = gpu.thread_id x\n"
+            emitStr out st "      memref.store "
+            emitSsa out st resS
+            emitStr out st ", %out_buf["
+            emitSsa out st tid
+            emitStr out st "] : memref<?xi64>\n"
+            emitStr out st "      gpu.return\n"
+            emitStr out st "    }\n"
+        fi <- fi + 1
+    emitStr out st "  }\n"
+    fi <- 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && fi <> st.[ST_ENTRY_FN] then
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            emitStr out st "  func.func @launch_"
+            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitStr out st "(%gridX: index, %blockX: index, %out_buf: memref<?xi64>"
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi
+                emitStr out st ": i64"
+                pi <- pi + 1
+            emitStr out st ") {\n"
+            emitStr out st "    %c1 = arith.constant 1 : index\n"
+            emitStr out st "    gpu.launch_func @clef_kernels::@"
+            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitStr out st " blocks in (%gridX, %c1, %c1) threads in (%blockX, %c1, %c1) args(%out_buf : memref<?xi64>"
+            let mutable pi2 = 0
+            while pi2 < pCnt do
+                let pn = ex.[pStart + pi2]
+                let pnt = ast.[pn * 8 + 1]
+                emitStr out st ", %"
+                if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                else
+                    emitStr out st "p"
+                    emitInt out st pi2
+                emitStr out st " : i64"
+                pi2 <- pi2 + 1
+            emitStr out st ")\n"
+            emitStr out st "    func.return\n"
+            emitStr out st "  }\n"
+        fi <- fi + 1
+    emitStr out st "}\n"
+
+let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (st: int array) (out: int array) : int =
+    if nid < 0 then
+        let w = freshSsa st
+        emitStr out st "    %w"
+        emitInt out st w
+        emitStr out st " = hw.constant 0 : i32\n"
+        w
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        if k = NK_INT then
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = hw.constant "
+            emitInt out st (parseIntVal src tok ast.[o + 1])
+            emitStr out st " : i32\n"
+            w
+        elif k = NK_VAR then
+            let ti = ast.[o + 1]
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = comb.add %"
+            emitSlice out st src (tokStart tok ti) (tokLen tok ti)
+            emitStr out st ", %w_zero : i32\n"
+            w
+        elif k = NK_BINOP then
+            let lv = emitFpgaExpr ast.[o + 2] src tok ast ex st out
+            let rv = emitFpgaExpr ast.[o + 3] src tok ast ex st out
+            let op = ast.[o + 1]
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            if op = TK_MINUS then emitStr out st " = comb.sub %w"
+            elif op = TK_BAND then emitStr out st " = comb.and %w"
+            elif op = TK_BOR then emitStr out st " = comb.or %w"
+            elif op = TK_BXOR then emitStr out st " = comb.xor %w"
+            elif op = TK_EQ then emitStr out st " = comb.icmp eq %w"
+            elif op = TK_LT then emitStr out st " = comb.icmp slt %w"
+            elif op = TK_GT then emitStr out st " = comb.icmp sgt %w"
+            else emitStr out st " = comb.add %w"
+            emitInt out st lv
+            emitStr out st ", %w"
+            emitInt out st rv
+            emitStr out st " : i32\n"
+            w
+        elif k = NK_IF then
+            let cv = emitFpgaExpr ast.[o + 1] src tok ast ex st out
+            let tv = emitFpgaExpr ast.[o + 2] src tok ast ex st out
+            let ev = emitFpgaExpr ast.[o + 3] src tok ast ex st out
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = comb.mux %w"
+            emitInt out st cv
+            emitStr out st ", %w"
+            emitInt out st tv
+            emitStr out st ", %w"
+            emitInt out st ev
+            emitStr out st " : i32\n"
+            w
+        else
+            let w = freshSsa st
+            emitStr out st "    %w"
+            emitInt out st w
+            emitStr out st " = hw.constant 0 : i32\n"
+            w
+
+let emitFpgaFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
+    emitStr out st "module {\n"
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 then
+            let dn = sym.[fo + 2]
+            let pStart = sym.[fo + 3]
+            let pCnt = sym.[fo + 4]
+            st.[ST_SSA] <- 0
+            emitStr out st "  hw.module @"
+            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitStr out st "("
+            let mutable pi = 0
+            while pi < pCnt do
+                let pn = ex.[pStart + pi]
+                let pnt = ast.[pn * 8 + 1]
+                if pnt >= 0 && tokEqLit src tok pnt "clk" then
+                    emitStr out st "in %clk : !seq.clock, "
+                else
+                    emitStr out st "in %"
+                    if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
+                    else
+                        emitStr out st "p"
+                        emitInt out st pi
+                    emitStr out st " : i32, "
+                pi <- pi + 1
+            emitStr out st "out result : i32) {\n"
+            emitStr out st "    %w_zero = hw.constant 0 : i32\n"
+            let resW = emitFpgaExpr ast.[dn * 8 + 5] src tok ast ex st out
+            emitStr out st "    hw.output %w"
+            emitInt out st resW
+            emitStr out st " : i32\n"
+            emitStr out st "  }\n"
+        fi <- fi + 1
+    emitStr out st "}\n"
+
+let emitNpuFile (src: int array) (sym: int array) (st: int array) (out: int array) : unit =
+    emitStr out st "module {\n"
+    emitStr out st "  aie.device(npu1) {\n"
+    emitStr out st "    %tile_0_0 = aie.tile(0, 0)\n"
+    let fnCnt = st.[ST_FN_CNT]
+    let mutable tileRow = 2
+    let mutable fi = 0
+    while fi < fnCnt do
+        let fo = SYM_FN_BASE + fi * 8
+        let flags = sym.[fo + 6]
+        if (flags &&& 1) = 0 && ((flags >>> 3) &&& 1) = 0 && fi <> st.[ST_ENTRY_FN] then
+            let ns = sym.[fo]
+            let nl = sym.[fo + 1]
+            let arity = sym.[fo + 4]
+            emitStr out st "    %tile_0_"
+            emitInt out st tileRow
+            emitStr out st " = aie.tile(0, "
+            emitInt out st tileRow
+            emitStr out st ")\n"
+            emitStr out st "    aie.objectfifo @fifo_in_"
+            emitSlice out st src ns nl
+            emitStr out st "(%tile_0_0, {%tile_0_"
+            emitInt out st tileRow
+            emitStr out st "}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
+            emitStr out st "    aie.objectfifo @fifo_out_"
+            emitSlice out st src ns nl
+            emitStr out st "(%tile_0_"
+            emitInt out st tileRow
+            emitStr out st ", {%tile_0_0}, 2 : i32) : !aie.objectfifo<memref<64xi32>>\n"
+            emitStr out st "    %core_"
+            emitSlice out st src ns nl
+            emitStr out st " = aie.core(%tile_0_"
+            emitInt out st tileRow
+            emitStr out st ") {\n"
+            emitStr out st "      // Clef NPU tile kernel '"
+            emitSlice out st src ns nl
+            emitStr out st "' (arity="
+            emitInt out st arity
+            emitStr out st ")\n"
+            emitStr out st "      %c0 = arith.constant 0 : index\n"
+            emitStr out st "      %c64 = arith.constant 64 : index\n"
+            emitStr out st "      %c1 = arith.constant 1 : index\n"
+            emitStr out st "      %sub_in = aie.objectfifo.acquire @fifo_in_"
+            emitSlice out st src ns nl
+            emitStr out st "(Consume, 1) : !aie.objectfifosubview<memref<64xi32>>\n"
+            emitStr out st "      %buf_in = aie.objectfifo.subview.access %sub_in[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n"
+            emitStr out st "      %sub_out = aie.objectfifo.acquire @fifo_out_"
+            emitSlice out st src ns nl
+            emitStr out st "(Produce, 1) : !aie.objectfifosubview<memref<64xi32>>\n"
+            emitStr out st "      %buf_out = aie.objectfifo.subview.access %sub_out[0] : !aie.objectfifosubview<memref<64xi32>> -> memref<64xi32>\n"
+            emitStr out st "      scf.for %i = %c0 to %c64 step %c1 {\n"
+            emitStr out st "        %v = memref.load %buf_in[%i] : memref<64xi32>\n"
+            emitStr out st "        memref.store %v, %buf_out[%i] : memref<64xi32>\n"
+            emitStr out st "      }\n"
+            emitStr out st "      aie.objectfifo.release @fifo_in_"
+            emitSlice out st src ns nl
+            emitStr out st "(Consume, 1)\n"
+            emitStr out st "      aie.objectfifo.release @fifo_out_"
+            emitSlice out st src ns nl
+            emitStr out st "(Produce, 1)\n"
+            emitStr out st "      aie.end\n"
+            emitStr out st "    }\n"
+            tileRow <- tileRow + 1
+        fi <- fi + 1
+    emitStr out st "  }\n"
+    emitStr out st "}\n"
+

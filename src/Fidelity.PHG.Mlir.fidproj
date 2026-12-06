@@ -1,0 +1,21 @@
+[package]
+name = "Fidelity.PHG.Mlir"
+version = "0.5.0"
+
+[compilation]
+target = "library"
+
+[platform]
+word_size = 64
+
+[dependencies]
+Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
+ClefArena = { path = "../../clef/src/ClefArena/ClefArena.fidproj" }
+ClefCompilerService = { path = "../../clef/src/ClefCompilerService/ClefCompilerService.fidproj" }
+
+[build]
+output_kind = "library"
+sources = [
+    "MlirEmitter.clef",
+    "Targets.clef"
+]
