@@ -1813,6 +1813,139 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st r64
                 emitStr out st " : i64\n"
+            elif ck = CK_BITS_CTZ then
+                let x64 = emitCoerce out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = \"llvm.intr.cttz\"("
+                emitSsa out st x64
+                emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+            elif ck = CK_BITS_POPCOUNT then
+                let x64 = emitCoerce out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = \"llvm.intr.ctpop\"("
+                emitSsa out st x64
+                emitStr out st ") : (i64) -> i64\n"
+            elif ck = CK_SIMD_MATCH_EQ4 then
+                let arrS = stk.[baseTop]
+                let off64 = emitCoerce out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
+                let needle64 = emitCoerce out st indent stk.[baseTop + 2] ast.[ex.[argStart + 2] * 8 + 6] TY_INT
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st off64
+                emitStr out st " : i64 to index\n"
+                let vecS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st vecS
+                emitStr out st " = vector.load "
+                emitSsa out st arrS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                let splatS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st splatS
+                emitStr out st " = vector.broadcast "
+                emitSsa out st needle64
+                emitStr out st " : i64 to vector<4xi64>\n"
+                let cmpS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmpS
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st vecS
+                emitStr out st ", "
+                emitSsa out st splatS
+                emitStr out st " : vector<4xi64>\n"
+                let mvecS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st mvecS
+                emitStr out st " = vector.bitcast "
+                emitSsa out st cmpS
+                emitStr out st " : vector<4xi1> to vector<1xi4>\n"
+                let m4S = freshSsa st
+                emitIndent out st indent
+                emitSsa out st m4S
+                emitStr out st " = vector.extract "
+                emitSsa out st mvecS
+                emitStr out st "[0] : i4 from vector<1xi4>\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.extui "
+                emitSsa out st m4S
+                emitStr out st " : i4 to i64\n"
+            elif ck = CK_SIMD_ANY_NZ4 then
+                let arrS = stk.[baseTop]
+                let off64 = emitCoerce out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st off64
+                emitStr out st " : i64 to index\n"
+                let vecS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st vecS
+                emitStr out st " = vector.load "
+                emitSsa out st arrS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = vector.reduction <or>, "
+                emitSsa out st vecS
+                emitStr out st " : vector<4xi64> into i64\n"
+            elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then
+                let dstS = stk.[baseTop]
+                let srcS = stk.[baseTop + 1]
+                let off64 = emitCoerce out st indent stk.[baseTop + 2] ast.[ex.[argStart + 2] * 8 + 6] TY_INT
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st off64
+                emitStr out st " : i64 to index\n"
+                let vdS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st vdS
+                emitStr out st " = vector.load "
+                emitSsa out st dstS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                let vsS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st vsS
+                emitStr out st " = vector.load "
+                emitSsa out st srcS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                let vrS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st vrS
+                if ck = CK_SIMD_OR4 then emitStr out st " = arith.ori "
+                else emitStr out st " = arith.andi "
+                emitSsa out st vdS
+                emitStr out st ", "
+                emitSsa out st vsS
+                emitStr out st " : vector<4xi64>\n"
+                emitIndent out st indent
+                emitStr out st "vector.store "
+                emitSsa out st vrS
+                emitStr out st ", "
+                emitSsa out st dstS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                res <- emitZero out st indent TY_UNIT
             else
                 res <- emitZero out st indent ty
             st.[ST_STK_TOP] <- baseTop
