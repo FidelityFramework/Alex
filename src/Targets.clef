@@ -2146,8 +2146,12 @@ prove rocq_fb_struct_layout_wf (slSize: int) (slAlign: int) (fieldsOk: int) =
     require (slSize >= 0 && slAlign > 0 && slSize % slAlign = 0 && fieldsOk = 1)
     ensure (slAlign > 0 && slSize % slAlign = 0 && fieldsOk = 1)
 
-// Rocq: Boundary.FarscapeBoundary.zigzag_roundtrip [DECIDABLE-MODEL]
-prove (for z in -31 .. 31 -> (z >= 0 && (((2 * z) % 2 = 0) && ((2 * z) / 2 = z))) || (z < 0 && (((2 * (-z) - 1) % 2 <> 0) && (-(((2 * (-z) - 1) + 1) / 2) = z))))
+// Rocq: Boundary.FarscapeBoundary.zigzag_roundtrip [DIRECT]
+prove rocq_fb_zigzag_roundtrip (z: int) =
+    if z >= 0 then
+        prove (((2 * z) % 2 = 0) && ((2 * z) / 2 = z))
+    else
+        prove (((2 * (-z) - 1) % 2 <> 0) && (-(((2 * (-z) - 1) + 1) / 2) = z))
 
 // Rocq: Boundary.FarscapeBoundary.take_exact_app [DECIDABLE-MODEL]
 prove rocq_fb_take_exact_app (nsLen: int) (restLen: int) =
