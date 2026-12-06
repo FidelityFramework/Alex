@@ -471,14 +471,44 @@ module NativeToolchainRunner =
 
     /// Lower portable MLIR -> LLVM dialect via in-process `MLIR-C` bridge when available,
     /// falling back cleanly to overlapped `mlir-opt | mlir-translate --mlir-to-llvmir`.
+    /// Fix upstream MLIR `GenericAtomicRMWOpLowering` defect where the initial seed load
+    /// feeding a `cmpxchg` loop is emitted as a non-atomic `load` (which is a C11/TSan data race
+    /// against concurrent `cmpxchg`/`atomicrmw` on the same pointer). Upgrade it to
+    /// `load atomic <ty>, ptr <p> monotonic, align <natural>` when `<p>` is targeted by `cmpxchg`.
+    let private fixGenericAtomicRmwSeedLoads (llvmIr: string) : string =
+        if not (llvmIr.Contains("cmpxchg ")) then llvmIr
+        else
+            let cmpxchgPtrs = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+            for m in System.Text.RegularExpressions.Regex.Matches(llvmIr, @"cmpxchg\s+ptr\s+([^\s,]+),") do
+                cmpxchgPtrs.Add(m.Groups.[1].Value) |> ignore
+            if cmpxchgPtrs.Count = 0 then llvmIr
+            else
+                System.Text.RegularExpressions.Regex.Replace(
+                    llvmIr,
+                    @"(\s+%[^\s=]+\s+=\s+)load\s+(i8|i16|i32|i64),\s+ptr\s+([^\s,]+),\s+align\s+(\d+)",
+                    fun m ->
+                        let ptrName = m.Groups.[3].Value
+                        if cmpxchgPtrs.Contains(ptrName) then
+                            let ty = m.Groups.[2].Value
+                            let natAlign = match ty with "i64" -> 8 | "i32" -> 4 | "i16" -> 2 | _ -> 1
+                            let curAlign = try int m.Groups.[4].Value with _ -> natAlign
+                            let useAlign = max natAlign curAlign
+                            $"{m.Groups.[1].Value}load atomic {ty}, ptr {ptrName} monotonic, align {useAlign}"
+                        else
+                            m.Value)
+
     let lowerMlirToLlvmIr (tools: NativeTools) (mlirBytes: byte[]) (pointerBits: int) : Result<string, string> =
         let idx = if pointerBits = 32 then 32 else 64
-        match tools.MlirCDllPath |> Option.bind (fun dll -> MlirCBridge.tryLowerToLlvmIr dll mlirBytes idx) with
-        | Some res -> res
-        | None ->
-            let pipelineArg =
-                $"--pass-pipeline=builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{{index-bitwidth={idx}}},convert-index-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)"
-            lowerMlirToLlvmIrOverlapped tools mlirBytes pipelineArg
+        let rawRes =
+            match tools.MlirCDllPath |> Option.bind (fun dll -> MlirCBridge.tryLowerToLlvmIr dll mlirBytes idx) with
+            | Some res -> res
+            | None ->
+                let pipelineArg =
+                    $"--pass-pipeline=builtin.module(finalize-memref-to-llvm{{index-bitwidth={idx}}},expand-strided-metadata,convert-scf-to-cf,convert-cf-to-llvm{{index-bitwidth={idx}}},convert-index-to-llvm{{index-bitwidth={idx}}},convert-arith-to-llvm{{index-bitwidth={idx}}},finalize-memref-to-llvm{{index-bitwidth={idx}}},convert-func-to-llvm{{index-bitwidth={idx}}},reconcile-unrealized-casts,canonicalize)"
+                lowerMlirToLlvmIrOverlapped tools mlirBytes pipelineArg
+        match rawRes with
+        | Ok ir -> Ok (fixGenericAtomicRmwSeedLoads ir)
+        | Error e -> Error e
 
     let private stdoutDecl64 = "declare i32 @__phg_write_stdout(ptr, ptr, i64, i64, i64, i64)"
     let private stderrDecl64 = "declare i32 @__phg_write_stderr(ptr, ptr, i64, i64, i64, i64)"
@@ -885,6 +915,15 @@ module NativeToolchainRunner =
                 if createdDir && Directory.Exists(tempDir) then Directory.Delete(tempDir, true)
             with _ -> ()
 
+    /// Patch MLIR-lowered LLVM IR with Linux hosted stdout/stderr/null-fn stubs for dynamic ELF linking.
+    let prepareLinuxHostedIr (llvmIr: string) : string =
+        let mutable patchedIr = patchNullFnStubs llvmIr
+        if patchedIr.Contains(stdoutDecl64) then
+            patchedIr <- patchedIr.Replace(stdoutDecl64, linuxStdoutStub)
+        if patchedIr.Contains(stderrDecl64) then
+            patchedIr <- patchedIr.Replace(stderrDecl64, linuxStderrStub)
+        patchedIr
+
     /// Build a standalone dynamically-linked Linux x86_64 ELF binary at `outElfPath` via `LLVM-C.dll` + WSL `ld.lld`
     /// (zero `clang` driver for Clef IR; supports optional extra `.o` files for C FFI fixtures and `-l<lib>` links).
     let buildLinuxDynamicElf (tools: NativeTools) (llvmIr: string) (libs: string[]) (extraObjs: string[]) (outElfPath: string) : Result<unit, string> =
@@ -892,11 +931,7 @@ module NativeToolchainRunner =
         if not (String.IsNullOrEmpty outDir) then Directory.CreateDirectory(outDir) |> ignore
         let objPath = outElfPath + ".o"
         try
-            let mutable patchedIr = patchNullFnStubs llvmIr
-            if patchedIr.Contains(stdoutDecl64) then
-                patchedIr <- patchedIr.Replace(stdoutDecl64, linuxStdoutStub)
-            if patchedIr.Contains(stderrDecl64) then
-                patchedIr <- patchedIr.Replace(stderrDecl64, linuxStderrStub)
+            let patchedIr = prepareLinuxHostedIr llvmIr
             match LlvmCBridge.emitObjectFile tools.LlvmCDllPath patchedIr "x86_64-unknown-linux-gnu" "generic" objPath with
             | Error e -> Error e
             | Ok () ->

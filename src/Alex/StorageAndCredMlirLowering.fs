@@ -101,23 +101,25 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
     %c8 = arith.constant 8 : i64
     %c32 = arith.constant 32 : i64
     %neg1 = arith.constant -1 : i64
-    %gNext = memref.get_global @__mbs_next_store : memref<1xi64>
-    %sid = memref.load %gNext[%c0] : memref<1xi64>
-    %inRange = arith.cmpi slt, %sid, %c8 : i64
     %posCap = arith.cmpi sgt, %cap, %neg1 : i64
-    %ok = arith.andi %inRange, %posCap : i1
-    %res = scf.if %ok -> (i64) {
-      %nextSid = arith.addi %sid, %c1 : i64
-      memref.store %nextSid, %gNext[%c0] : memref<1xi64>
-      %gt32 = arith.cmpi sgt, %cap, %c32 : i64
-      %clamped = arith.select %gt32, %c32, %cap : i64
-      %sIdx = arith.index_cast %sid : i64 to index
-      %gCap = memref.get_global @__mbs_cap : memref<8xi64>
-      %gUsed = memref.get_global @__mbs_used : memref<8xi64>
-      %z64 = arith.constant 0 : i64
-      memref.store %clamped, %gCap[%sIdx] : memref<8xi64>
-      memref.store %z64, %gUsed[%sIdx] : memref<8xi64>
-      scf.yield %sid : i64
+    %res = scf.if %posCap -> (i64) {
+      %gNext = memref.get_global @__mbs_next_store : memref<1xi64>
+      %sid = memref.atomic_rmw addi %c1, %gNext[%c0] : (i64, memref<1xi64>) -> i64
+      %inRange = arith.cmpi slt, %sid, %c8 : i64
+      %r2 = scf.if %inRange -> (i64) {
+        %gt32 = arith.cmpi sgt, %cap, %c32 : i64
+        %clamped = arith.select %gt32, %c32, %cap : i64
+        %sIdx = arith.index_cast %sid : i64 to index
+        %gCap = memref.get_global @__mbs_cap : memref<8xi64>
+        %gUsed = memref.get_global @__mbs_used : memref<8xi64>
+        %z64 = arith.constant 0 : i64
+        memref.store %clamped, %gCap[%sIdx] : memref<8xi64>
+        memref.store %z64, %gUsed[%sIdx] : memref<8xi64>
+        scf.yield %sid : i64
+      } else {
+        scf.yield %neg1 : i64
+      }
+      scf.yield %r2 : i64
     } else {
       scf.yield %neg1 : i64
     }
@@ -126,71 +128,76 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
   func.func private @__mbs_put(%sid: i64, %plain: i64) -> i64 {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : i64
+    %c8 = arith.constant 8 : i64
     %c32 = arith.constant 32 : i64
     %z64 = arith.constant 0 : i64
     %neg1 = arith.constant -1 : i64
-    %k1 = arith.constant 6364136223846793005 : i64
-    %k2 = arith.constant 1442695040888963407 : i64
-    %sIdx = arith.index_cast %sid : i64 to index
-    %gCap = memref.get_global @__mbs_cap : memref<8xi64>
-    %gUsed = memref.get_global @__mbs_used : memref<8xi64>
-    %cap = memref.load %gCap[%sIdx] : memref<8xi64>
-    %used = memref.load %gUsed[%sIdx] : memref<8xi64>
-    %hasRoom = arith.cmpi slt, %used, %cap : i64
-    %res = scf.if %hasRoom -> (i64) {
-      %gPres = memref.get_global @__mbs_present : memref<256xi64>
-      %base = arith.muli %sid, %c32 : i64
-      %c0i = arith.constant 0 : index
-      %c1i = arith.constant 1 : index
-      %capIdx = arith.index_cast %cap : i64 to index
-      %foundSlot = scf.for %i = %c0i to %capIdx step %c1i iter_args(%acc = %neg1) -> (i64) {
-        %already = arith.cmpi sge, %acc, %z64 : i64
-        %nextAcc = scf.if %already -> (i64) {
-          scf.yield %acc : i64
-        } else {
-          %i64 = arith.index_cast %i : index to i64
-          %slotG = arith.addi %base, %i64 : i64
-          %slotIdx = arith.index_cast %slotG : i64 to index
-          %p = memref.load %gPres[%slotIdx] : memref<256xi64>
-          %free = arith.cmpi eq, %p, %z64 : i64
-          %pick = arith.select %free, %i64, %neg1 : i64
-          scf.yield %pick : i64
+    %sidGe0 = arith.cmpi sge, %sid, %z64 : i64
+    %sidLt8 = arith.cmpi slt, %sid, %c8 : i64
+    %sidOk = arith.andi %sidGe0, %sidLt8 : i1
+    %outerRes = scf.if %sidOk -> (i64) {
+      %sIdx = arith.index_cast %sid : i64 to index
+      %gCap = memref.get_global @__mbs_cap : memref<8xi64>
+      %gUsed = memref.get_global @__mbs_used : memref<8xi64>
+      %cap = memref.load %gCap[%sIdx] : memref<8xi64>
+      %used = memref.load %gUsed[%sIdx] : memref<8xi64>
+      %hasRoom = arith.cmpi slt, %used, %cap : i64
+      %res = scf.if %hasRoom -> (i64) {
+        %gPres = memref.get_global @__mbs_present : memref<256xi64>
+        %base = arith.muli %sid, %c32 : i64
+        %c0i = arith.constant 0 : index
+        %c1i = arith.constant 1 : index
+        %capIdx = arith.index_cast %cap : i64 to index
+        %foundSlot = scf.for %i = %c0i to %capIdx step %c1i iter_args(%acc = %neg1) -> (i64) {
+          %already = arith.cmpi sge, %acc, %z64 : i64
+          %nextAcc = scf.if %already -> (i64) {
+            scf.yield %acc : i64
+          } else {
+            %i64 = arith.index_cast %i : index to i64
+            %slotG = arith.addi %base, %i64 : i64
+            %slotIdx = arith.index_cast %slotG : i64 to index
+            %p = memref.load %gPres[%slotIdx] : memref<256xi64>
+            %free = arith.cmpi eq, %p, %z64 : i64
+            %pick = arith.select %free, %i64, %neg1 : i64
+            scf.yield %pick : i64
+          }
+          scf.yield %nextAcc : i64
         }
-        scf.yield %nextAcc : i64
-      }
-      %valid = arith.cmpi sge, %foundSlot, %z64 : i64
-      %handle = scf.if %valid -> (i64) {
-        %gNonce = memref.get_global @__mbs_nonce : memref<1xi64>
-        %nonce = memref.load %gNonce[%c0] : memref<1xi64>
-        %nextNonce = arith.addi %nonce, %c1 : i64
-        memref.store %nextNonce, %gNonce[%c0] : memref<1xi64>
-        %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
-        %cipher = arith.xori %plain, %mask : i64
-        %tag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
-        %slotG = arith.addi %base, %foundSlot : i64
-        %slotIdx = arith.index_cast %slotG : i64 to index
-        %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
-        %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
-        %gTag = memref.get_global @__mbs_tag : memref<256xi64>
-        memref.store %cipher, %gCiph[%slotIdx] : memref<256xi64>
-        memref.store %nonce, %gSN[%slotIdx] : memref<256xi64>
-        memref.store %tag, %gTag[%slotIdx] : memref<256xi64>
-        memref.store %c1, %gPres[%slotIdx] : memref<256xi64>
-        %newUsed = arith.addi %used, %c1 : i64
-        memref.store %newUsed, %gUsed[%sIdx] : memref<8xi64>
-        // Opaque handle token encodes (nonce << 8) | slot (not caller-computable)
-        %sh8 = arith.constant 8 : i64
-        %nh = arith.shli %nonce, %sh8 : i64
-        %tok = arith.ori %nh, %foundSlot : i64
-        scf.yield %tok : i64
+        %valid = arith.cmpi sge, %foundSlot, %z64 : i64
+        %handle = scf.if %valid -> (i64) {
+          %gNonce = memref.get_global @__mbs_nonce : memref<1xi64>
+          %nonce = memref.atomic_rmw addi %c1, %gNonce[%c0] : (i64, memref<1xi64>) -> i64
+          %mask = func.call @__clef_aead_keystream(%nonce) : (i64) -> i64
+          %cipher = arith.xori %plain, %mask : i64
+          %tag = func.call @__clef_aead_tag(%cipher, %nonce, %sid) : (i64, i64, i64) -> i64
+          %slotG = arith.addi %base, %foundSlot : i64
+          %slotIdx = arith.index_cast %slotG : i64 to index
+          %gCiph = memref.get_global @__mbs_cipher : memref<256xi64>
+          %gSN = memref.get_global @__mbs_slot_nonce : memref<256xi64>
+          %gTag = memref.get_global @__mbs_tag : memref<256xi64>
+          memref.store %cipher, %gCiph[%slotIdx] : memref<256xi64>
+          memref.store %nonce, %gSN[%slotIdx] : memref<256xi64>
+          memref.store %tag, %gTag[%slotIdx] : memref<256xi64>
+          memref.store %c1, %gPres[%slotIdx] : memref<256xi64>
+          %newUsed = arith.addi %used, %c1 : i64
+          memref.store %newUsed, %gUsed[%sIdx] : memref<8xi64>
+          // Opaque handle token encodes (nonce << 8) | slot (not caller-computable)
+          %sh8 = arith.constant 8 : i64
+          %nh = arith.shli %nonce, %sh8 : i64
+          %tok = arith.ori %nh, %foundSlot : i64
+          scf.yield %tok : i64
+        } else {
+          scf.yield %neg1 : i64
+        }
+        scf.yield %handle : i64
       } else {
         scf.yield %neg1 : i64
       }
-      scf.yield %handle : i64
+      scf.yield %res : i64
     } else {
       scf.yield %neg1 : i64
     }
-    func.return %res : i64
+    func.return %outerRes : i64
   }
   func.func private @__mbs_get(%sid: i64, %handle: i64) -> i64 {
     %z64 = arith.constant 0 : i64
@@ -345,11 +352,9 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
     %z64 = arith.constant 0 : i64
     %neg1 = arith.constant -1 : i64
     %gNext = memref.get_global @__nss_next : memref<1xi64>
-    %lid = memref.load %gNext[%c0] : memref<1xi64>
+    %lid = memref.atomic_rmw addi %c1, %gNext[%c0] : (i64, memref<1xi64>) -> i64
     %ok = arith.cmpi slt, %lid, %c8 : i64
     %res = scf.if %ok -> (i64) {
-      %nl = arith.addi %lid, %c1 : i64
-      memref.store %nl, %gNext[%c0] : memref<1xi64>
       %gt = arith.cmpi sgt, %cap, %c64 : i64
       %clamped = arith.select %gt, %c64, %cap : i64
       %lIdx = arith.index_cast %lid : i64 to index
@@ -498,11 +503,9 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
     %c64 = arith.constant 64 : i64
     %neg1 = arith.constant -1 : i64
     %gNext = memref.get_global @__ca_next : memref<1xi64>
-    %tid = memref.load %gNext[%c0] : memref<1xi64>
+    %tid = memref.atomic_rmw addi %c1, %gNext[%c0] : (i64, memref<1xi64>) -> i64
     %ok = arith.cmpi slt, %tid, %c64 : i64
     %res = scf.if %ok -> (i64) {
-      %nt = arith.addi %tid, %c1 : i64
-      memref.store %nt, %gNext[%c0] : memref<1xi64>
       %tIdx = arith.index_cast %tid : i64 to index
       %gSc = memref.get_global @__ca_scope : memref<64xi64>
       %gEp = memref.get_global @__ca_epoch : memref<64xi64>
@@ -547,11 +550,9 @@ let emitStorageAndCredPortableMlir (w: MlirByteWriter) (usesMbs: bool) (usesNss:
       %allOk = arith.andi %c12, %c34 : i1
       %child = scf.if %allOk -> (i64) {
         %gNext = memref.get_global @__ca_next : memref<1xi64>
-        %tid = memref.load %gNext[%c0] : memref<1xi64>
+        %tid = memref.atomic_rmw addi %c1, %gNext[%c0] : (i64, memref<1xi64>) -> i64
         %hasSlot = arith.cmpi slt, %tid, %c64 : i64
         %cid = scf.if %hasSlot -> (i64) {
-          %nt = arith.addi %tid, %c1 : i64
-          memref.store %nt, %gNext[%c0] : memref<1xi64>
           %tIdx = arith.index_cast %tid : i64 to index
           memref.store %reqScope, %gSc[%tIdx] : memref<64xi64>
           memref.store %reqEpoch, %gEp[%tIdx] : memref<64xi64>

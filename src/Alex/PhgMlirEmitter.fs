@@ -2925,14 +2925,27 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 struct (arrS, idxS, elemKindOfMemRef arrK, 2uy)
             else
                 let defG = rev.RefTarget.[baseId + cur]
-                if defG >= 0 && defG < sn && ws.DefIsSlot.[defG] = 1uy then
+                if defG >= 0 && defG < sn && ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 1uy then
                     // Local mutable `alloca` is a 0-D `memref<T>` (accessed via `[]`)!
                     struct (ws.DefSsa.[defG], -1, ws.DefKind.[defG], 0uy)
-                elif defG >= 0 && defG < sn && ws.DefIsSlot.[defG] = 2uy then
+                elif defG >= 0 && defG < sn && ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 3uy then
+                    // Local 1-D `memref<1xT>` slot!
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    struct (ws.DefSsa.[defG], c0, ws.DefKind.[defG], 1uy)
+                elif defG >= 0 && defG < sn && ws.DefSsa.[defG] >= 0 && ws.DefIsSlot.[defG] = 2uy then
+                    // Lifted captured local mutable global `@gmut_<ws.DefSsa.[defG]>`
                     let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
                     let gk = ws.DefKind.[defG]
                     let gRef = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(gRef); w.WriteAscii(" = memref.get_global @gmut_"); w.WriteInt(ws.DefSsa.[defG])
+                    w.WriteAscii(" : memref<1x"); writeValKind w gk; w.WriteAscii(">\n")
+                    struct (gRef, c0, gk, 1uy)
+                elif defG >= 0 && defG < sn && ws.FnIsTop.[defG] = 2uy then
+                    // Module-level `let mutable` global `@gmut_<defG>`!
+                    let c0 = this.EmitZeroValue(indent, MlirValKind.Index)
+                    let gk = ws.FnRetKind.[defG]
+                    let gRef = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(gRef); w.WriteAscii(" = memref.get_global @gmut_"); w.WriteInt(defG)
                     w.WriteAscii(" : memref<1x"); writeValKind w gk; w.WriteAscii(">\n")
                     struct (gRef, c0, gk, 1uy)
                 else
@@ -3441,9 +3454,12 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     struct (c, nodeMlirK)
             elif qualCall = 221 && cnt = 1 then // Owner.createRoot fnPtr / fn / lambda -> rootOwnerId: i64
                 usesSignals <- true
+                usesRefBoxing <- true
+                let hMark = this.FreshSsa()
+                w.WriteIndent(indent); w.WriteSsa(hMark); w.WriteAscii(" = func.call @__phg_htop_get() : () -> i64\n")
                 let fid = this.ResolveReactiveFnId(f, baseId, indent, argBase)
                 let oid = this.FreshSsa()
-                w.WriteIndent(indent); w.WriteSsa(oid); w.WriteAscii(" = func.call @__root_create("); w.WriteSsa(fid); w.WriteAscii(") : (i64) -> i64\n")
+                w.WriteIndent(indent); w.WriteSsa(oid); w.WriteAscii(" = func.call @__root_create("); w.WriteSsa(fid); w.WriteAscii(", "); w.WriteSsa(hMark); w.WriteAscii(") : (i64, i64) -> i64\n")
                 struct (oid, MlirValKind.I64)
             elif qualCall = 222 && cnt = 1 then // Owner.dispose rootOwnerId -> unit (i32)
                 usesSignals <- true
@@ -3618,15 +3634,22 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     writeValKind w elemK; w.WriteAscii(", "); writeSlotType (); w.WriteAscii(") -> "); writeValKind w elemK; w.WriteByte('\n'B)
                     let cv = this.CoerceSigned(indent, old, elemK, nodeMlirK, isUnsignedNode ts rev g)
                     struct (cv, nodeMlirK)
-                elif (qualCall = 256 || qualCall = 257 || qualCall = 258) && cnt >= 2 then // fetchAnd / fetchOr / fetchXor
+                elif (qualCall = 256 || qualCall = 257) && cnt >= 2 then // fetchAnd / fetchOr -> native atomic_rmw andi / ori!
                     let vC = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], elemK, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
-                    let opName = if qualCall = 256 then "arith.andi" elif qualCall = 257 then "arith.ori" else "arith.xori"
+                    let kindName = if qualCall = 256 then "andi" else "ori"
+                    let old = this.FreshSsa()
+                    w.WriteIndent(indent); w.WriteSsa(old); w.WriteAscii(" = memref.atomic_rmw "); w.WriteAscii(kindName); w.WriteByte(' 'B); w.WriteSsa(vC); w.WriteAscii(", "); w.WriteSsa(slotS); writeSlotIdx (); w.WriteAscii(" : (")
+                    writeValKind w elemK; w.WriteAscii(", "); writeSlotType (); w.WriteAscii(") -> "); writeValKind w elemK; w.WriteByte('\n'B)
+                    let cv = this.CoerceSigned(indent, old, elemK, nodeMlirK, isUnsignedNode ts rev g)
+                    struct (cv, nodeMlirK)
+                elif qualCall = 258 && cnt >= 2 then // fetchXor
+                    let vC = this.CoerceSigned(indent, ws.ArgSsaScratch.[argBase + 1], ws.ArgKindScratch.[argBase + 1], elemK, isUnsignedNode ts rev (baseId + ws.ArgLocalScratch.[argBase + 1]))
                     let res = this.FreshSsa()
                     let curArg = this.FreshSsa()
                     let nxtS = this.FreshSsa()
                     w.WriteIndent(indent); w.WriteSsa(res); w.WriteAscii(" = memref.generic_atomic_rmw "); w.WriteSsa(slotS); writeSlotIdx (); w.WriteAscii(" : "); writeSlotType (); w.WriteAscii(" {\n")
                     w.WriteIndent(indent + 1); w.WriteAscii("^bb0("); w.WriteSsa(curArg); w.WriteAscii(": "); writeValKind w elemK; w.WriteAscii("):\n")
-                    w.WriteIndent(indent + 2); w.WriteSsa(nxtS); w.WriteAscii(" = "); w.WriteAscii(opName); w.WriteByte(' 'B); w.WriteSsa(curArg); w.WriteAscii(", "); w.WriteSsa(vC); w.WriteAscii(" : "); writeValKind w elemK; w.WriteByte('\n'B)
+                    w.WriteIndent(indent + 2); w.WriteSsa(nxtS); w.WriteAscii(" = arith.xori "); w.WriteSsa(curArg); w.WriteAscii(", "); w.WriteSsa(vC); w.WriteAscii(" : "); writeValKind w elemK; w.WriteByte('\n'B)
                     w.WriteIndent(indent + 2); w.WriteAscii("memref.atomic_yield "); w.WriteSsa(nxtS); w.WriteAscii(" : "); writeValKind w elemK; w.WriteByte('\n'B)
                     w.WriteIndent(indent); w.WriteAscii("}\n")
                     let cv = this.CoerceSigned(indent, res, elemK, nodeMlirK, isUnsignedNode ts rev g)
@@ -12885,18 +12908,39 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                     emittingOutlinedInvoke <- false
             emitPendingOutlinedInvokes ()
 
-            if usesSignals && (usesSignalClosures || usesSignalsExtended) then
+            if usesSignals then
                 usesRefBoxing <- true
             if usesRefBoxing then
                 w.WriteAscii("  memref.global \"private\" @__phg_handles : memref<262144xmemref<?xi8>> = uninitialized\n")
                 w.WriteAscii("  memref.global \"private\" @__phg_htop : memref<1xi64> = dense<1>\n")
+                w.WriteAscii("  func.func private @__phg_htop_get() -> i64 {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %z64 = arith.constant 0 : i64\n")
+                w.WriteAscii("    %topRef = memref.get_global @__phg_htop : memref<1xi64>\n")
+                w.WriteAscii("    %cur = memref.atomic_rmw addi %z64, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    func.return %cur : i64\n")
+                w.WriteAscii("  }\n")
+                w.WriteAscii("  func.func private @__phg_htop_rewind(%mark: i64) {\n")
+                w.WriteAscii("    %c0 = arith.constant 0 : index\n")
+                w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 262144 : i64\n")
+                w.WriteAscii("    %ge1 = arith.cmpi sge, %mark, %c1 : i64\n")
+                w.WriteAscii("    %ltM = arith.cmpi slt, %mark, %cMax : i64\n")
+                w.WriteAscii("    %ok = arith.andi %ge1, %ltM : i1\n")
+                w.WriteAscii("    scf.if %ok {\n")
+                w.WriteAscii("      %topRef = memref.get_global @__phg_htop : memref<1xi64>\n")
+                w.WriteAscii("      %ign = memref.atomic_rmw assign %mark, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    }\n")
+                w.WriteAscii("    func.return\n")
+                w.WriteAscii("  }\n")
                 w.WriteAscii("  func.func private @__phg_box_ref(%v: memref<?xi8>) -> i64 {\n")
                 w.WriteAscii("    %c0 = arith.constant 0 : index\n")
                 w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 262144 : i64\n")
                 w.WriteAscii("    %topRef = memref.get_global @__phg_htop : memref<1xi64>\n")
-                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
-                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
-                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %inBnd = arith.cmpi slt, %id, %cMax : i64\n")
+                w.WriteAscii("    cf.assert %inBnd, \"PHG handle table exhausted (262144 slots)\"\n")
                 w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles : memref<262144xmemref<?xi8>>\n")
                 w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<262144xmemref<?xi8>>\n")
@@ -12915,10 +12959,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("  func.func private @__phg_box_ref16(%v: memref<?xi16>) -> i64 {\n")
                 w.WriteAscii("    %c0 = arith.constant 0 : index\n")
                 w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 65536 : i64\n")
                 w.WriteAscii("    %topRef = memref.get_global @__phg_htop16 : memref<1xi64>\n")
-                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
-                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
-                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %inBnd = arith.cmpi slt, %id, %cMax : i64\n")
+                w.WriteAscii("    cf.assert %inBnd, \"PHG handle16 table exhausted (65536 slots)\"\n")
                 w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles16 : memref<65536xmemref<?xi16>>\n")
                 w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi16>>\n")
@@ -12937,10 +12982,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("  func.func private @__phg_box_ref32(%v: memref<?xi32>) -> i64 {\n")
                 w.WriteAscii("    %c0 = arith.constant 0 : index\n")
                 w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 65536 : i64\n")
                 w.WriteAscii("    %topRef = memref.get_global @__phg_htop32 : memref<1xi64>\n")
-                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
-                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
-                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %inBnd = arith.cmpi slt, %id, %cMax : i64\n")
+                w.WriteAscii("    cf.assert %inBnd, \"PHG handle32 table exhausted (65536 slots)\"\n")
                 w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles32 : memref<65536xmemref<?xi32>>\n")
                 w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi32>>\n")
@@ -12959,10 +13005,11 @@ type private EmitterCtx(ws: MlirEmitterWorkspace) =
                 w.WriteAscii("  func.func private @__phg_box_ref64(%v: memref<?xi64>) -> i64 {\n")
                 w.WriteAscii("    %c0 = arith.constant 0 : index\n")
                 w.WriteAscii("    %c1 = arith.constant 1 : i64\n")
+                w.WriteAscii("    %cMax = arith.constant 65536 : i64\n")
                 w.WriteAscii("    %topRef = memref.get_global @__phg_htop64 : memref<1xi64>\n")
-                w.WriteAscii("    %id = memref.load %topRef[%c0] : memref<1xi64>\n")
-                w.WriteAscii("    %next = arith.addi %id, %c1 : i64\n")
-                w.WriteAscii("    memref.store %next, %topRef[%c0] : memref<1xi64>\n")
+                w.WriteAscii("    %id = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64\n")
+                w.WriteAscii("    %inBnd = arith.cmpi slt, %id, %cMax : i64\n")
+                w.WriteAscii("    cf.assert %inBnd, \"PHG handle64 table exhausted (65536 slots)\"\n")
                 w.WriteAscii("    %idx = arith.index_cast %id : i64 to index\n")
                 w.WriteAscii("    %tbl = memref.get_global @__phg_handles64 : memref<65536xmemref<?xi64>>\n")
                 w.WriteAscii("    memref.store %v, %tbl[%idx] : memref<65536xmemref<?xi64>>\n")

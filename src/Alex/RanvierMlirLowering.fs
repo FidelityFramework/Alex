@@ -46,6 +46,9 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     emit "  memref.global \"private\" @__rv_owner_top : memref<1xi64> = dense<1>\n"
     emit "  memref.global \"private\" @__rv_owner_free : memref<256xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_free_top : memref<1xi64> = dense<0>\n"
+    emit "  memref.global \"private\" @__rv_owner_hmark : memref<256xi64> = dense<0>\n"
+    emit "  memref.global \"private\" @__rv_live_roots : memref<1xi64> = dense<0>\n"
+    emit "  memref.global \"private\" @__rv_base_hmark : memref<1xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_children : memref<256x32xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_child_acq : memref<256x32xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__rv_owner_child_cnt : memref<256xi64> = dense<0>\n"
@@ -117,21 +120,23 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     %c0 = arith.constant 0 : index
     %z64 = arith.constant 0 : i64
     %c1 = arith.constant 1 : i64
+    %neg1 = arith.constant -1 : i64
+    %c256 = arith.constant 256 : i64
     %ftRef = memref.get_global @__rv_owner_free_top : memref<1xi64>
-    %ft = memref.load %ftRef[%c0] : memref<1xi64>
+    %ft = memref.atomic_rmw addi %z64, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
     %hasFree = arith.cmpi sgt, %ft, %z64 : i64
     %oid = scf.if %hasFree -> (i64) {
-      %ft1 = arith.subi %ft, %c1 : i64
-      memref.store %ft1, %ftRef[%c0] : memref<1xi64>
+      %prevFt = memref.atomic_rmw addi %neg1, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
+      %ft1 = arith.subi %prevFt, %c1 : i64
       %fIdx = arith.index_cast %ft1 : i64 to index
       %fArr = memref.get_global @__rv_owner_free : memref<256xi64>
       %recycled = memref.load %fArr[%fIdx] : memref<256xi64>
       scf.yield %recycled : i64
     } else {
       %topRef = memref.get_global @__rv_owner_top : memref<1xi64>
-      %id = memref.load %topRef[%c0] : memref<1xi64>
-      %next = arith.addi %id, %c1 : i64
-      memref.store %next, %topRef[%c0] : memref<1xi64>
+      %id = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64
+      %inBnd = arith.cmpi slt, %id, %c256 : i64
+      cf.assert %inBnd, "Ranvier owner table exhausted (256 slots)"
       scf.yield %id : i64
     }
     %oIdx = arith.index_cast %oid : i64 to index
@@ -141,6 +146,8 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     memref.store %z64, %kc[%oIdx] : memref<256xi64>
     %seq = memref.get_global @__rv_owner_acq_seq : memref<256xi64>
     memref.store %z64, %seq[%oIdx] : memref<256xi64>
+    %hm = memref.get_global @__rv_owner_hmark : memref<256xi64>
+    memref.store %z64, %hm[%oIdx] : memref<256xi64>
     func.return %oid : i64
   }
 """
@@ -176,14 +183,16 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     %valid = arith.cmpi sgt, %oid, %z64 : i64
     scf.if %valid {
       %ftRef = memref.get_global @__rv_owner_free_top : memref<1xi64>
-      %ft = memref.load %ftRef[%c0] : memref<1xi64>
+      %ft = memref.atomic_rmw addi %z64, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
       %hasRoom = arith.cmpi slt, %ft, %c255 : i64
       scf.if %hasRoom {
-        %fIdx = arith.index_cast %ft : i64 to index
-        %fArr = memref.get_global @__rv_owner_free : memref<256xi64>
-        memref.store %oid, %fArr[%fIdx] : memref<256xi64>
-        %ft1 = arith.addi %ft, %c1 : i64
-        memref.store %ft1, %ftRef[%c0] : memref<1xi64>
+        %slot = memref.atomic_rmw addi %c1, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
+        %okSlot = arith.cmpi slt, %slot, %c255 : i64
+        scf.if %okSlot {
+          %fIdx = arith.index_cast %slot : i64 to index
+          %fArr = memref.get_global @__rv_owner_free : memref<256xi64>
+          memref.store %oid, %fArr[%fIdx] : memref<256xi64>
+        }
       }
     }
     func.return
@@ -256,25 +265,28 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     %z8 = arith.constant 0 : i8
     %z64 = arith.constant 0 : i64
     %c1 = arith.constant 1 : i64
+    %neg1 = arith.constant -1 : i64
     %c1020 = arith.constant 1020 : i64
+    %c1024 = arith.constant 1024 : i64
     %topRef = memref.get_global @__rv_top : memref<1xi64>
-    %curTop = memref.load %topRef[%c0] : memref<1xi64>
-    %atLimit = arith.cmpi sge, %curTop, %c1020 : i64
     %ftRef = memref.get_global @__rv_node_free_top : memref<1xi64>
-    %ft = memref.load %ftRef[%c0] : memref<1xi64>
+    %ft = memref.atomic_rmw addi %z64, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
     %hasFree = arith.cmpi sgt, %ft, %z64 : i64
+    %curTop = memref.atomic_rmw addi %z64, %topRef[%c0] : (i64, memref<1xi64>) -> i64
+    %atLimit = arith.cmpi sge, %curTop, %c1020 : i64
     %doRecycle = arith.andi %atLimit, %hasFree : i1
     %nid = scf.if %doRecycle -> (i64) {
-      %ft1 = arith.subi %ft, %c1 : i64
-      memref.store %ft1, %ftRef[%c0] : memref<1xi64>
+      %prevFt = memref.atomic_rmw addi %neg1, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
+      %ft1 = arith.subi %prevFt, %c1 : i64
       %fIdx = arith.index_cast %ft1 : i64 to index
       %fArr = memref.get_global @__rv_node_free : memref<1024xi64>
       %rec = memref.load %fArr[%fIdx] : memref<1024xi64>
       scf.yield %rec : i64
     } else {
-      %next = arith.addi %curTop, %c1 : i64
-      memref.store %next, %topRef[%c0] : memref<1xi64>
-      scf.yield %curTop : i64
+      %allocId = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64
+      %inBnd = arith.cmpi slt, %allocId, %c1024 : i64
+      cf.assert %inBnd, "Ranvier node table exhausted (1024 slots)"
+      scf.yield %allocId : i64
     }
     %idx = arith.index_cast %nid : i64 to index
     %stArr = memref.get_global @__rv_state : memref<1024xi32>
@@ -1128,14 +1140,16 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
           %rcD = func.call @__owner_dispose(%sc) : (i64) -> i32
         }
         %ftRef = memref.get_global @__rv_node_free_top : memref<1xi64>
-        %ft = memref.load %ftRef[%c0] : memref<1xi64>
+        %ft = memref.atomic_rmw addi %z64, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
         %hasRoom = arith.cmpi slt, %ft, %c1023 : i64
         scf.if %hasRoom {
-          %fIdx = arith.index_cast %ft : i64 to index
-          %fArr = memref.get_global @__rv_node_free : memref<1024xi64>
-          memref.store %nid, %fArr[%fIdx] : memref<1024xi64>
-          %ft1 = arith.addi %ft, %c1 : i64
-          memref.store %ft1, %ftRef[%c0] : memref<1xi64>
+          %slot = memref.atomic_rmw addi %c1, %ftRef[%c0] : (i64, memref<1xi64>) -> i64
+          %okSlot = arith.cmpi slt, %slot, %c1023 : i64
+          scf.if %okSlot {
+            %fIdx = arith.index_cast %slot : i64 to index
+            %fArr = memref.get_global @__rv_node_free : memref<1024xi64>
+            memref.store %nid, %fArr[%fIdx] : memref<1024xi64>
+          }
         }
       }
     }
@@ -1208,6 +1222,24 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
         scf.yield %nextC, %nextK : i64, i64
       }
       memref.store %prevCur, %curRef[%c0] : memref<1xi64>
+      %hmArr = memref.get_global @__rv_owner_hmark : memref<256xi64>
+      %isRt = memref.load %hmArr[%oIdx] : memref<256xi64>
+      %hasHm = arith.cmpi ne, %isRt, %z64 : i64
+      scf.if %hasHm {
+        memref.store %z64, %hmArr[%oIdx] : memref<256xi64>
+        %neg1 = arith.constant -1 : i64
+        %lrRef = memref.get_global @__rv_live_roots : memref<1xi64>
+        %prevRoots = memref.atomic_rmw addi %neg1, %lrRef[%c0] : (i64, memref<1xi64>) -> i64
+        %isLastRoot = arith.cmpi eq, %prevRoots, %c1 : i64
+        scf.if %isLastRoot {
+          %bhRef = memref.get_global @__rv_base_hmark : memref<1xi64>
+          %bh = memref.atomic_rmw assign %z64, %bhRef[%c0] : (i64, memref<1xi64>) -> i64
+          %bhPos = arith.cmpi sgt, %bh, %z64 : i64
+          scf.if %bhPos {
+            func.call @__phg_htop_rewind(%bh) : (i64) -> ()
+          }
+        }
+      }
       func.call @__rv_free_owner(%oid) : (i64) -> ()
     }
     %z32 = arith.constant 0 : i32
@@ -1969,9 +2001,17 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
 
     // @__sig_create(%init: i64) -> i64 (initState = 256: KindSignal|Clean|Initialized)
     emit """  func.func private @__sig_create(%init: i64) -> i64 {
+    %c0 = arith.constant 0 : index
     %stInit = arith.constant 256 : i32
     %z64 = arith.constant 0 : i64
     %sid = func.call @__rv_alloc_node(%stInit, %init, %z64) : (i32, i64, i64) -> i64
+    %coRef = memref.get_global @__rv_cur_owner : memref<1xi64>
+    %co = memref.load %coRef[%c0] : memref<1xi64>
+    %hasCo = arith.cmpi ne, %co, %z64 : i64
+    scf.if %hasCo {
+      %oid = func.call @__rv_ensure_cur_owner() : () -> i64
+      func.call @__rv_owner_add_child(%oid, %sid) : (i64, i64) -> ()
+    }
     func.return %sid : i64
   }
 """
@@ -2144,15 +2184,28 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
   }
 """
 
-    // @__root_create(%fid: i64) -> i64
-    emit """  func.func private @__root_create(%fid: i64) -> i64 {
+    // @__root_create(%fid: i64, %hMark: i64) -> i64
+    emit """  func.func private @__root_create(%fid: i64, %hMark: i64) -> i64 {
     %c0 = arith.constant 0 : index
     %z64 = arith.constant 0 : i64
+    %c1 = arith.constant 1 : i64
     %root = func.call @__rv_alloc_owner() : () -> i64
     %coRef = memref.get_global @__rv_cur_owner : memref<1xi64>
     %prevOwner = memref.load %coRef[%c0] : memref<1xi64>
     %curRef = memref.get_global @__rv_current : memref<1xi64>
     %prevCur = memref.load %curRef[%c0] : memref<1xi64>
+    %lrRef = memref.get_global @__rv_live_roots : memref<1xi64>
+    %prevRoots = memref.atomic_rmw addi %c1, %lrRef[%c0] : (i64, memref<1xi64>) -> i64
+    %noPrevRoot = arith.cmpi eq, %prevRoots, %z64 : i64
+    %noPrevOwner = arith.cmpi eq, %prevOwner, %z64 : i64
+    %recMark = arith.andi %noPrevRoot, %noPrevOwner : i1
+    %rIdx = arith.index_cast %root : i64 to index
+    %hmArr = memref.get_global @__rv_owner_hmark : memref<256xi64>
+    memref.store %c1, %hmArr[%rIdx] : memref<256xi64>
+    scf.if %recMark {
+      %bhRef = memref.get_global @__rv_base_hmark : memref<1xi64>
+      %ignBh = memref.atomic_rmw assign %hMark, %bhRef[%c0] : (i64, memref<1xi64>) -> i64
+    }
     memref.store %root, %coRef[%c0] : memref<1xi64>
     memref.store %z64, %curRef[%c0] : memref<1xi64>
     %r = func.call @__sig_call_fn(%fid) : (i64) -> i64
@@ -2479,10 +2532,11 @@ let emitRanvierPortableMlirEngine (w: MlirByteWriter) (hasExtended: bool) : unit
     %c1 = arith.constant 1 : i64
     %c6 = arith.constant 6 : i64
     %neg1 = arith.constant -1 : i64
+    %c32 = arith.constant 32 : i64
     %topRef = memref.get_global @__rv_mt_top : memref<1xi64>
-    %tid = memref.load %topRef[%c0] : memref<1xi64>
-    %next = arith.addi %tid, %c1 : i64
-    memref.store %next, %topRef[%c0] : memref<1xi64>
+    %tid = memref.atomic_rmw addi %c1, %topRef[%c0] : (i64, memref<1xi64>) -> i64
+    %inBnd = arith.cmpi slt, %tid, %c32 : i64
+    cf.assert %inBnd, "Ranvier MemoTable pool exhausted (32 tables)"
     %tIdx = arith.index_cast %tid : i64 to index
     %capArr = memref.get_global @__rv_mt_cap : memref<32xi64>
     %fnArr = memref.get_global @__rv_mt_fn : memref<32xi64>

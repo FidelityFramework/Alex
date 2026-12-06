@@ -19,26 +19,23 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
     emit "  memref.global \"private\" @__obs_sub_active : memref<256xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__obs_sub_has_prev : memref<256xi64> = dense<0>\n"
     emit "  memref.global \"private\" @__obs_sub_prev : memref<256xi64> = dense<0>\n"
-    // Iterative emit queue (max 64 queued emissions per emit burst, zero recursion!)
-    emit "  memref.global \"private\" @__obs_q_obs : memref<64xi64> = dense<0>\n"
-    emit "  memref.global \"private\" @__obs_q_val : memref<64xi64> = dense<0>\n"
+    // Iterative emit queue is stack-allocated inside @__obs_emit (`memref.alloca`) for re-entrancy & thread-safety!
     emit """  func.func private @__obs_create() -> i64 {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : i64
     %gN = memref.get_global @__obs_next : memref<1xi64>
-    %id = memref.load %gN[%c0] : memref<1xi64>
-    %nxt = arith.addi %id, %c1 : i64
-    memref.store %nxt, %gN[%c0] : memref<1xi64>
+    %id = memref.atomic_rmw addi %c1, %gN[%c0] : (i64, memref<1xi64>) -> i64
     func.return %id : i64
   }
   func.func private @__obs_add_sub(%srcObs: i64, %kind: i64, %fnId: i64, %dst: i64) -> i64 {
     %c0 = arith.constant 0 : index
     %c1 = arith.constant 1 : i64
+    %c256 = arith.constant 256 : i64
     %z64 = arith.constant 0 : i64
     %gN = memref.get_global @__obs_sub_next : memref<1xi64>
-    %sid = memref.load %gN[%c0] : memref<1xi64>
-    %nxt = arith.addi %sid, %c1 : i64
-    memref.store %nxt, %gN[%c0] : memref<1xi64>
+    %sid = memref.atomic_rmw addi %c1, %gN[%c0] : (i64, memref<1xi64>) -> i64
+    %inBnd = arith.cmpi slt, %sid, %c256 : i64
+    cf.assert %inBnd, "Observable subscriber table exhausted (256 slots)"
     %sIdx = arith.index_cast %sid : i64 to index
     %gSrc = memref.get_global @__obs_sub_src : memref<256xi64>
     %gK = memref.get_global @__obs_sub_kind : memref<256xi64>
@@ -50,8 +47,9 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
     memref.store %kind, %gK[%sIdx] : memref<256xi64>
     memref.store %fnId, %gFn[%sIdx] : memref<256xi64>
     memref.store %dst, %gDst[%sIdx] : memref<256xi64>
-    memref.store %c1, %gAct[%sIdx] : memref<256xi64>
     memref.store %z64, %gHP[%sIdx] : memref<256xi64>
+    // Release-publish active flag AFTER slot fields so concurrent @__obs_emit sees initialized fields
+    %ignAct = memref.atomic_rmw assign %c1, %gAct[%sIdx] : (i64, memref<256xi64>) -> i64
     func.return %sid : i64
   }
   func.func private @__obs_subscribe(%fnId: i64, %srcObs: i64) -> i64 {
@@ -68,7 +66,7 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
     scf.if %ok {
       %sIdx = arith.index_cast %sid : i64 to index
       %gAct = memref.get_global @__obs_sub_active : memref<256xi64>
-      memref.store %z64, %gAct[%sIdx] : memref<256xi64>
+      %ign = memref.atomic_rmw assign %z64, %gAct[%sIdx] : (i64, memref<256xi64>) -> i64
     }
     func.return
   }
@@ -116,12 +114,15 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
     %c4 = arith.constant 4 : i64
     %c5 = arith.constant 5 : i64
     %c64 = arith.constant 64 : i64
-    %gQO = memref.get_global @__obs_q_obs : memref<64xi64>
-    %gQV = memref.get_global @__obs_q_val : memref<64xi64>
+    %c256 = arith.constant 256 : i64
+    %gQO = memref.alloca() : memref<64xi64>
+    %gQV = memref.alloca() : memref<64xi64>
     memref.store %obsId, %gQO[%c0i] : memref<64xi64>
     memref.store %val, %gQV[%c0i] : memref<64xi64>
     %gSubN = memref.get_global @__obs_sub_next : memref<1xi64>
-    %subN = memref.load %gSubN[%c0i] : memref<1xi64>
+    %subNRaw = memref.atomic_rmw addi %c0, %gSubN[%c0i] : (i64, memref<1xi64>) -> i64
+    %overCap = arith.cmpi sgt, %subNRaw, %c256 : i64
+    %subN = arith.select %overCap, %c256, %subNRaw : i64
     %subNIdx = arith.index_cast %subN : i64 to index
     %gSrc = memref.get_global @__obs_sub_src : memref<256xi64>
     %gK = memref.get_global @__obs_sub_kind : memref<256xi64>
@@ -140,12 +141,12 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
       %curVal = memref.load %gQV[%hIdx] : memref<64xi64>
       %nextHead = arith.addi %head, %c1 : i64
       %newTail = scf.for %si = %c1i to %subNIdx step %c1i iter_args(%tCur = %tail) -> (i64) {
-        %act = memref.load %gAct[%si] : memref<256xi64>
-        %src = memref.load %gSrc[%si] : memref<256xi64>
+        %act = memref.atomic_rmw addi %c0, %gAct[%si] : (i64, memref<256xi64>) -> i64
         %isAct = arith.cmpi eq, %act, %c1 : i64
-        %isMatch = arith.cmpi eq, %src, %curObs : i64
-        %fire = arith.andi %isAct, %isMatch : i1
-        %tOut = scf.if %fire -> (i64) {
+        %tOut = scf.if %isAct -> (i64) {
+          %src = memref.load %gSrc[%si] : memref<256xi64>
+          %isMatch = arith.cmpi eq, %src, %curObs : i64
+          %tM = scf.if %isMatch -> (i64) {
           %kind = memref.load %gK[%si] : memref<256xi64>
           %fnId = memref.load %gFn[%si] : memref<256xi64>
           %dst = memref.load %gDst[%si] : memref<256xi64>
@@ -235,6 +236,10 @@ let emitObservablePortableMlir (w: MlirByteWriter) : unit =
             scf.yield %t2 : i64
           }
           scf.yield %t1 : i64
+          } else {
+            scf.yield %tCur : i64
+          }
+          scf.yield %tM : i64
         } else {
           scf.yield %tCur : i64
         }
