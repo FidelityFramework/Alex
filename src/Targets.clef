@@ -382,6 +382,58 @@ let emitJsirHostGet (fi: int) (src: int array) (tok: int array) (sym: int array)
         else emitJsirCall1 "__clef_get_host" nameId st out
     wrapJsirInboundRet rawId sym.[fo + 5] isTier0 sym st out
 
+let rec emitJsirPatCond (patN: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 64)
+    decreases (64 - depth)
+    if patN < 0 || depth >= 64 then emitJsirBoolLit false st out
+    else
+        let po = patN * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_INT then
+            let sRead = emitJsirIdent "__s" st out
+            let pv = parseIntVal src tok ast.[po + 1]
+            let nVal = if ast.[po + 2] <> 0 then -pv else pv
+            let litId = emitJsirNumLit nVal st out
+            emitJsirBin "===" sRead litId st out
+        elif pk = NK_PAT_BOOL then
+            let sRead = emitJsirIdent "__s" st out
+            let litId = emitJsirBoolLit (ast.[po + 1] <> 0) st out
+            emitJsirBin "===" sRead litId st out
+        elif pk = NK_PAT_STR then
+            let sRead = emitJsirIdent "__s" st out
+            let litId = emitJsirStrLitSid ast.[po + 7] sym strBuf st out
+            emitJsirBin "===" sRead litId st out
+        elif pk = NK_PAT_VAR then
+            let ck = ast.[po + 4]
+            if ck = 3 then
+                let sRead = emitJsirIdent "__s" st out
+                let v = ast.[po + 5]
+                let litId =
+                    if ast.[po + 6] = TY_BOOL then emitJsirBoolLit (v <> 0) st out
+                    else emitJsirNumLit v st out
+                emitJsirBin "===" sRead litId st out
+            elif ck = 1 || ck = 2 then
+                let sr = emitJsirIdent "__s" st out
+                let stg = emitJsirMember sr "tag" st out
+                let tLit = emitJsirNumLit ast.[po + 5] st out
+                emitJsirBin "===" stg tLit st out
+            else
+                emitJsirBoolLit true st out
+        elif pk = NK_PAT_OR then
+            let lhsId = emitJsirPatCond ast.[po + 1] src tok ast sym strBuf st out (depth + 1)
+            let logId = emitJsirSsaDef st out
+            emitStr out st "\"jshir.logical_expression\"("
+            emitSsa out st lhsId
+            emitStr out st ") <{operator_ = \"||\"}> ({\n"
+            let rhsId = emitJsirPatCond ast.[po + 2] src tok ast sym strBuf st out (depth + 1)
+            emitStr out st "  \"jsir.expr_region_end\"("
+            emitSsa out st rhsId
+            emitStr out st ") : (!jsir.any) -> ()\n"
+            emitStr out st "  }) : (!jsir.any) -> !jsir.any\n"
+            logId
+        else
+            emitJsirBoolLit true st out
+
 let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : int =
     if nid < 0 then
         emitJsirNumLit 0 st out
@@ -1039,12 +1091,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     else
                         let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
                         emitJsirReturn bId st out
-                elif pk = NK_PAT_INT then
-                    let sRead = emitJsirIdent "__s" st out
-                    let pv = parseIntVal src tok ast.[patN * 8 + 1]
-                    let nVal = if ast.[patN * 8 + 2] <> 0 then -pv else pv
-                    let litId = emitJsirNumLit nVal st out
-                    let cmpId = emitJsirBin "===" sRead litId st out
+                elif pk = NK_PAT_INT || pk = NK_PAT_BOOL || pk = NK_PAT_STR || pk = NK_PAT_OR || (pk = NK_PAT_VAR && ast.[patN * 8 + 4] <> 0) then
+                    let cmpId = emitJsirPatCond patN src tok ast sym strBuf st out 0
                     emitStr out st "  \"jshir.if_statement\"("
                     emitSsa out st cmpId
                     emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
@@ -1062,44 +1110,32 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
                 elif pk = NK_PAT_VAR then
                     let pnt = ast.[patN * 8 + 1]
-                    if ast.[patN * 8 + 4] = 0 then
-                        emitStr out st "  \"jshir.block_statement\"() ({\n"
-                        emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
-                        let vr = emitJsirIdentRefSlice src (tokStart tok pnt) (tokLen tok pnt) st out
-                        let sr = emitJsirIdent "__s" st out
-                        let vd = emitJsirSsaDef st out
-                        emitStr out st "\"jsir.variable_declarator\"("
-                        emitSsa out st vr
-                        emitStr out st ", "
-                        emitSsa out st sr
-                        emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
-                        emitStr out st "  \"jsir.exprs_region_end\"("
-                        emitSsa out st vd
-                        emitStr out st ") : (!jsir.any) -> ()\n"
-                        emitStr out st "  }) : () -> ()\n"
-                        if guardN >= 0 then
-                            let gId = emitJsirExpr guardN src tok ast ex sym strBuf st out
-                            emitStr out st "  \"jshir.if_statement\"("
-                            emitSsa out st gId
-                            emitStr out st ") ({\n"
-                            let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
-                            emitJsirReturn bId st out
-                            emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
-                        else
-                            let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
-                            emitJsirReturn bId st out
-                        emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
-                    else
-                        let sr = emitJsirIdent "__s" st out
-                        let stg = emitJsirMember sr "tag" st out
-                        let tLit = emitJsirNumLit ast.[patN * 8 + 5] st out
-                        let cmpId = emitJsirBin "===" stg tLit st out
+                    emitStr out st "  \"jshir.block_statement\"() ({\n"
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"const\"}> ({\n"
+                    let vr = emitJsirIdentRefSlice src (tokStart tok pnt) (tokLen tok pnt) st out
+                    let sr = emitJsirIdent "__s" st out
+                    let vd = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("
+                    emitSsa out st vr
+                    emitStr out st ", "
+                    emitSsa out st sr
+                    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("
+                    emitSsa out st vd
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                    if guardN >= 0 then
+                        let gId = emitJsirExpr guardN src tok ast ex sym strBuf st out
                         emitStr out st "  \"jshir.if_statement\"("
-                        emitSsa out st cmpId
+                        emitSsa out st gId
                         emitStr out st ") ({\n"
                         let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
                         emitJsirReturn bId st out
                         emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+                    else
+                        let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
+                        emitJsirReturn bId st out
+                    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n"
                 elif pk = NK_PAT_CTOR then
                     let cKind = ast.[patN * 8 + 4]
                     let tag = ast.[patN * 8 + 5]

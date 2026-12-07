@@ -471,7 +471,7 @@ let emitStrGlobalRef (sid: int) (indent: int) (sym: int array) (st: int array) (
     emitStr out st "xi8> to memref<?xi8>\n"
     cs
 
-let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : int =
+let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) (out: int array) : int =
     let o = pid * 8
     let k = ast.[o]
     if k = NK_PAT_WILD then
@@ -491,6 +491,43 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitSsa out st wt
             emitStr out st " : i64\n"
             cmp
+        elif ck = 3 then
+            let v = ast.[o + 5]
+            if scrutTy = TY_BOOL then
+                let c = emitConstBool out st indent (v <> 0)
+                let cmp = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmp
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st scrutS
+                emitStr out st ", "
+                emitSsa out st c
+                emitStr out st " : i1\n"
+                cmp
+            else
+                let c =
+                    if scrutTy = TY_INT then emitConstI64 out st indent v
+                    else
+                        let s = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st s
+                        emitStr out st " = arith.constant "
+                        emitInt out st v
+                        emitStr out st " : "
+                        emitMlirType out st scrutTy
+                        emitStr out st "\n"
+                        s
+                let cmp = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmp
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st scrutS
+                emitStr out st ", "
+                emitSsa out st c
+                emitStr out st " : "
+                emitMlirType out st scrutTy
+                emitStr out st "\n"
+                cmp
         else
             emitConstBool out st indent true
     elif k = NK_PAT_INT then
@@ -555,7 +592,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let eTy = sym.[toff + 1 + i]
             let raw = emitLoadI64Slot out st indent scrutS i
             let elemS = emitUnpackFromI64 out st indent raw eTy
-            let subOk = emitPatternTest ex.[pStart + i] elemS eTy indent src tok ast ex sym st out
+            let subOk = emitPatternTest ex.[pStart + i] elemS eTy indent src tok ast ex sym st phgNodes out
             let nxt = freshSsa st
             emitIndent out st indent
             emitSsa out st nxt
@@ -605,7 +642,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 let subTy = ast.[subP * 8 + 6]
                 let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
                 let elemS = emitUnpackFromI64 out st (indent + 1) raw subTy
-                let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st out
+                let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st phgNodes out
                 let nxt = freshSsa st
                 emitIndent out st (indent + 1)
                 emitSsa out st nxt
@@ -634,31 +671,185 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitStr out st "}\n"
             res
     elif k = NK_PAT_OR then
-        let lOk = emitPatternTest ast.[o + 1] scrutS scrutTy indent src tok ast ex sym st out
-        let res = freshSsa st
-        emitIndent out st indent
-        emitSsa out st res
-        emitStr out st " = scf.if "
-        emitSsa out st lOk
-        emitStr out st " -> (i1) {\n"
-        let tS = freshSsa st
-        emitIndent out st (indent + 1)
-        emitSsa out st tS
-        emitStr out st " = arith.constant true\n"
-        emitIndent out st (indent + 1)
-        emitStr out st "scf.yield "
-        emitSsa out st tS
-        emitStr out st " : i1\n"
-        emitIndent out st indent
-        emitStr out st "} else {\n"
-        let rOk = emitPatternTest ast.[o + 2] scrutS scrutTy (indent + 1) src tok ast ex sym st out
-        emitIndent out st (indent + 1)
-        emitStr out st "scf.yield "
-        emitSsa out st rOk
-        emitStr out st " : i1\n"
-        emitIndent out st indent
-        emitStr out st "}\n"
-        res
+        let dp = phgGetDispatchPlan phgNodes (pid + 1)
+        let pSlot = phgGetPlanSlot phgNodes (pid + 1)
+        if dp = DP_BITMASK_O1 && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+            // T4-safe O(1) 0-branch 0-select bitmask pattern test (proved shift-safe via `arith.andi %off, 63`)
+            let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+            let minT = sym.[po + MP_MIN_TAG]
+            let mask = sym.[po + MP_MASK]
+            let dom = sym.[po + MP_AUX] &&& 3
+            let tagS =
+                if dom = 2 then emitLoadI64Slot out st indent scrutS 0
+                else emitCoerce out st indent scrutS scrutTy TY_INT
+            let cMin = emitConstI64 out st indent minT
+            let off = freshSsa st
+            emitIndent out st indent
+            emitSsa out st off
+            emitStr out st " = arith.subi "
+            emitSsa out st tagS
+            emitStr out st ", "
+            emitSsa out st cMin
+            emitStr out st " : i64\n"
+            let c64 = emitConstI64 out st indent 64
+            let inR = freshSsa st
+            emitIndent out st indent
+            emitSsa out st inR
+            emitStr out st " = arith.cmpi ult, "
+            emitSsa out st off
+            emitStr out st ", "
+            emitSsa out st c64
+            emitStr out st " : i64\n"
+            let c63 = emitConstI64 out st indent 63
+            let safeOff = freshSsa st
+            emitIndent out st indent
+            emitSsa out st safeOff
+            emitStr out st " = arith.andi "
+            emitSsa out st off
+            emitStr out st ", "
+            emitSsa out st c63
+            emitStr out st " : i64\n"
+            let cMask = emitConstI64 out st indent mask
+            let sh = freshSsa st
+            emitIndent out st indent
+            emitSsa out st sh
+            emitStr out st " = arith.shrui "
+            emitSsa out st cMask
+            emitStr out st ", "
+            emitSsa out st safeOff
+            emitStr out st " : i64\n"
+            let c1 = emitConstI64 out st indent 1
+            let bit = freshSsa st
+            emitIndent out st indent
+            emitSsa out st bit
+            emitStr out st " = arith.andi "
+            emitSsa out st sh
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let c0 = emitConstI64 out st indent 0
+            let nz = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nz
+            emitStr out st " = arith.cmpi ne, "
+            emitSsa out st bit
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            let ok = freshSsa st
+            emitIndent out st indent
+            emitSsa out st ok
+            emitStr out st " = arith.andi "
+            emitSsa out st inR
+            emitStr out st ", "
+            emitSsa out st nz
+            emitStr out st " : i1\n"
+            ok
+        elif dp = DP_SIMD4_EQ && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+            // 4-wide SIMD parallel vector<4xi64> compare (0 scf.if, 0 arith.select, idempotent lane padding!)
+            let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+            let lutOff = sym.[po + MP_MASK]
+            let aux = sym.[po + MP_AUX]
+            let leafCnt = aux >>> 2
+            let dom = aux &&& 3
+            let tagS =
+                if dom = 2 then emitLoadI64Slot out st indent scrutS 0
+                else emitCoerce out st indent scrutS scrutTy TY_INT
+            let vS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st vS
+            emitStr out st " = vector.broadcast "
+            emitSsa out st tagS
+            emitStr out st " : i64 to vector<4xi64>\n"
+            let zI4 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st zI4
+            emitStr out st " = arith.constant 0 : i4\n"
+            let chunks = (leafCnt + 3) / 4
+            let mutable accOk = -1
+            let mutable ci = 0
+            while ci < chunks do
+                let baseI = SYM_MATCH_LUT_BASE + lutOff + ci * 4
+                let kS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st kS
+                emitStr out st " = arith.constant dense<["
+                emitInt out st sym.[baseI]
+                emitStr out st ", "
+                emitInt out st sym.[baseI + 1]
+                emitStr out st ", "
+                emitInt out st sym.[baseI + 2]
+                emitStr out st ", "
+                emitInt out st sym.[baseI + 3]
+                emitStr out st "]> : vector<4xi64>\n"
+                let cmpS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmpS
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st vS
+                emitStr out st ", "
+                emitSsa out st kS
+                emitStr out st " : vector<4xi64>\n"
+                let bcS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st bcS
+                emitStr out st " = vector.bitcast "
+                emitSsa out st cmpS
+                emitStr out st " : vector<4xi1> to vector<1xi4>\n"
+                let mS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st mS
+                emitStr out st " = vector.extract "
+                emitSsa out st bcS
+                emitStr out st "[0] : i4 from vector<1xi4>\n"
+                let okC = freshSsa st
+                emitIndent out st indent
+                emitSsa out st okC
+                emitStr out st " = arith.cmpi ne, "
+                emitSsa out st mS
+                emitStr out st ", "
+                emitSsa out st zI4
+                emitStr out st " : i4\n"
+                if accOk < 0 then
+                    accOk <- okC
+                else
+                    let comb = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st comb
+                    emitStr out st " = arith.ori "
+                    emitSsa out st accOk
+                    emitStr out st ", "
+                    emitSsa out st okC
+                    emitStr out st " : i1\n"
+                    accOk <- comb
+                ci <- ci + 1
+            if accOk >= 0 then accOk else emitConstBool out st indent false
+        else
+            let lOk = emitPatternTest ast.[o + 1] scrutS scrutTy indent src tok ast ex sym st phgNodes out
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st lOk
+            emitStr out st " -> (i1) {\n"
+            let tS = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st tS
+            emitStr out st " = arith.constant true\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st tS
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            let rOk = emitPatternTest ast.[o + 2] scrutS scrutTy (indent + 1) src tok ast ex sym st phgNodes out
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st rOk
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
     else
         let s = freshSsa st
         emitIndent out st indent
@@ -974,46 +1165,24 @@ let rec isPureTotalBoolExpr (nid: int) (ast: int array) (depth: int) : bool =
             else isPureTotalBoolExpr lN ast (depth + 1) && isPureTotalBoolExpr rN ast (depth + 1)
         else false
 
-let isUnconditionalPat (pid: int) (ast: int array) : bool =
-    if pid < 0 then false
+/// Extract a single settled tag value from a single-tag pattern for direct `DP_INDEX_SWITCH`.
+let extractSingleArmTag (pid: int) (src: int array) (tok: int array) (ast: int array) : int =
+    if pid < 0 then 0
     else
-        let pk = ast.[pid * 8]
-        pk = NK_PAT_WILD || (pk = NK_PAT_VAR && ast.[pid * 8 + 4] <> 1 && ast.[pid * 8 + 4] <> 2)
+        let po = pid * 8
+        let pk = ast.[po]
+        if pk = NK_PAT_INT then
+            let rv = parseIntVal src tok ast.[po + 1]
+            if ast.[po + 2] <> 0 then -rv else rv
+        elif pk = NK_PAT_BOOL then
+            if ast.[po + 1] <> 0 then 1 else 0
+        elif pk = NK_PAT_VAR && ast.[po + 4] >= 1 then
+            ast.[po + 5]
+        elif pk = NK_PAT_CTOR then
+            ast.[po + 5]
+        else 0
 
-let optResPatTag (pid: int) (ast: int array) (ex: int array) : int =
-    if pid < 0 then -1
-    else
-        let pk = ast.[pid * 8]
-        let ck = ast.[pid * 8 + 4]
-        if pk = NK_PAT_VAR && (ck = 1 || ck = 2) then
-            ast.[pid * 8 + 5]
-        elif pk = NK_PAT_CTOR && (ck = 1 || ck = 2) && ast.[pid * 8 + 3] = 1 then
-            let subP = ex.[ast.[pid * 8 + 2]]
-            if isUnconditionalPat subP ast then ast.[pid * 8 + 5] else -1
-        else -1
-
-let isDirectChainMatch (armStart: int) (armCnt: int) (scrutTy: int) (ast: int array) (ex: int array) : bool =
-    if armCnt < 1 || armCnt > 16 then false
-    else
-        let mutable allUnguarded = true
-        let mutable i = 0
-        while i < armCnt && allUnguarded do
-            let armN = ex.[armStart + i]
-            if ast.[armN * 8 + 2] >= 0 then allUnguarded <- false
-            i <- i + 1
-        if not allUnguarded then false
-        else
-            let lastArm = ex.[armStart + armCnt - 1]
-            let lastPat = ast.[lastArm * 8 + 1]
-            if isUnconditionalPat lastPat ast then true
-            elif armCnt = 2 && scrutTy >= TY_OPT_BASE && scrutTy < TY_FN_BASE then
-                let p0 = ast.[ex.[armStart] * 8 + 1]
-                let t0 = optResPatTag p0 ast ex
-                let t1 = optResPatTag lastPat ast ex
-                (t0 = 0 && t1 = 1) || (t0 = 1 && t1 = 0)
-            else false
-
-let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : int =
+let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgNodes: int array) (out: int array) : int =
     if nid < 0 then
         emitZero out st indent TY_UNIT
     else
@@ -1199,7 +1368,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st "\n"
                 s
             else
-                let lhsS = emitExpr ast.[o + 1] indent src tok ast ex stk sym strBuf st out
+                let lhsS = emitExpr ast.[o + 1] indent src tok ast ex stk sym strBuf st phgNodes out
                 let fIdx = ast.[o + 5]
                 let raw = emitLoadI64Slot out st indent lhsS fIdx
                 emitUnpackFromI64 out st indent raw ty
@@ -1213,7 +1382,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let totFields = sym.[ro + 3]
             let mem = emitAllocI64Slots out st indent totFields
             if baseN >= 0 then
-                let baseS = emitExpr baseN indent src tok ast ex stk sym strBuf st out
+                let baseS = emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
                 let mutable ci = 0
                 while ci < totFields do
                     let oldV = emitLoadI64Slot out st indent baseS ci
@@ -1225,7 +1394,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let vExpr = ex.[fStart + i * 2 + 1]
                 let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                 let fTy = sym.[SYM_REC_FLD_BASE + (rfStart + fIdx) * 4 + 2]
-                let vS0 = emitExpr vExpr indent src tok ast ex stk sym strBuf st out
+                let vS0 = emitExpr vExpr indent src tok ast ex stk sym strBuf st phgNodes out
                 let vS = emitCoerce out st indent vS0 ast.[vExpr * 8 + 6] fTy
                 let pS = emitPackToI64 out st indent vS fTy
                 emitStoreI64Slot out st indent mem fIdx pS
@@ -1238,7 +1407,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let mutable i = 0
             while i < cnt do
                 let eN = ex.[eStart + i]
-                let eS = emitExpr eN indent src tok ast ex stk sym strBuf st out
+                let eS = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
                 let pS = emitPackToI64 out st indent eS ast.[eN * 8 + 6]
                 emitStoreI64Slot out st indent mem i pS
                 i <- i + 1
@@ -1255,7 +1424,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             elif op = TK_NOT && subN >= 0 && ast.[subN * 8] = NK_BOOL then
                 emitConstBool out st indent (ast.[subN * 8 + 1] = 0)
             elif op = TK_NOT && subN >= 0 && ast.[subN * 8] = NK_UNARY && ast.[subN * 8 + 1] = TK_NOT then
-                emitExpr ast.[subN * 8 + 2] indent src tok ast ex stk sym strBuf st out
+                emitExpr ast.[subN * 8 + 2] indent src tok ast ex stk sym strBuf st phgNodes out
             elif op = TK_NOT && subN >= 0 && ast.[subN * 8] = NK_BINOP &&
                  (ast.[subN * 8 + 1] = TK_EQ || ast.[subN * 8 + 1] = TK_NEQ || ast.[subN * 8 + 1] = TK_LT ||
                   ast.[subN * 8 + 1] = TK_LE || ast.[subN * 8 + 1] = TK_GT || ast.[subN * 8 + 1] = TK_GE) &&
@@ -1267,8 +1436,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let cR = ast.[subN * 8 + 3]
                 let cLt = ast.[cL * 8 + 6]
                 let cRt = ast.[cR * 8 + 6]
-                let lS = emitExpr cL indent src tok ast ex stk sym strBuf st out
-                let rS0 = emitExpr cR indent src tok ast ex stk sym strBuf st out
+                let lS = emitExpr cL indent src tok ast ex stk sym strBuf st phgNodes out
+                let rS0 = emitExpr cR indent src tok ast ex stk sym strBuf st phgNodes out
                 let rS = emitCoerce out st indent rS0 cRt cLt
                 let uns = isUnsignedTy cLt
                 let r = freshSsa st
@@ -1288,7 +1457,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st "\n"
                 r
             else
-                let subS = emitExpr subN indent src tok ast ex stk sym strBuf st out
+                let subS = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
                 let subTy = ast.[subN * 8 + 6]
                 if op = TK_MINUS then
                     if isFloatTy subTy then
@@ -1352,8 +1521,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let rhsN = ast.[o + 3]
             if op = TK_AND then
                 if isPureTotalBoolExpr rhsN ast 0 then
-                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
-                    let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                     let res = freshSsa st
                     emitIndent out st indent
                     emitSsa out st res
@@ -1364,14 +1533,14 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st " : i1\n"
                     res
                 else
-                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                     let res = freshSsa st
                     emitIndent out st indent
                     emitSsa out st res
                     emitStr out st " = scf.if "
                     emitSsa out st lS
                     emitStr out st " -> (i1) {\n"
-                    let rS = emitExpr rhsN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let rS = emitExpr rhsN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
                     emitSsa out st rS
@@ -1388,8 +1557,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     res
             elif op = TK_OR then
                 if isPureTotalBoolExpr rhsN ast 0 then
-                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
-                    let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                     let res = freshSsa st
                     emitIndent out st indent
                     emitSsa out st res
@@ -1400,7 +1569,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st " : i1\n"
                     res
                 else
-                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                     let res = freshSsa st
                     emitIndent out st indent
                     emitSsa out st res
@@ -1414,7 +1583,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st " : i1\n"
                     emitIndent out st indent
                     emitStr out st "} else {\n"
-                    let rS = emitExpr rhsN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let rS = emitExpr rhsN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
                     emitSsa out st rS
@@ -1444,7 +1613,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     let selfRi = findLocal src sym st (tokStart tok ast.[rhsN * 8 + 1]) (tokLen tok ast.[rhsN * 8 + 1])
                     if selfLi >= 0 && selfLi = selfRi && ((sym.[SYM_LOC_BASE + selfLi * 6 + 3] >>> 28) &&& 1) = 0 then
                         if op = TK_MINUS || op = TK_BXOR then foldedS <- emitConstI64 out st indent 0
-                        elif op = TK_BAND || op = TK_BOR then foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                        elif op = TK_BAND || op = TK_BOR then foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_EQ || op = TK_LE || op = TK_GE then foldedS <- emitConstBool out st indent true
                         elif op = TK_NEQ || op = TK_LT || op = TK_GT then foldedS <- emitConstBool out st indent false
                 if foldedS < 0 && lt = TY_INT && rt = TY_INT && ty = TY_INT then
@@ -1453,13 +1622,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     elif isConstIntExpr rhsN src tok ast sym st then
                         let rv = evalConstIntExpr rhsN src tok ast sym st
                         if (op = TK_PLUS || op = TK_MINUS || op = TK_BOR || op = TK_BXOR || op = TK_SHL || op = TK_SHR) && rv = 0 then
-                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_BAND && rv = -1 then
-                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && rv = 1 then
-                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && pow2Shift rv > 0 then
-                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             let shS = emitConstI64 out st indent (pow2Shift rv)
                             let res = freshSsa st
                             emitIndent out st indent
@@ -1471,12 +1640,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                             emitStr out st " : i64\n"
                             foldedS <- res
                         elif op = TK_SLASH && rv = 1 then
-                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_MOD && rv = 1 then
-                            let _ = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            let _ = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             foldedS <- emitConstI64 out st indent 0
                         elif op = TK_SLASH && pow2Shift rv > 0 && isNonNegIntExpr lhsN src tok ast ex sym st 0 then
-                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             let shS = emitConstI64 out st indent (pow2Shift rv)
                             let res = freshSsa st
                             emitIndent out st indent
@@ -1488,7 +1657,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                             emitStr out st " : i64\n"
                             foldedS <- res
                         elif op = TK_MOD && pow2Shift rv > 0 && isNonNegIntExpr lhsN src tok ast ex sym st 0 then
-                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                            let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             let maskS = emitConstI64 out st indent (rv - 1)
                             let res = freshSsa st
                             emitIndent out st indent
@@ -1502,13 +1671,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     elif isConstIntExpr lhsN src tok ast sym st then
                         let lv = evalConstIntExpr lhsN src tok ast sym st
                         if (op = TK_PLUS || op = TK_BOR || op = TK_BXOR) && lv = 0 then
-                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_BAND && lv = -1 then
-                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && lv = 1 then
-                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && pow2Shift lv > 0 then
-                            let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             let shS = emitConstI64 out st indent (pow2Shift lv)
                             let res = freshSsa st
                             emitIndent out st indent
@@ -1522,11 +1691,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     elif isConstIntExpr lhsN src tok ast sym st then
                         let lv = evalConstIntExpr lhsN src tok ast sym st
                         if (op = TK_PLUS || op = TK_BOR || op = TK_BXOR) && lv = 0 then
-                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && lv = 1 then
-                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            foldedS <- emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                         elif op = TK_STAR && pow2Shift lv > 0 then
-                            let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                            let rS = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                             let shS = emitConstI64 out st indent (pow2Shift lv)
                             let res = freshSsa st
                             emitIndent out st indent
@@ -1540,8 +1709,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 if foldedS >= 0 then
                     foldedS
                 else
-                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st out
-                    let rS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                    let lS = emitExpr lhsN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let rS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                     if op = TK_PLUS && lt = TY_STR && rt = TY_STR then
                         let catS = freshSsa st
                         emitIndent out st indent
@@ -1639,7 +1808,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
         elif k = NK_INDEX then
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
-            let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st out
+            let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
             let at = ast.[arrN * 8 + 6]
             let mutable idxI = -1
             if isConstIntExpr idxN src tok ast sym st then
@@ -1647,7 +1816,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 if cv >= 0 then
                     idxI <- emitConstIdx out st indent cv
             if idxI < 0 then
-                let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st out
+                let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
                 idxI <- emitToIndex out st indent idxS ast.[idxN * 8 + 6]
             let ld = freshSsa st
             emitIndent out st indent
@@ -1689,7 +1858,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 ld
         elif k = NK_LENGTH then
             let tgtN = ast.[o + 1]
-            let tgtS = emitExpr tgtN indent src tok ast ex stk sym strBuf st out
+            let tgtS = emitExpr tgtN indent src tok ast ex stk sym strBuf st phgNodes out
             let tt = ast.[tgtN * 8 + 6]
             let c0 = emitConstIdx out st indent 0
             let d = freshSsa st
@@ -1716,11 +1885,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let ck = ast.[o + 4]
             let mutable calleeValS = -1
             if ck = CK_FN_INDIRECT then
-                calleeValS <- emitExpr calleeN indent src tok ast ex stk sym strBuf st out
+                calleeValS <- emitExpr calleeN indent src tok ast ex stk sym strBuf st phgNodes out
             let baseTop = st.[ST_STK_TOP]
             let mutable i = 0
             while i < argCnt do
-                let aS = emitExpr ex.[argStart + i] indent src tok ast ex stk sym strBuf st out
+                let aS = emitExpr ex.[argStart + i] indent src tok ast ex stk sym strBuf st phgNodes out
                 pushStk stk st aS
                 i <- i + 1
             let mutable res = -1
@@ -1753,7 +1922,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         if pnt >= 0 then
                             pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty stk.[baseTop + pi]
                         pi <- pi + 1
-                    let rawRes = emitExpr bodyN indent src tok ast ex stk sym strBuf st out
+                    let rawRes = emitExpr bodyN indent src tok ast ex stk sym strBuf st phgNodes out
                     st.[ST_LOC_CNT] <- savedLoc
                     st.[ST_LOC_FLOOR] <- savedFloor
                     res <- emitCoerce out st indent rawRes ast.[bodyN * 8 + 6] retTy
@@ -1853,7 +2022,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitStr out st "\n"
                     elif isLamCall && (cLamFlags &&& LAM_FLAG_DIRECT) = 0 && cCapCnt > 0 then
                         // Direct call to demoted or immediately-invoked capturing closure -> pass its %env directly!
-                        let envS = emitExpr calleeN indent src tok ast ex stk sym strBuf st out
+                        let envS = emitExpr calleeN indent src tok ast ex stk sym strBuf st phgNodes out
                         res <- freshSsa st
                         emitIndent out st indent
                         emitSsa out st res
@@ -2840,7 +3009,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 // Non-escaping nested named function (§8.2): zero runtime allocation, direct calls only!
                 emitZero out st indent TY_UNIT
             else
-                let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                 let rhsS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] varTy
                 if nameTok >= 0 then
                     if isMut = 0 then
@@ -2892,7 +3061,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let arity = ast.[o + 2]
             let rhsN = ast.[o + 3]
             let tupTy = ast.[o + 5]
-            let rhsS = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+            let rhsS = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
             let toff = SYM_TUP_BASE + (tupTy - TY_TUP_BASE) * 8
             let mutable i = 0
             while i < arity do
@@ -2907,7 +3076,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
         elif k = NK_ASSIGN_VAR then
             let ti = ast.[o + 1]
             let rhsN = ast.[o + 2]
-            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
             let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
             if li >= 0 then
                 let lo = SYM_LOC_BASE + li * 6
@@ -2945,7 +3114,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             let rhsN = ast.[o + 3]
-            let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st out
+            let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
             let at = ast.[arrN * 8 + 6]
             let mutable idxI = -1
             if isConstIntExpr idxN src tok ast sym st then
@@ -2953,9 +3122,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 if cv >= 0 then
                     idxI <- emitConstIdx out st indent cv
             if idxI < 0 then
-                let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st out
+                let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
                 idxI <- emitToIndex out st indent idxS ast.[idxN * 8 + 6]
-            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
             let valS =
                 if at = TY_STR_ARR then
                     let bx = freshSsa st
@@ -2997,32 +3166,32 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let elseN = ast.[o + 3]
             if condN >= 0 && ast.[condN * 8] = NK_BOOL then
                 if ast.[condN * 8 + 1] <> 0 then
-                    let tS0 = emitExpr thenN indent src tok ast ex stk sym strBuf st out
+                    let tS0 = emitExpr thenN indent src tok ast ex stk sym strBuf st phgNodes out
                     emitCoerce out st indent tS0 ast.[thenN * 8 + 6] ty
                 elif elseN >= 0 then
-                    let eS0 = emitExpr elseN indent src tok ast ex stk sym strBuf st out
+                    let eS0 = emitExpr elseN indent src tok ast ex stk sym strBuf st phgNodes out
                     emitCoerce out st indent eS0 ast.[elseN * 8 + 6] ty
                 else
                     emitZero out st indent ty
             else
-                let condS = emitExpr condN indent src tok ast ex stk sym strBuf st out
+                let condS = emitExpr condN indent src tok ast ex stk sym strBuf st phgNodes out
                 if ty = TY_UNIT || elseN < 0 then
                     emitIndent out st indent
                     emitStr out st "scf.if "
                     emitSsa out st condS
                     emitStr out st " {\n"
-                    let _ = emitExpr thenN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let _ = emitExpr thenN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     if elseN >= 0 then
                         emitIndent out st indent
                         emitStr out st "} else {\n"
-                        let _ = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st out
+                        let _ = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     emitIndent out st indent
                     emitStr out st "}\n"
                     emitZero out st indent TY_UNIT
                 elif (st.[ST_T4_FLAGS] &&& 2) = 0 && ty <> TY_UNIT && not (isMemRefTy ty) && elseN >= 0 && isPureTotalBoolExpr thenN ast 0 && isPureTotalBoolExpr elseN ast 0 then
-                    let tS0 = emitExpr thenN indent src tok ast ex stk sym strBuf st out
+                    let tS0 = emitExpr thenN indent src tok ast ex stk sym strBuf st phgNodes out
                     let tS = emitCoerce out st indent tS0 ast.[thenN * 8 + 6] ty
-                    let eS0 = emitExpr elseN indent src tok ast ex stk sym strBuf st out
+                    let eS0 = emitExpr elseN indent src tok ast ex stk sym strBuf st phgNodes out
                     let eS = emitCoerce out st indent eS0 ast.[elseN * 8 + 6] ty
                     let res = freshSsa st
                     emitIndent out st indent
@@ -3046,7 +3215,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st " -> ("
                     emitMlirType out st ty
                     emitStr out st ") {\n"
-                    let tS0 = emitExpr thenN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let tS0 = emitExpr thenN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     let tS = emitCoerce out st (indent + 1) tS0 ast.[thenN * 8 + 6] ty
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
@@ -3056,7 +3225,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st "\n"
                     emitIndent out st indent
                     emitStr out st "} else {\n"
-                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     let eS = emitCoerce out st (indent + 1) eS0 ast.[elseN * 8 + 6] ty
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
@@ -3071,9 +3240,275 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let scrutN = ast.[o + 1]
             let armStart = ast.[o + 2]
             let armCnt = ast.[o + 3]
-            let scrutS = emitExpr scrutN indent src tok ast ex stk sym strBuf st out
+            let scrutS = emitExpr scrutN indent src tok ast ex stk sym strBuf st phgNodes out
             let scrutTy = ast.[scrutN * 8 + 6]
-            if isDirectChainMatch armStart armCnt scrutTy ast ex then
+            let dp = phgGetDispatchPlan phgNodes (nid + 1)
+            let pSlot = phgGetPlanSlot phgNodes (nid + 1)
+            if dp = DP_LUT_O1 && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && ty = TY_INT then
+                // Passive O(1) static constant LUT load (0 branches, 0 allocas, exact even at LLVMCodeGenLevelNone!)
+                let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                let minT = sym.[po + MP_MIN_TAG]
+                let lutOff = sym.[po + MP_MASK]
+                let aux = sym.[po + MP_AUX]
+                let spanLen = aux >>> 2
+                let isDu = (aux &&& 2) <> 0
+                let defVal = sym.[SYM_MATCH_LUT_BASE + lutOff + spanLen]
+                let tagS =
+                    if isDu then emitLoadI64Slot out st indent scrutS 0
+                    else emitCoerce out st indent scrutS scrutTy TY_INT
+                let cMin = emitConstI64 out st indent minT
+                let off = freshSsa st
+                emitIndent out st indent
+                emitSsa out st off
+                emitStr out st " = arith.subi "
+                emitSsa out st tagS
+                emitStr out st ", "
+                emitSsa out st cMin
+                emitStr out st " : i64\n"
+                let cSpan = emitConstI64 out st indent spanLen
+                let inR = freshSsa st
+                emitIndent out st indent
+                emitSsa out st inR
+                emitStr out st " = arith.cmpi ult, "
+                emitSsa out st off
+                emitStr out st ", "
+                emitSsa out st cSpan
+                emitStr out st " : i64\n"
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = scf.if "
+                emitSsa out st inR
+                emitStr out st " -> (i64) {\n"
+                let gS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st gS
+                emitStr out st " = memref.get_global @__phg_lut_"
+                emitInt out st pSlot
+                emitStr out st " : memref<"
+                emitInt out st spanLen
+                emitStr out st "xi64>\n"
+                let idxS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st off
+                emitStr out st " : i64 to index\n"
+                let vS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st vS
+                emitStr out st " = memref.load "
+                emitSsa out st gS
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<"
+                emitInt out st spanLen
+                emitStr out st "xi64>\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st vS
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let dS = emitConstI64 out st (indent + 1) defVal
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st dS
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res
+            elif dp = DP_INDEX_SWITCH && armCnt >= 2 then
+                // Passive O(1) `scf.index_switch` (0 memref.alloca, works for 50+ arms, 0 arm-body duplication!)
+                let useArmLut = pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && (sym.[SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE + MP_AUX] &&& MP_FLAG_ARM_LUT) <> 0
+                let swIdx =
+                    if useArmLut then
+                        let po = SYM_MATCH_PLAN_BASE + pSlot * MP_STRIDE
+                        let minT = sym.[po + MP_MIN_TAG]
+                        let aux = sym.[po + MP_AUX]
+                        let spanLen = aux >>> 2
+                        let isDu = (aux &&& 2) <> 0
+                        let tagS =
+                            if isDu then emitLoadI64Slot out st indent scrutS 0
+                            else emitCoerce out st indent scrutS scrutTy TY_INT
+                        let cMin = emitConstI64 out st indent minT
+                        let off = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st off
+                        emitStr out st " = arith.subi "
+                        emitSsa out st tagS
+                        emitStr out st ", "
+                        emitSsa out st cMin
+                        emitStr out st " : i64\n"
+                        let cSpan = emitConstI64 out st indent spanLen
+                        let inR = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st inR
+                        emitStr out st " = arith.cmpi ult, "
+                        emitSsa out st off
+                        emitStr out st ", "
+                        emitSsa out st cSpan
+                        emitStr out st " : i64\n"
+                        let armIdx64 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st armIdx64
+                        emitStr out st " = scf.if "
+                        emitSsa out st inR
+                        emitStr out st " -> (i64) {\n"
+                        let gS = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st gS
+                        emitStr out st " = memref.get_global @__phg_lut_"
+                        emitInt out st pSlot
+                        emitStr out st " : memref<"
+                        emitInt out st spanLen
+                        emitStr out st "xi64>\n"
+                        let idxS = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st idxS
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st off
+                        emitStr out st " : i64 to index\n"
+                        let vS = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st vS
+                        emitStr out st " = memref.load "
+                        emitSsa out st gS
+                        emitStr out st "["
+                        emitSsa out st idxS
+                        emitStr out st "] : memref<"
+                        emitInt out st spanLen
+                        emitStr out st "xi64>\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "scf.yield "
+                        emitSsa out st vS
+                        emitStr out st " : i64\n"
+                        emitIndent out st indent
+                        emitStr out st "} else {\n"
+                        let defS = emitConstI64 out st (indent + 1) (armCnt - 1)
+                        emitIndent out st (indent + 1)
+                        emitStr out st "scf.yield "
+                        emitSsa out st defS
+                        emitStr out st " : i64\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                        let iS = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st iS
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st armIdx64
+                        emitStr out st " : i64 to index\n"
+                        iS
+                    else
+                        let tagS =
+                            if scrutTy >= TY_DU_BASE && scrutTy < TY_FN_BASE then emitLoadI64Slot out st indent scrutS 0
+                            else emitCoerce out st indent scrutS scrutTy TY_INT
+                        let iS = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st iS
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st tagS
+                        emitStr out st " : i64 to index\n"
+                        iS
+                let mutable swRes = -1
+                if ty <> TY_UNIT then
+                    swRes <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st swRes
+                    emitStr out st " = scf.index_switch "
+                    emitSsa out st swIdx
+                    emitStr out st " -> "
+                    emitMlirType out st ty
+                    emitStr out st "\n"
+                else
+                    emitIndent out st indent
+                    emitStr out st "scf.index_switch "
+                    emitSsa out st swIdx
+                    emitStr out st "\n"
+                let seenTags : int array = Array.zeroCreate (if armCnt > 0 then armCnt else 1)
+                let mutable seenCnt = 0
+                let mutable ai = 0
+                while ai < armCnt - 1 do
+                    let armN = ex.[armStart + ai]
+                    let patN = ast.[armN * 8 + 1]
+                    let bodyN = ast.[armN * 8 + 3]
+                    let caseTag = if useArmLut then ai else extractSingleArmTag patN src tok ast
+                    let mutable dup = false
+                    let mutable si = 0
+                    while si < seenCnt && not dup do
+                        if seenTags.[si] = caseTag then dup <- true
+                        si <- si + 1
+                    if not dup then
+                        seenTags.[seenCnt] <- caseTag
+                        seenCnt <- seenCnt + 1
+                        emitIndent out st indent
+                        emitStr out st "case "
+                        emitInt out st caseTag
+                        emitStr out st " {\n"
+                        let savedLoc = st.[ST_LOC_CNT]
+                        emitPatternBind patN scrutS scrutTy (indent + 1) src tok ast ex sym st out
+                        let bS0 = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                        if ty <> TY_UNIT then
+                            let bS = emitCoerce out st (indent + 1) bS0 ast.[bodyN * 8 + 6] ty
+                            emitIndent out st (indent + 1)
+                            emitStr out st "scf.yield "
+                            emitSsa out st bS
+                            emitStr out st " : "
+                            emitMlirType out st ty
+                            emitStr out st "\n"
+                        else
+                            emitIndent out st (indent + 1)
+                            emitStr out st "scf.yield\n"
+                        st.[ST_LOC_CNT] <- savedLoc
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    ai <- ai + 1
+                let lastArm = ex.[armStart + armCnt - 1]
+                let lastPat = ast.[lastArm * 8 + 1]
+                let lastBody = ast.[lastArm * 8 + 3]
+                emitIndent out st indent
+                emitStr out st "default {\n"
+                let savedLast = st.[ST_LOC_CNT]
+                emitPatternBind lastPat scrutS scrutTy (indent + 1) src tok ast ex sym st out
+                let lbS0 = emitExpr lastBody (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                if ty <> TY_UNIT then
+                    let lbS = emitCoerce out st (indent + 1) lbS0 ast.[lastBody * 8 + 6] ty
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield "
+                    emitSsa out st lbS
+                    emitStr out st " : "
+                    emitMlirType out st ty
+                    emitStr out st "\n"
+                else
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield\n"
+                st.[ST_LOC_CNT] <- savedLast
+                emitIndent out st indent
+                emitStr out st "}\n"
+                if ty = TY_UNIT then emitZero out st indent TY_UNIT else swRes
+            elif dp = DP_BRANCHLESS_SELECT && (st.[ST_T4_FLAGS] &&& 2) = 0 && armCnt = 2 && ty <> TY_UNIT && not (isMemRefTy ty) then
+                // Pure 2-arm scalar match -> branchless `arith.select` (outside T4 branchless regions)
+                let arm0 = ex.[armStart]
+                let arm1 = ex.[armStart + 1]
+                let patOk = emitPatternTest ast.[arm0 * 8 + 1] scrutS scrutTy indent src tok ast ex sym st phgNodes out
+                let b0 = ast.[arm0 * 8 + 3]
+                let b1 = ast.[arm1 * 8 + 3]
+                let v0 = emitCoerce out st indent (emitExpr b0 indent src tok ast ex stk sym strBuf st phgNodes out) ast.[b0 * 8 + 6] ty
+                let v1 = emitCoerce out st indent (emitExpr b1 indent src tok ast ex stk sym strBuf st phgNodes out) ast.[b1 * 8 + 6] ty
+                let sel = freshSsa st
+                emitIndent out st indent
+                emitSsa out st sel
+                emitStr out st " = arith.select "
+                emitSsa out st patOk
+                emitStr out st ", "
+                emitSsa out st v0
+                emitStr out st ", "
+                emitSsa out st v1
+                emitStr out st " : "
+                emitMlirType out st ty
+                emitStr out st "\n"
+                sel
+            elif dp = DP_DIRECT_CHAIN && armCnt >= 1 && armCnt <= 16 then
                 // Direct alloca-free `scf.if / else` chain for unguarded exhaustive matches (0 allocas, 0 load/store!).
                 let resSsa : int array = Array.zeroCreate 16
                 let mutable singleRes = -1
@@ -3083,7 +3518,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     let armN = ex.[armStart + ai]
                     let patN = ast.[armN * 8 + 1]
                     let bodyN = ast.[armN * 8 + 3]
-                    let patOk = emitPatternTest patN scrutS scrutTy curInd src tok ast ex sym st out
+                    let patOk = emitPatternTest patN scrutS scrutTy curInd src tok ast ex sym st phgNodes out
                     if ty <> TY_UNIT then
                         let rS = freshSsa st
                         resSsa.[ai] <- rS
@@ -3101,7 +3536,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitStr out st " {\n"
                     let savedLoc = st.[ST_LOC_CNT]
                     emitPatternBind patN scrutS scrutTy (curInd + 1) src tok ast ex sym st out
-                    let bS0 = emitExpr bodyN (curInd + 1) src tok ast ex stk sym strBuf st out
+                    let bS0 = emitExpr bodyN (curInd + 1) src tok ast ex stk sym strBuf st phgNodes out
                     if ty <> TY_UNIT then
                         let bS = emitCoerce out st (curInd + 1) bS0 ast.[bodyN * 8 + 6] ty
                         emitIndent out st (curInd + 1)
@@ -3120,7 +3555,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let lastBody = ast.[lastArm * 8 + 3]
                 let savedLast = st.[ST_LOC_CNT]
                 emitPatternBind lastPat scrutS scrutTy lastInd src tok ast ex sym st out
-                let lbS0 = emitExpr lastBody lastInd src tok ast ex stk sym strBuf st out
+                let lbS0 = emitExpr lastBody lastInd src tok ast ex stk sym strBuf st phgNodes out
                 if ty <> TY_UNIT then
                     let lbS = emitCoerce out st lastInd lbS0 ast.[lastBody * 8 + 6] ty
                     if armCnt > 1 then
@@ -3210,7 +3645,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st "scf.if "
                     emitSsa out st notM
                     emitStr out st " {\n"
-                    let patOk = emitPatternTest patN scrutS scrutTy (indent + 1) src tok ast ex sym st out
+                    let patOk = emitPatternTest patN scrutS scrutTy (indent + 1) src tok ast ex sym st phgNodes out
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.if "
                     emitSsa out st patOk
@@ -3218,12 +3653,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     let savedLoc = st.[ST_LOC_CNT]
                     emitPatternBind patN scrutS scrutTy (indent + 2) src tok ast ex sym st out
                     if guardN >= 0 then
-                        let gS = emitExpr guardN (indent + 2) src tok ast ex stk sym strBuf st out
+                        let gS = emitExpr guardN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
                         emitIndent out st (indent + 2)
                         emitStr out st "scf.if "
                         emitSsa out st gS
                         emitStr out st " {\n"
-                        let bS0 = emitExpr bodyN (indent + 3) src tok ast ex stk sym strBuf st out
+                        let bS0 = emitExpr bodyN (indent + 3) src tok ast ex stk sym strBuf st phgNodes out
                         if ty <> TY_UNIT then
                             let bS = emitCoerce out st (indent + 3) bS0 ast.[bodyN * 8 + 6] ty
                             emitIndent out st (indent + 3)
@@ -3250,7 +3685,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitIndent out st (indent + 2)
                         emitStr out st "}\n"
                     else
-                        let bS0 = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st out
+                        let bS0 = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
                         if ty <> TY_UNIT then
                             let bS = emitCoerce out st (indent + 2) bS0 ast.[bodyN * 8 + 6] ty
                             emitIndent out st (indent + 2)
@@ -3302,14 +3737,14 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
         elif k = NK_WHILE then
             emitIndent out st indent
             emitStr out st "scf.while : () -> () {\n"
-            let cS = emitExpr ast.[o + 1] (indent + 1) src tok ast ex stk sym strBuf st out
+            let cS = emitExpr ast.[o + 1] (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
             emitIndent out st (indent + 1)
             emitStr out st "scf.condition("
             emitSsa out st cS
             emitStr out st ")\n"
             emitIndent out st indent
             emitStr out st "} do {\n"
-            let _ = emitExpr ast.[o + 2] (indent + 1) src tok ast ex stk sym strBuf st out
+            let _ = emitExpr ast.[o + 2] (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
             emitIndent out st (indent + 1)
             emitStr out st "scf.yield\n"
             emitIndent out st indent
@@ -3321,9 +3756,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let hiN = ast.[o + 3]
             let isDown = ast.[o + 4]
             let bodyN = ast.[o + 5]
-            let loS0 = emitExpr loN indent src tok ast ex stk sym strBuf st out
+            let loS0 = emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out
             let loS = emitCoerce out st indent loS0 ast.[loN * 8 + 6] TY_INT
-            let hiS0 = emitExpr hiN indent src tok ast ex stk sym strBuf st out
+            let hiS0 = emitExpr hiN indent src tok ast ex stk sym strBuf st phgNodes out
             let hiS = emitCoerce out st indent hiS0 ast.[hiN * 8 + 6] TY_INT
             let endV = freshSsa st
             let curV = freshSsa st
@@ -3360,7 +3795,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             if varTok >= 0 then
                 let ivNn = if isDown = 0 && isNonNegIntExpr loN src tok ast ex sym st 0 then (1 <<< 29) else 0
                 pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) TY_INT (ivVal ||| ivNn)
-            let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st out
+            let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
             st.[ST_LOC_CNT] <- savedLoc
             let c1 = emitConstI64 out st (indent + 1) 1
             let nxtV = freshSsa st
@@ -3386,7 +3821,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let mutable i = 0
             while i < cnt do
                 let eN = ex.[eStart + i]
-                let eS0 = emitExpr eN indent src tok ast ex stk sym strBuf st out
+                let eS0 = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
                 let valS =
                     if ty = TY_STR_ARR then
                         let bx = freshSsa st
@@ -3410,8 +3845,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let rhsN = ast.[o + 3]
             let fIdx = ast.[o + 4]
             let fTy = ast.[o + 5]
-            let recS = emitExpr recN indent src tok ast ex stk sym strBuf st out
-            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+            let recS = emitExpr recN indent src tok ast ex stk sym strBuf st phgNodes out
+            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
             let rhsS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] fTy
             let packed = emitPackToI64 out st indent rhsS fTy
             emitStoreI64Slot out st indent recS fIdx packed
@@ -3426,7 +3861,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 // Statically proved `check` -> 100% elided (zero MLIR ops!)
                 emitZero out st indent TY_UNIT
             else
-                let condS = emitExpr ast.[o + 2] indent src tok ast ex stk sym strBuf st out
+                let condS = emitExpr ast.[o + 2] indent src tok ast ex stk sym strBuf st phgNodes out
                 let elseN = ast.[o + 3]
                 if elseN >= 0 then
                     let res = freshSsa st
@@ -3446,7 +3881,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st "\n"
                     emitIndent out st indent
                     emitStr out st "} else {\n"
-                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     let eS = emitCoerce out st (indent + 1) eS0 ast.[elseN * 8 + 6] ty
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
@@ -3478,7 +3913,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     i <- i + 1
                 elif sk = NK_CHECK && ast.[so + 3] >= 0 && i + 1 < bCnt then
                     // Dynamic `check P else errExpr; <rest>` -> `scf.if %cond -> (<ty>) { <rest> } else { <errExpr> }`!
-                    let condS = emitExpr ast.[so + 2] indent src tok ast ex stk sym strBuf st out
+                    let condS = emitExpr ast.[so + 2] indent src tok ast ex stk sym strBuf st phgNodes out
                     let elseN = ast.[so + 3]
                     let res = freshSsa st
                     emitIndent out st indent
@@ -3494,7 +3929,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         let rs = ex.[bStart + j]
                         let rk = ast.[rs * 8]
                         if rk <> NK_REQUIRE && rk <> NK_ENSURE && rk <> NK_PROVE && rk <> NK_INVARIANT && rk <> NK_DECREASES && not (rk = NK_CHECK && ast.[rs * 8 + 7] <> 0) then
-                            tLast <- emitExpr rs (indent + 1) src tok ast ex stk sym strBuf st out
+                            tLast <- emitExpr rs (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                         j <- j + 1
                     let tRes = if tLast < 0 then emitZero out st (indent + 1) ty else emitCoerce out st (indent + 1) tLast ast.[ex.[bStart + bCnt - 1] * 8 + 6] ty
                     emitIndent out st (indent + 1)
@@ -3505,7 +3940,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st "\n"
                     emitIndent out st indent
                     emitStr out st "} else {\n"
-                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st out
+                    let eS0 = emitExpr elseN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     let eS = emitCoerce out st (indent + 1) eS0 ast.[elseN * 8 + 6] ty
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
@@ -3518,7 +3953,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     lastS <- res
                     stopped <- true
                 else
-                    lastS <- emitExpr stmtN indent src tok ast ex stk sym strBuf st out
+                    lastS <- emitExpr stmtN indent src tok ast ex stk sym strBuf st phgNodes out
                     i <- i + 1
             st.[ST_LOC_CNT] <- savedLoc
             if lastS < 0 then emitZero out st indent TY_UNIT
@@ -4608,7 +5043,7 @@ let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: int array) (ast: 
             st.[ST_C1_I64] <- p1
             st.[ST_C2_I64] <- p2
 
-let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (phgNodes: int array) (out: int array) : unit =
     let t4f = st.[ST_T4_FLAGS]
     if t4f <> 0 then
         emitStr out st "module attributes { "
@@ -4667,6 +5102,29 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             bi <- bi + 1
         emitStr out st "0]>\n"
         si <- si + 1
+    // Emit settled PHG MatchDispatch constant LUT globals (DP_LUT_O1 & arm-index DP_INDEX_SWITCH)
+    let mpCnt = sym.[SYM_MATCH_PLAN_CNT]
+    let mutable mpi = 0
+    while mpi < mpCnt && mpi < SYM_MATCH_PLAN_CAP do
+        let po = SYM_MATCH_PLAN_BASE + mpi * MP_STRIDE
+        let mpk = sym.[po + MP_KIND]
+        let mpAux = sym.[po + MP_AUX]
+        if mpk = DP_LUT_O1 || (mpk = DP_INDEX_SWITCH && (mpAux &&& MP_FLAG_ARM_LUT) <> 0) then
+            let lutOff = sym.[po + MP_MASK]
+            let spanLen = mpAux >>> 2
+            if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP then
+                emitStr out st "  memref.global \"private\" constant @__phg_lut_"
+                emitInt out st mpi
+                emitStr out st " : memref<"
+                emitInt out st spanLen
+                emitStr out st "xi64> = dense<["
+                let mutable li = 0
+                while li < spanLen do
+                    if li > 0 then emitStr out st ", "
+                    emitInt out st sym.[SYM_MATCH_LUT_BASE + lutOff + li]
+                    li <- li + 1
+                emitStr out st "]>\n"
+        mpi <- mpi + 1
     // Emit every top-level function, nested-module function, lifted lambda & extern wrapper
     let mutable fi2 = 0
     while fi2 < fnCnt do
@@ -4774,7 +5232,7 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
                     ci <- ci + 1
                 if (eLamFlags &&& LAM_FLAG_REC) <> 0 && sym.[fo + 1] > 0 then
                     pushLocal sym st sym.[fo] sym.[fo + 1] ast.[dn * 8 + 6] envParamSsa
-            let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st out
+            let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
             let bS = emitCoerce out st 2 bS0 ast.[bodyN * 8 + 6] retTy
             emitStr out st "    func.return "
             emitSsa out st bS
