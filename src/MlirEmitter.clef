@@ -6,6 +6,15 @@ open ClefCompiler.PhgStore
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
 // =========================================================================
 
+let isGenericArrTy (ty: int) : bool =
+    ty >= TY_ARR_BASE && ty <= TY_ARR_MAX
+
+let arrElemTy (ty: int) (sym: int array) : int =
+    if ty = TY_INT_ARR || ty = TY_OCTET_ARR then TY_INT
+    elif ty = TY_STR_ARR then TY_STR
+    elif ty >= TY_ARR_BASE && ty <= TY_ARR_MAX then sym.[SYM_ARR_BASE + (ty - TY_ARR_BASE)]
+    else TY_INT
+
 let isI64MemRefTy (ty: int) : bool =
     ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_TVAR_BASE) || (ty >= TY_ARR_BASE && ty <= TY_ARR_MAX)
 
@@ -142,6 +151,26 @@ let emitCoerce (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy:
     if srcTy = dstTy then ssa
     elif isFloatTy srcTy && isFloatTy dstTy then ssa
     elif isMemRefTy srcTy || isMemRefTy dstTy then ssa
+    elif isFloatTy srcTy && not (isFloatTy dstTy) then
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = arith.fptosi "
+        emitSsa out st ssa
+        emitStr out st " : f64 to "
+        emitMlirType out st dstTy
+        emitStr out st "\n"
+        r
+    elif not (isFloatTy srcTy) && isFloatTy dstTy then
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = arith.sitofp "
+        emitSsa out st ssa
+        emitStr out st " : "
+        emitMlirType out st srcTy
+        emitStr out st " to f64\n"
+        r
     else
         let sb = mlirBits srcTy
         let db = mlirBits dstTy
@@ -172,6 +201,13 @@ let emitCoerce (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy:
             emitStr out st "\n"
             r
 
+// Proof-first Phase A invariant: pack/unpack width partition matches `emitMlirType` exhaustively (zero invalid `i64 to i64` casts).
+prove mlir_pack_unpack_width_total (ty: int) =
+    if ty = TY_BOOL then prove (mlirBits ty = 1)
+    elif ty = TY_UNIT then prove (mlirBits ty = 32)
+    elif ty = TY_CHAR then prove (mlirBits ty = 32)
+    else prove (mlirBits ty = 64)
+
 let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
     if isFloatTy ty then
         let r = freshSsa st
@@ -181,8 +217,6 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
         emitSsa out st ssa
         emitStr out st " : f64 to i64\n"
         r
-    elif ty = TY_INT || (ty >= TY_TVAR_BASE && not (isFloatTy ty) && not (isI64MemRefTy ty)) then
-        ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
         emitIndent out st indent
@@ -199,7 +233,7 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
         emitSsa out st ssa
         emitStr out st ") : (memref<?xi64>) -> i64\n"
         r
-    else
+    elif ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR then
         let r = freshSsa st
         emitIndent out st indent
         emitSsa out st r
@@ -209,6 +243,8 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
         emitMlirType out st ty
         emitStr out st " to i64\n"
         r
+    else
+        ssa
 
 let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
     if isFloatTy ty then
@@ -219,8 +255,6 @@ let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) 
         emitSsa out st ssa
         emitStr out st " : i64 to f64\n"
         r
-    elif ty = TY_INT || (ty >= TY_TVAR_BASE && not (isFloatTy ty) && not (isI64MemRefTy ty)) then
-        ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
         emitIndent out st indent
@@ -237,7 +271,7 @@ let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) 
         emitSsa out st ssa
         emitStr out st ") : (i64) -> memref<?xi64>\n"
         r
-    else
+    elif ty = TY_BOOL || ty = TY_UNIT || ty = TY_CHAR then
         let r = freshSsa st
         emitIndent out st indent
         emitSsa out st r
@@ -247,6 +281,8 @@ let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) 
         emitMlirType out st ty
         emitStr out st "\n"
         r
+    else
+        ssa
 
 let emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
     let nS = emitConstIdx out st indent cnt
@@ -398,6 +434,9 @@ let emitFnSymName (fi: int) (src: int array) (sym: int array) (out: int array) (
         else
             emitStr out st "@clef_"
             emitSlice out st src sym.[fo] sym.[fo + 1]
+        if sym.[fo + 7] >= 0 && (sym.[fo + 7] &&& FN_AUX_MONO_TAG) <> 0 then
+            emitStr out st "_m"
+            emitInt out st (sym.[fo + 7] &&& 65535)
 
 let emitStrGlobalRef (sid: int) (indent: int) (sym: int array) (st: int array) (out: int array) : int =
     let slen = sym.[SYM_STR_BASE + sid * 2 + 1]
@@ -1644,6 +1683,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st ld
                 emitStr out st " : i8 to i64\n"
                 bv
+            elif isGenericArrTy at then
+                emitUnpackFromI64 out st indent ld (arrElemTy at sym)
             else
                 ld
         elif k = NK_LENGTH then
@@ -2212,6 +2253,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitSsa out st v64
                         emitStr out st " : i64 to i8\n"
                         v8
+                    elif isGenericArrTy ty then
+                        let et = arrElemTy ty sym
+                        let cS = emitCoerce out st indent stk.[baseTop + 1] ast.[vNode * 8 + 6] et
+                        emitPackToI64 out st indent cS et
                     else
                         emitCoerce out st indent stk.[baseTop + 1] ast.[vNode * 8 + 6] TY_INT
                 let iv = freshSsa st
@@ -2929,6 +2974,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitSsa out st v64
                     emitStr out st " : i64 to i8\n"
                     v8
+                elif isGenericArrTy at then
+                    let et = arrElemTy at sym
+                    let cS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] et
+                    emitPackToI64 out st indent cS et
                 else
                     emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] TY_INT
             emitIndent out st indent
@@ -3347,6 +3396,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitSsa out st eS0
                         emitStr out st ") : (memref<?xi8>) -> i64\n"
                         bx
+                    elif isGenericArrTy ty then
+                        let et = arrElemTy ty sym
+                        let cS = emitCoerce out st indent eS0 ast.[eN * 8 + 6] et
+                        emitPackToI64 out st indent cS et
                     else
                         emitCoerce out st indent eS0 ast.[eN * 8 + 6] TY_INT
                 emitStoreI64Slot out st indent arrS i valS
@@ -4263,7 +4316,7 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
                     let lid = sym.[fo + 7]
                     if lid >= 0 && lid < SYM_LAM_META_CAP && (sym.[SYM_LAM_META_BASE + lid * 4 + 2] &&& LAM_FLAG_DIRECT) <> 0 then
                         isDirectLam <- true
-                if not isDirectLam && (flags &&& 1) = 0 && (flags &&& 32) = 0 && (flags &&& 64) = 0 && sym.[fo + 4] = pCnt && sym.[fo + 5] = retTy then
+                if not isDirectLam && (flags &&& 1) = 0 && (flags &&& 32) = 0 && (flags &&& 64) = 0 && (flags &&& FN_FLAG_GENERIC_TMPL) = 0 && sym.[fo + 4] = pCnt && sym.[fo + 5] = retTy then
                     let pStart = sym.[fo + 3]
                     let mutable ok = true
                     let mutable pi = 0
@@ -4624,8 +4677,8 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             ()
         elif (flags &&& 1) <> 0 then
             emitExternWrapper fi2 src tok ast ex stk sym st out
-        elif (flags &&& 32) <> 0 then
-            // RFC 0004: Erased named `require` / `prove` declaration -> 0 MLIR symbols emitted!
+        elif (flags &&& 32) <> 0 || (flags &&& FN_FLAG_GENERIC_TMPL) <> 0 then
+            // RFC 0004: Erased named `require`/`prove` or uninstantiated generic template -> 0 MLIR symbols emitted!
             ()
         else
             let dn = sym.[fo + 2]

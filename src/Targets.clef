@@ -298,6 +298,9 @@ let emitJsirFnNameRaw (fi: int) (src: int array) (sym: int array) (st: int array
         emitSlice out st src sym.[mo] sym.[mo + 1]
         emitStr out st "__"
     emitSlice out st src sym.[fo] sym.[fo + 1]
+    if sym.[fo + 7] >= 0 && (sym.[fo + 7] &&& FN_AUX_MONO_TAG) <> 0 then
+        emitStr out st "_m"
+        emitInt out st (sym.[fo + 7] &&& 65535)
 
 let emitJsirFnIdent (fi: int) (src: int array) (sym: int array) (st: int array) (out: int array) : int =
     let id = emitJsirSsaDef st out
@@ -1852,7 +1855,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int ar
     while fi < fnCnt do
         let fo = SYM_FN_BASE + fi * 8
         let flags = sym.[fo + 6]
-        if (flags &&& (FN_FLAG_EXTERN ||| FN_FLAG_LAMBDA ||| FN_FLAG_ERASED ||| FN_FLAG_UNREACHABLE)) = 0 then
+        if (flags &&& (FN_FLAG_EXTERN ||| FN_FLAG_LAMBDA ||| FN_FLAG_ERASED ||| FN_FLAG_UNREACHABLE ||| FN_FLAG_GENERIC_TMPL)) = 0 then
             let dn = sym.[fo + 2]
             let pStart = sym.[fo + 3]
             let pCnt = sym.[fo + 4]
