@@ -1215,56 +1215,52 @@ let rec exprHasStackDu (nid: int) (ast: int array) (ex: int array) (sym: int arr
         if ((k = NK_CALL && ast.[o + 4] = CK_CTOR_DU) || (k = NK_VAR && ast.[o + 4] = 5 && not (isTagOnlyDuTy sym ast.[o + 6]))) &&
            no + PN_PLC < phgNodes.Length && phgNodes.[no + PN_PLC] = PLC_STACK then
             true
-        elif k = NK_BLOCK then
-            let s = ast.[o + 1]
-            let cnt = ast.[o + 2]
-            let mutable hit = false
-            let mutable i = 0
-            while i < cnt && not hit do
-                if exprHasStackDu ex.[s + i] ast ex sym phgNodes (depth + 1) then hit <- true
-                i <- i + 1
-            hit
-        elif k = NK_LET then
-            exprHasStackDu ast.[o + 4] ast ex sym phgNodes (depth + 1)
-        elif k = NK_LET_TUP then
-            exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
-        elif k = NK_IF then
-            exprHasStackDu ast.[o + 1] ast ex sym phgNodes (depth + 1) ||
-            exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1) ||
-            exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
-        elif k = NK_MATCH then
-            if exprHasStackDu ast.[o + 1] ast ex sym phgNodes (depth + 1) then true
-            else
+        else
+            match k with
+            | NK_BLOCK ->
+                let s = ast.[o + 1]
+                let cnt = ast.[o + 2]
+                let mutable hit = false
+                let mutable i = 0
+                while i < cnt && not hit do
+                    if exprHasStackDu ex.[s + i] ast ex sym phgNodes (depth + 1) then hit <- true
+                    i <- i + 1
+                hit
+            | NK_LET ->
+                exprHasStackDu ast.[o + 4] ast ex sym phgNodes (depth + 1)
+            | NK_LET_TUP | NK_ASSIGN_FIELD | NK_ASSIGN_IDX | NK_ENUM_CAST ->
+                exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
+            | NK_IF ->
+                exprHasStackDu ast.[o + 1] ast ex sym phgNodes (depth + 1) ||
+                exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1) ||
+                exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
+            | NK_MATCH ->
+                if exprHasStackDu ast.[o + 1] ast ex sym phgNodes (depth + 1) then true
+                else
+                    let aStart = ast.[o + 2]
+                    let aCnt = ast.[o + 3]
+                    let mutable hit = false
+                    let mutable i = 0
+                    while i < aCnt && not hit do
+                        let armN = ex.[aStart + i]
+                        if exprHasStackDu ast.[armN * 8 + 3] ast ex sym phgNodes (depth + 1) then hit <- true
+                        i <- i + 1
+                    hit
+            | NK_ASSIGN_VAR | NK_UNARY ->
+                exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1)
+            | NK_BINOP ->
+                exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1) ||
+                exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
+            | NK_CALL ->
                 let aStart = ast.[o + 2]
                 let aCnt = ast.[o + 3]
                 let mutable hit = false
                 let mutable i = 0
                 while i < aCnt && not hit do
-                    let armN = ex.[aStart + i]
-                    if exprHasStackDu ast.[armN * 8 + 3] ast ex sym phgNodes (depth + 1) then hit <- true
+                    if exprHasStackDu ex.[aStart + i] ast ex sym phgNodes (depth + 1) then hit <- true
                     i <- i + 1
                 hit
-        elif k = NK_ASSIGN_VAR then
-            exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1)
-        elif k = NK_ASSIGN_FIELD || k = NK_ASSIGN_IDX then
-            exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
-        elif k = NK_BINOP then
-            exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1) ||
-            exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
-        elif k = NK_UNARY then
-            exprHasStackDu ast.[o + 2] ast ex sym phgNodes (depth + 1)
-        elif k = NK_ENUM_CAST then
-            exprHasStackDu ast.[o + 3] ast ex sym phgNodes (depth + 1)
-        elif k = NK_CALL then
-            let aStart = ast.[o + 2]
-            let aCnt = ast.[o + 3]
-            let mutable hit = false
-            let mutable i = 0
-            while i < aCnt && not hit do
-                if exprHasStackDu ex.[aStart + i] ast ex sym phgNodes (depth + 1) then hit <- true
-                i <- i + 1
-            hit
-        else false
+            | _ -> false
 
 let emitApplyFn1 (sym: int array) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int =
     require (indent >= 0)
