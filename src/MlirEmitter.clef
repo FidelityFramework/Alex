@@ -7,7 +7,7 @@ open ClefCompiler.PhgStore
 // =========================================================================
 
 let isI64MemRefTy (ty: int) : bool =
-    ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_FN_BASE)
+    ty = TY_INT_ARR || ty = TY_STR_ARR || (ty >= TY_REC_BASE && ty < TY_TVAR_BASE) || (ty >= TY_ARR_BASE && ty <= TY_ARR_MAX)
 
 let isMemRefTy (ty: int) : bool =
     ty = TY_STR || ty = TY_OCTET_ARR || isI64MemRefTy ty
@@ -181,7 +181,7 @@ let emitPackToI64 (out: int array) (st: int array) (indent: int) (ssa: int) (ty:
         emitSsa out st ssa
         emitStr out st " : f64 to i64\n"
         r
-    elif ty = TY_INT || ty >= TY_FN_BASE then
+    elif ty = TY_INT || (ty >= TY_TVAR_BASE && not (isFloatTy ty) && not (isI64MemRefTy ty)) then
         ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
@@ -219,7 +219,7 @@ let emitUnpackFromI64 (out: int array) (st: int array) (indent: int) (ssa: int) 
         emitSsa out st ssa
         emitStr out st " : i64 to f64\n"
         r
-    elif ty = TY_INT || ty >= TY_FN_BASE then
+    elif ty = TY_INT || (ty >= TY_TVAR_BASE && not (isFloatTy ty) && not (isI64MemRefTy ty)) then
         ssa
     elif ty = TY_STR || ty = TY_OCTET_ARR then
         let r = freshSsa st
@@ -257,6 +257,107 @@ let emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) 
     emitSsa out st nS
     emitStr out st ") : memref<?xi64>\n"
     mem
+
+/// Stack-allocated flat buffer (`memref.alloca` -> `memref<?xi64>`) for scope-bounded closures & cells (`spec/closure-representation.md §3.3`).
+let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
+    let safeCnt = if cnt > 0 then cnt else 1
+    let raw = freshSsa st
+    emitIndent out st indent
+    emitSsa out st raw
+    emitStr out st " = memref.alloca() : memref<"
+    emitInt out st safeCnt
+    emitStr out st "xi64>\n"
+    let mem = freshSsa st
+    emitIndent out st indent
+    emitSsa out st mem
+    emitStr out st " = memref.cast "
+    emitSsa out st raw
+    emitStr out st " : memref<"
+    emitInt out st safeCnt
+    emitStr out st "xi64> to memref<?xi64>\n"
+    mem
+
+let emitCapParamMlirType (out: int array) (st: int array) (ast: int array) (cTy: int) (cFl: int) : unit =
+    if (cFl &&& 1) <> 0 then
+        let letN = (cFl >>> 1) - 1
+        if letN >= 0 && (ast.[letN * 8 + 7] &&& 1) <> 0 then
+            emitStr out st "memref<?xi64>"
+        elif isMemRefTy cTy then
+            emitStr out st "memref<1x"
+            emitMlirType out st cTy
+            emitStr out st ">"
+        else
+            emitStr out st "memref<"
+            emitMlirType out st cTy
+            emitStr out st ">"
+    else
+        emitMlirType out st cTy
+
+let emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: int array) (st: int array) (out: int array) : int =
+    let mutable capStart = 0
+    let mutable capCnt = 0
+    let mutable isEscaping = false
+    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+        let mo = SYM_LAM_META_BASE + lamId * 4
+        capStart <- sym.[mo]
+        capCnt <- sym.[mo + 1]
+        isEscaping <- (sym.[mo + 2] &&& LAM_FLAG_ESCAPES) <> 0
+    let totalSlots = 1 + capCnt
+    let env =
+        if isEscaping then emitAllocI64Slots out st indent totalSlots
+        else emitStackAllocI64Slots out st indent totalSlots
+    let fidS = emitConstI64 out st indent fi
+    emitStoreI64Slot out st indent env 0 fidS
+    let mutable ci = 0
+    while ci < capCnt do
+        let co = SYM_CAP_BASE + (capStart + ci) * 4
+        let cOff = sym.[co]
+        let cLen = sym.[co + 1]
+        let cTy = sym.[co + 2]
+        let cFl = sym.[co + 3]
+        let li = findLocal src sym st cOff cLen
+        let packS =
+            if li >= 0 then
+                let lo = SYM_LOC_BASE + li * 6
+                let slotInfo = sym.[lo + 3]
+                let ssa = slotInfo &&& 268435455
+                let isMut = (slotInfo >>> 28) &&& 1
+                let isBoxCell = (slotInfo >>> 30) &&& 1
+                if (cFl &&& 1) <> 0 then
+                    // Mutable capture: pack shared memref<?xi64> cell by reference (`@__phg_box_i64ref`)
+                    emitPackToI64 out st indent ssa TY_INT_ARR
+                elif isMut = 0 then
+                    emitPackToI64 out st indent ssa cTy
+                elif isBoxCell <> 0 then
+                    emitLoadI64Slot out st indent ssa 0
+                elif isMemRefTy cTy then
+                    let c0 = emitConstIdx out st indent 0
+                    let ld = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st ld
+                    emitStr out st " = memref.load "
+                    emitSsa out st ssa
+                    emitStr out st "["
+                    emitSsa out st c0
+                    emitStr out st "] : memref<1x"
+                    emitMlirType out st cTy
+                    emitStr out st ">\n"
+                    emitPackToI64 out st indent ld cTy
+                else
+                    let ld = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st ld
+                    emitStr out st " = memref.load "
+                    emitSsa out st ssa
+                    emitStr out st "[] : memref<"
+                    emitMlirType out st cTy
+                    emitStr out st ">\n"
+                    emitPackToI64 out st indent ld cTy
+            else
+                emitConstI64 out st indent 0
+        emitStoreI64Slot out st indent env (1 + ci) packS
+        ci <- ci + 1
+    env
 
 let emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit =
     let idxS = emitConstIdx out st indent slotIdx
@@ -934,8 +1035,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let slotInfo = sym.[lo + 3]
                 let ssa = slotInfo &&& 268435455
                 let isMut = (slotInfo >>> 28) &&& 1
+                let isBoxCell = (slotInfo >>> 30) &&& 1
                 if isMut = 0 then
                     ssa
+                elif isBoxCell <> 0 then
+                    let lty = sym.[lo + 2]
+                    let raw = emitLoadI64Slot out st indent ssa 0
+                    emitUnpackFromI64 out st indent raw lty
                 else
                     let lty = sym.[lo + 2]
                     if isMemRefTy lty then
@@ -987,15 +1093,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStoreI64Slot out st indent mem 0 tS
                     mem
                 elif vk = 3 then
-                    // Top-level function as first-class value (defunctionalized ID)
+                    // Top-level function as first-class value (1-slot closure descriptor: stack if non-escaping, heap if escaping)
                     let fi = ast.[o + 5]
-                    let s = freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st s
-                    emitStr out st " = arith.constant "
-                    emitInt out st fi
-                    emitStr out st " : i64\n"
-                    s
+                    let isEsc = ast.[o + 7] = -2
+                    let env =
+                        if isEsc then emitAllocI64Slots out st indent 1
+                        else emitStackAllocI64Slots out st indent 1
+                    let fidS = emitConstI64 out st indent fi
+                    emitStoreI64Slot out st indent env 0 fidS
+                    env
                 elif vk = 6 then
                     // Zero-parameter top-level / module value (`let empty : int = 0`)
                     let fi = ast.[o + 5]
@@ -1100,13 +1206,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             mem
         elif k = NK_LAMBDA then
             let fi = ast.[o + 5]
-            let s = freshSsa st
-            emitIndent out st indent
-            emitSsa out st s
-            emitStr out st " = arith.constant "
-            emitInt out st fi
-            emitStr out st " : i64\n"
-            s
+            let lamId = sym.[SYM_FN_BASE + fi * 8 + 7]
+            emitClosureEnv fi lamId indent src sym st out
         elif k = NK_UNARY then
             let op = ast.[o + 1]
             let subN = ast.[o + 2]
@@ -1616,27 +1717,146 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     st.[ST_LOC_FLOOR] <- savedFloor
                     res <- emitCoerce out st indent rawRes ast.[bodyN * 8 + 6] retTy
                 else
-                    res <- freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st res
-                    emitStr out st " = func.call "
-                    emitFnSymName fi src sym out st
-                    emitStr out st "("
-                    let mutable j2 = 0
-                    while j2 < argCnt do
-                        if j2 > 0 then emitStr out st ", "
-                        emitSsa out st stk.[baseTop + j2]
-                        j2 <- j2 + 1
-                    emitStr out st ") : ("
-                    let mutable j3 = 0
-                    while j3 < argCnt do
-                        if j3 > 0 then emitStr out st ", "
-                        let pTy = if j3 < pCnt then ast.[ex.[pStart + j3] * 8 + 6] else ast.[ex.[argStart + j3] * 8 + 6]
-                        emitMlirType out st pTy
-                        j3 <- j3 + 1
-                    emitStr out st ") -> "
-                    emitMlirType out st retTy
-                    emitStr out st "\n"
+                    let isLamCall = (fnFlags &&& FN_FLAG_LAMBDA) <> 0
+                    let lamIdC = if isLamCall then sym.[fo + 7] else -1
+                    let mutable cCapStart = 0
+                    let mutable cCapCnt = 0
+                    let mutable cLamFlags = 0
+                    if isLamCall && lamIdC >= 0 && lamIdC < SYM_LAM_META_CAP then
+                        let cmo = SYM_LAM_META_BASE + lamIdC * 4
+                        cCapStart <- sym.[cmo]
+                        cCapCnt <- sym.[cmo + 1]
+                        cLamFlags <- sym.[cmo + 2]
+                    if isLamCall && (cLamFlags &&& LAM_FLAG_DIRECT) <> 0 && cCapCnt > 0 then
+                        // Direct parameter-passing nested function (`spec/closure-representation.md §8.2`, 0 alloc!)
+                        let capSsas : int array = Array.zeroCreate cCapCnt
+                        let mutable ci = 0
+                        while ci < cCapCnt do
+                            let co = SYM_CAP_BASE + (cCapStart + ci) * 4
+                            let cOff = sym.[co]
+                            let cLen = sym.[co + 1]
+                            let cTy = sym.[co + 2]
+                            let cFl = sym.[co + 3]
+                            let li = findLocal src sym st cOff cLen
+                            if li >= 0 then
+                                let lo = SYM_LOC_BASE + li * 6
+                                let slotInfo = sym.[lo + 3]
+                                let ssa = slotInfo &&& 268435455
+                                let isMut = (slotInfo >>> 28) &&& 1
+                                let isBoxCell = (slotInfo >>> 30) &&& 1
+                                if (cFl &&& 1) <> 0 then
+                                    // Pass mutable storage slot by reference!
+                                    capSsas.[ci] <- ssa
+                                elif isMut = 0 then
+                                    capSsas.[ci] <- ssa
+                                elif isBoxCell <> 0 then
+                                    let raw = emitLoadI64Slot out st indent ssa 0
+                                    capSsas.[ci] <- emitUnpackFromI64 out st indent raw cTy
+                                elif isMemRefTy cTy then
+                                    let c0 = emitConstIdx out st indent 0
+                                    let ld = freshSsa st
+                                    emitIndent out st indent
+                                    emitSsa out st ld
+                                    emitStr out st " = memref.load "
+                                    emitSsa out st ssa
+                                    emitStr out st "["
+                                    emitSsa out st c0
+                                    emitStr out st "] : memref<1x"
+                                    emitMlirType out st cTy
+                                    emitStr out st ">\n"
+                                    capSsas.[ci] <- ld
+                                else
+                                    let ld = freshSsa st
+                                    emitIndent out st indent
+                                    emitSsa out st ld
+                                    emitStr out st " = memref.load "
+                                    emitSsa out st ssa
+                                    emitStr out st "[] : memref<"
+                                    emitMlirType out st cTy
+                                    emitStr out st ">\n"
+                                    capSsas.[ci] <- ld
+                            else
+                                capSsas.[ci] <- emitZero out st indent cTy
+                            ci <- ci + 1
+                        res <- freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st res
+                        emitStr out st " = func.call "
+                        emitFnSymName fi src sym out st
+                        emitStr out st "("
+                        let mutable ci2 = 0
+                        while ci2 < cCapCnt do
+                            if ci2 > 0 then emitStr out st ", "
+                            emitSsa out st capSsas.[ci2]
+                            ci2 <- ci2 + 1
+                        let mutable j2 = 0
+                        while j2 < argCnt do
+                            emitStr out st ", "
+                            emitSsa out st stk.[baseTop + j2]
+                            j2 <- j2 + 1
+                        emitStr out st ") : ("
+                        let mutable ci3 = 0
+                        while ci3 < cCapCnt do
+                            if ci3 > 0 then emitStr out st ", "
+                            let co = SYM_CAP_BASE + (cCapStart + ci3) * 4
+                            emitCapParamMlirType out st ast sym.[co + 2] sym.[co + 3]
+                            ci3 <- ci3 + 1
+                        let mutable j3 = 0
+                        while j3 < argCnt do
+                            emitStr out st ", "
+                            let pTy = if j3 < pCnt then ast.[ex.[pStart + j3] * 8 + 6] else ast.[ex.[argStart + j3] * 8 + 6]
+                            emitMlirType out st pTy
+                            j3 <- j3 + 1
+                        emitStr out st ") -> "
+                        emitMlirType out st retTy
+                        emitStr out st "\n"
+                    elif isLamCall && (cLamFlags &&& LAM_FLAG_DIRECT) = 0 && cCapCnt > 0 then
+                        // Direct call to demoted or immediately-invoked capturing closure -> pass its %env directly!
+                        let envS = emitExpr calleeN indent src tok ast ex stk sym strBuf st out
+                        res <- freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st res
+                        emitStr out st " = func.call "
+                        emitFnSymName fi src sym out st
+                        emitStr out st "("
+                        emitSsa out st envS
+                        let mutable j2 = 0
+                        while j2 < argCnt do
+                            emitStr out st ", "
+                            emitSsa out st stk.[baseTop + j2]
+                            j2 <- j2 + 1
+                        emitStr out st ") : (memref<?xi64>"
+                        let mutable j3 = 0
+                        while j3 < argCnt do
+                            emitStr out st ", "
+                            let pTy = if j3 < pCnt then ast.[ex.[pStart + j3] * 8 + 6] else ast.[ex.[argStart + j3] * 8 + 6]
+                            emitMlirType out st pTy
+                            j3 <- j3 + 1
+                        emitStr out st ") -> "
+                        emitMlirType out st retTy
+                        emitStr out st "\n"
+                    else
+                        res <- freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st res
+                        emitStr out st " = func.call "
+                        emitFnSymName fi src sym out st
+                        emitStr out st "("
+                        let mutable j2 = 0
+                        while j2 < argCnt do
+                            if j2 > 0 then emitStr out st ", "
+                            emitSsa out st stk.[baseTop + j2]
+                            j2 <- j2 + 1
+                        emitStr out st ") : ("
+                        let mutable j3 = 0
+                        while j3 < argCnt do
+                            if j3 > 0 then emitStr out st ", "
+                            let pTy = if j3 < pCnt then ast.[ex.[pStart + j3] * 8 + 6] else ast.[ex.[argStart + j3] * 8 + 6]
+                            emitMlirType out st pTy
+                            j3 <- j3 + 1
+                        emitStr out st ") -> "
+                        emitMlirType out st retTy
+                        emitStr out st "\n"
             elif ck = CK_FN_INDIRECT then
                 let sigId = ast.[o + 5]
                 let so = SYM_FNSIG_BASE + sigId * 8
@@ -1661,7 +1881,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st ", "
                     emitSsa out st stk.[baseTop + j2]
                     j2 <- j2 + 1
-                emitStr out st ") : (i64"
+                emitStr out st ") : (memref<?xi64>"
                 let mutable j3 = 0
                 while j3 < argCnt do
                     emitStr out st ", "
@@ -2565,45 +2785,63 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let isMut = ast.[o + 2]
             let varTy = ast.[o + 5]
             let rhsN = ast.[o + 4]
-            let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
-            let rhsS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] varTy
-            if nameTok >= 0 then
-                if isMut = 0 then
-                    let nnBit = if varTy = TY_INT && isNonNegIntExpr rhsN src tok ast ex sym st 0 then (1 <<< 29) else 0
-                    pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (rhsS ||| nnBit)
-                else
-                    let slot = freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st slot
-                    if isMemRefTy varTy then
-                        emitStr out st " = memref.alloca() : memref<1x"
-                        emitMlirType out st varTy
-                        emitStr out st ">\n"
-                        let c0 = emitConstIdx out st indent 0
-                        emitIndent out st indent
-                        emitStr out st "memref.store "
-                        emitSsa out st rhsS
-                        emitStr out st ", "
-                        emitSsa out st slot
-                        emitStr out st "["
-                        emitSsa out st c0
-                        emitStr out st "] : memref<1x"
-                        emitMlirType out st varTy
-                        emitStr out st ">\n"
+            let mutable isDirectLocalFn = false
+            if isMut = 0 && rhsN >= 0 && ast.[rhsN * 8] = NK_LAMBDA then
+                let lfi = ast.[rhsN * 8 + 5]
+                let lamId = if lfi >= 0 && lfi < st.[ST_FN_CNT] then sym.[SYM_FN_BASE + lfi * 8 + 7] else -1
+                if lamId >= 0 && lamId < SYM_LAM_META_CAP && (sym.[SYM_LAM_META_BASE + lamId * 4 + 2] &&& LAM_FLAG_DIRECT) <> 0 then
+                    isDirectLocalFn <- true
+            if isDirectLocalFn then
+                // Non-escaping nested named function (§8.2): zero runtime allocation, direct calls only!
+                emitZero out st indent TY_UNIT
+            else
+                let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st out
+                let rhsS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] varTy
+                if nameTok >= 0 then
+                    if isMut = 0 then
+                        let nnBit = if varTy = TY_INT && isNonNegIntExpr rhsN src tok ast ex sym st 0 then (1 <<< 29) else 0
+                        pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (rhsS ||| nnBit)
+                    elif (ast.[o + 7] &&& 1) <> 0 then
+                        // Mutable local captured by first-class closure: 1-slot memref<?xi64> cell (stack if non-escaping, heap if escaping)
+                        let cell =
+                            if (ast.[o + 7] &&& 2) <> 0 then emitAllocI64Slots out st indent 1
+                            else emitStackAllocI64Slots out st indent 1
+                        let pS = emitPackToI64 out st indent rhsS varTy
+                        emitStoreI64Slot out st indent cell 0 pS
+                        pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (cell ||| (1 <<< 28) ||| (1 <<< 30))
                     else
-                        emitStr out st " = memref.alloca() : memref<"
-                        emitMlirType out st varTy
-                        emitStr out st ">\n"
+                        let slot = freshSsa st
                         emitIndent out st indent
-                        emitStr out st "memref.store "
-                        emitSsa out st rhsS
-                        emitStr out st ", "
                         emitSsa out st slot
-                        emitStr out st "[] : memref<"
-                        emitMlirType out st varTy
-                        emitStr out st ">\n"
-                    pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (slot ||| (1 <<< 28))
-            emitZero out st indent TY_UNIT
+                        if isMemRefTy varTy then
+                            emitStr out st " = memref.alloca() : memref<1x"
+                            emitMlirType out st varTy
+                            emitStr out st ">\n"
+                            let c0 = emitConstIdx out st indent 0
+                            emitIndent out st indent
+                            emitStr out st "memref.store "
+                            emitSsa out st rhsS
+                            emitStr out st ", "
+                            emitSsa out st slot
+                            emitStr out st "["
+                            emitSsa out st c0
+                            emitStr out st "] : memref<1x"
+                            emitMlirType out st varTy
+                            emitStr out st ">\n"
+                        else
+                            emitStr out st " = memref.alloca() : memref<"
+                            emitMlirType out st varTy
+                            emitStr out st ">\n"
+                            emitIndent out st indent
+                            emitStr out st "memref.store "
+                            emitSsa out st rhsS
+                            emitStr out st ", "
+                            emitSsa out st slot
+                            emitStr out st "[] : memref<"
+                            emitMlirType out st varTy
+                            emitStr out st ">\n"
+                        pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (slot ||| (1 <<< 28))
+                emitZero out st indent TY_UNIT
         elif k = NK_LET_TUP then
             let nStart = ast.[o + 1]
             let arity = ast.[o + 2]
@@ -2629,9 +2867,14 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             if li >= 0 then
                 let lo = SYM_LOC_BASE + li * 6
                 let varTy = sym.[lo + 2]
-                let slot = sym.[lo + 3] &&& 268435455
+                let slotInfo = sym.[lo + 3]
+                let slot = slotInfo &&& 268435455
+                let isBoxCell = (slotInfo >>> 30) &&& 1
                 let rhsS = emitCoerce out st indent rhsS0 ast.[rhsN * 8 + 6] varTy
-                if isMemRefTy varTy then
+                if isBoxCell <> 0 then
+                    let pS = emitPackToI64 out st indent rhsS varTy
+                    emitStoreI64Slot out st indent slot 0 pS
+                elif isMemRefTy varTy then
                     let c0 = emitConstIdx out st indent 0
                     emitIndent out st indent
                     emitStr out st "memref.store "
@@ -3889,28 +4132,42 @@ let emitRuntimeHelpers (st: int array) (out: int array) : unit =
         emitStr out st "    func.return %out : memref<?xi8>\n"
         emitStr out st "  }\n"
 
-let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: int) (fidSsa: int) (argBase: int) (pCnt: int) (retTy: int) (indent: int) (src: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (st: int array) (out: int array) : int =
+let fnTakesEnvParam (fi: int) (sym: int array) : bool =
+    let fo = SYM_FN_BASE + fi * 8
+    let flags = sym.[fo + 6]
+    if (flags &&& FN_FLAG_LAMBDA) <> 0 then
+        let lamId = sym.[fo + 7]
+        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+            let mo = SYM_LAM_META_BASE + lamId * 4
+            (sym.[mo + 2] &&& LAM_FLAG_DIRECT) = 0 && sym.[mo + 1] > 0
+        else false
+    else false
+
+let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: int) (clsSsa: int) (fidSsa: int) (argBase: int) (pCnt: int) (retTy: int) (indent: int) (src: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (st: int array) (out: int array) : int =
     if matchCnt = 0 then
         emitZero out st indent retTy
     elif idx = matchCnt - 1 then
         let fi = stk.[matchBase + idx]
         let fo = SYM_FN_BASE + fi * 8
         let pStart = sym.[fo + 3]
+        let needEnv = fnTakesEnvParam fi sym
         let r = freshSsa st
         emitIndent out st indent
         emitSsa out st r
         emitStr out st " = func.call "
         emitFnSymName fi src sym out st
         emitStr out st "("
+        if needEnv then emitSsa out st clsSsa
         let mutable a = 0
         while a < pCnt do
-            if a > 0 then emitStr out st ", "
+            if needEnv || a > 0 then emitStr out st ", "
             emitSsa out st stk.[argBase + a]
             a <- a + 1
         emitStr out st ") : ("
+        if needEnv then emitStr out st "memref<?xi64>"
         let mutable a2 = 0
         while a2 < pCnt do
-            if a2 > 0 then emitStr out st ", "
+            if needEnv || a2 > 0 then emitStr out st ", "
             emitMlirType out st ast.[ex.[pStart + a2] * 8 + 6]
             a2 <- a2 + 1
         emitStr out st ") -> "
@@ -3921,6 +4178,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         let fi = stk.[matchBase + idx]
         let fo = SYM_FN_BASE + fi * 8
         let pStart = sym.[fo + 3]
+        let needEnv = fnTakesEnvParam fi sym
         let cFi = freshSsa st
         emitIndent out st indent
         emitSsa out st cFi
@@ -3949,15 +4207,17 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         emitStr out st " = func.call "
         emitFnSymName fi src sym out st
         emitStr out st "("
+        if needEnv then emitSsa out st clsSsa
         let mutable a = 0
         while a < pCnt do
-            if a > 0 then emitStr out st ", "
+            if needEnv || a > 0 then emitStr out st ", "
             emitSsa out st stk.[argBase + a]
             a <- a + 1
         emitStr out st ") : ("
+        if needEnv then emitStr out st "memref<?xi64>"
         let mutable a2 = 0
         while a2 < pCnt do
-            if a2 > 0 then emitStr out st ", "
+            if needEnv || a2 > 0 then emitStr out st ", "
             emitMlirType out st ast.[ex.[pStart + a2] * 8 + 6]
             a2 <- a2 + 1
         emitStr out st ") -> "
@@ -3971,7 +4231,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         emitStr out st "\n"
         emitIndent out st indent
         emitStr out st "} else {\n"
-        let rElse = emitApplyChainRec sigId matchBase (idx + 1) matchCnt fidSsa argBase pCnt retTy (indent + 1) src ast ex stk sym st out
+        let rElse = emitApplyChainRec sigId matchBase (idx + 1) matchCnt clsSsa fidSsa argBase pCnt retTy (indent + 1) src ast ex stk sym st out
         emitIndent out st (indent + 1)
         emitStr out st "scf.yield "
         emitSsa out st rElse
@@ -3992,13 +4252,18 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
             let pCnt = sym.[so]
             let retTy = sym.[so + 1]
             let savedTop = st.[ST_STK_TOP]
-            // Collect all non-extern functions matching this exact signature
+            // Collect all non-extern, non-erased, non-direct functions matching this exact signature
             let matchBase = st.[ST_STK_TOP]
             let mutable fi = 0
             while fi < fnCnt do
                 let fo = SYM_FN_BASE + fi * 8
                 let flags = sym.[fo + 6]
-                if (flags &&& 1) = 0 && (flags &&& 32) = 0 && (flags &&& 64) = 0 && sym.[fo + 4] = pCnt && sym.[fo + 5] = retTy then
+                let mutable isDirectLam = false
+                if (flags &&& FN_FLAG_LAMBDA) <> 0 then
+                    let lid = sym.[fo + 7]
+                    if lid >= 0 && lid < SYM_LAM_META_CAP && (sym.[SYM_LAM_META_BASE + lid * 4 + 2] &&& LAM_FLAG_DIRECT) <> 0 then
+                        isDirectLam <- true
+                if not isDirectLam && (flags &&& 1) = 0 && (flags &&& 32) = 0 && (flags &&& 64) = 0 && sym.[fo + 4] = pCnt && sym.[fo + 5] = retTy then
                     let pStart = sym.[fo + 3]
                     let mutable ok = true
                     let mutable pi = 0
@@ -4011,13 +4276,13 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
                 fi <- fi + 1
             let matchCnt = st.[ST_STK_TOP] - matchBase
             st.[ST_SSA] <- 0
-            let fidSsa = freshSsa st
+            let clsSsa = freshSsa st
             let argBase = st.[ST_STK_TOP]
             emitStr out st "  func.func private @__clef_apply_"
             emitInt out st sigId
             emitStr out st "("
-            emitSsa out st fidSsa
-            emitStr out st ": i64"
+            emitSsa out st clsSsa
+            emitStr out st ": memref<?xi64>"
             let mutable pi2 = 0
             while pi2 < pCnt do
                 let ps = freshSsa st
@@ -4031,7 +4296,8 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
             emitStr out st ") -> "
             emitMlirType out st retTy
             emitStr out st " {\n"
-            let resS = emitApplyChainRec sigId matchBase 0 matchCnt fidSsa argBase pCnt retTy 2 src ast ex stk sym st out
+            let fidSsa = emitLoadI64Slot out st 2 clsSsa 0
+            let resS = emitApplyChainRec sigId matchBase 0 matchCnt clsSsa fidSsa argBase pCnt retTy 2 src ast ex stk sym st out
             emitStr out st "    func.return "
             emitSsa out st resS
             emitStr out st " : "
@@ -4367,6 +4633,17 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             let pCnt = sym.[fo + 4]
             let retTy = sym.[fo + 5]
             let isLam = (flags >>> 3) &&& 1
+            let lamIdE = if isLam <> 0 then sym.[fo + 7] else -1
+            let mutable eCapStart = 0
+            let mutable eCapCnt = 0
+            let mutable eLamFlags = 0
+            if isLam <> 0 && lamIdE >= 0 && lamIdE < SYM_LAM_META_CAP then
+                let emo = SYM_LAM_META_BASE + lamIdE * 4
+                eCapStart <- sym.[emo]
+                eCapCnt <- sym.[emo + 1]
+                eLamFlags <- sym.[emo + 2]
+            let isDirectCaps = isLam <> 0 && (eLamFlags &&& LAM_FLAG_DIRECT) <> 0 && eCapCnt > 0
+            let isEnvClosure = isLam <> 0 && (eLamFlags &&& LAM_FLAG_DIRECT) = 0 && eCapCnt > 0
             let ownerTag = (flags >>> 16) &&& 4095
             st.[ST_CUR_MOD] <- if ownerTag > 0 then ownerTag - 1 else -1
             st.[ST_SSA] <- 0
@@ -4376,9 +4653,39 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             emitStr out st "  func.func "
             emitFnSymName fi2 src sym out st
             emitStr out st "("
+            let mutable paramEmitted = 0
+            let mutable envParamSsa = -1
+            if isDirectCaps then
+                let mutable ci = 0
+                while ci < eCapCnt do
+                    let co = SYM_CAP_BASE + (eCapStart + ci) * 4
+                    let cOff = sym.[co]
+                    let cLen = sym.[co + 1]
+                    let cTy = sym.[co + 2]
+                    let cFl = sym.[co + 3]
+                    if paramEmitted > 0 then emitStr out st ", "
+                    let cs = freshSsa st
+                    emitSsa out st cs
+                    emitStr out st ": "
+                    emitCapParamMlirType out st ast cTy cFl
+                    let slotBits =
+                        if (cFl &&& 1) <> 0 then
+                            let letN = (cFl >>> 1) - 1
+                            if letN >= 0 && (ast.[letN * 8 + 7] &&& 1) <> 0 then
+                                cs ||| (1 <<< 28) ||| (1 <<< 30)
+                            else cs ||| (1 <<< 28)
+                        else cs
+                    pushLocal sym st cOff cLen cTy slotBits
+                    paramEmitted <- paramEmitted + 1
+                    ci <- ci + 1
+            elif isEnvClosure then
+                envParamSsa <- freshSsa st
+                emitSsa out st envParamSsa
+                emitStr out st ": memref<?xi64>"
+                paramEmitted <- 1
             let mutable pi = 0
             while pi < pCnt do
-                if pi > 0 then emitStr out st ", "
+                if paramEmitted > 0 then emitStr out st ", "
                 let pn = ex.[pStart + pi]
                 let pnt = ast.[pn * 8 + 1]
                 let pty = ast.[pn * 8 + 6]
@@ -4388,12 +4695,32 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
                 emitMlirType out st pty
                 if pnt >= 0 then
                     pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty ps
+                paramEmitted <- paramEmitted + 1
                 pi <- pi + 1
             emitStr out st ") -> "
             emitMlirType out st retTy
             emitStr out st " {\n"
             let bodyN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
             emitHoistedEntryConsts bodyN src tok ast ex sym st out
+            if isEnvClosure then
+                // Unpack flat closure captures from %env[1 .. eCapCnt] (`spec/closure-representation.md §6.2`)
+                let mutable ci = 0
+                while ci < eCapCnt do
+                    let co = SYM_CAP_BASE + (eCapStart + ci) * 4
+                    let cOff = sym.[co]
+                    let cLen = sym.[co + 1]
+                    let cTy = sym.[co + 2]
+                    let cFl = sym.[co + 3]
+                    let raw = emitLoadI64Slot out st 2 envParamSsa (1 + ci)
+                    if (cFl &&& 1) <> 0 then
+                        let cell = emitUnpackFromI64 out st 2 raw TY_INT_ARR
+                        pushLocal sym st cOff cLen cTy (cell ||| (1 <<< 28) ||| (1 <<< 30))
+                    else
+                        let v = emitUnpackFromI64 out st 2 raw cTy
+                        pushLocal sym st cOff cLen cTy v
+                    ci <- ci + 1
+                if (eLamFlags &&& LAM_FLAG_REC) <> 0 && sym.[fo + 1] > 0 then
+                    pushLocal sym st sym.[fo] sym.[fo + 1] ast.[dn * 8 + 6] envParamSsa
             let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st out
             let bS = emitCoerce out st 2 bS0 ast.[bodyN * 8 + 6] retTy
             emitStr out st "    func.return "
