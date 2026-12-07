@@ -29,24 +29,18 @@ let mlirBits (ty: int) : int =
     elif ty = TY_UNIT || ty = TY_CHAR then 32
     else 64
 
-// Consecutive entry-block constant cache offsets (anchored at `base = st.[ST_C0_I64] - 1`; 0 = disabled).
-let [<Literal>] CC_OFF_I64_0 = 0
-let [<Literal>] CC_OFF_I64_1 = 1
-let [<Literal>] CC_OFF_I64_2 = 2
-let [<Literal>] CC_OFF_I64_3 = 3
-let [<Literal>] CC_OFF_I64_4 = 4
-let [<Literal>] CC_OFF_I64_NEG1 = 5
-let [<Literal>] CC_OFF_IDX_0 = 6
-let [<Literal>] CC_OFF_IDX_1 = 7
-let [<Literal>] CC_OFF_I32_0 = 8
-let [<Literal>] CC_OFF_BOOL_F = 9
-let [<Literal>] CC_OFF_BOOL_T = 10
-let [<Literal>] CC_CACHE_CNT = 11
+// Demand-driven 23-constant entry-block cache (5-bit packed SSA offsets in st.[ST_C1_I64] & st.[ST_C2_I64], anchored at base = st.[ST_C0_I64] - 1).
+// i64 slots (0..11 in ST_C1_I64): -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32.
+// aux slots (0..10 in ST_C2_I64): 0..7 : index, 8 = 0 : i32, 9 = false, 10 = true.
+let [<Literal>] CC_IDX_BASE = 12
+let [<Literal>] CC_SLOT_I32_0 = 20
+let [<Literal>] CC_SLOT_BOOL_F = 21
+let [<Literal>] CC_SLOT_BOOL_T = 22
+let [<Literal>] CC_SLOT_CNT = 23
 
-prove cc_entry_cache_offsets_disjoint =
-    ensure (CC_OFF_I64_0 = 0 && CC_OFF_I64_1 = 1 && CC_OFF_I64_2 = 2 && CC_OFF_I64_3 = 3 && CC_OFF_I64_4 = 4 &&
-            CC_OFF_I64_NEG1 = 5 && CC_OFF_IDX_0 = 6 && CC_OFF_IDX_1 = 7 && CC_OFF_I32_0 = 8 &&
-            CC_OFF_BOOL_F = 9 && CC_OFF_BOOL_T = 10 && CC_OFF_BOOL_T + 1 = CC_CACHE_CNT)
+prove cc_packed_cache_layout_sound =
+    ensure (12 * 5 <= 62 && 11 * 5 <= 62 && CC_SLOT_CNT < 32 && CC_IDX_BASE = 12 && CC_SLOT_I32_0 = 20 && CC_SLOT_BOOL_F = 21 && CC_SLOT_BOOL_T = 22 &&
+            (for s in 0 .. 11 -> s * 5 + 5 <= 62))
 
 prove not_int_cmp_invert_exact (a: int) (b: int) =
     ensure ((not (a = b) || a = b) && (not (a < b) || a <= b) && (a < b || a >= b) && (a <= b || a > b))
@@ -54,23 +48,27 @@ prove not_int_cmp_invert_exact (a: int) (b: int) =
 prove match_alloca_free_chain_exact =
     ensure (for m0 in 0 .. 1 -> (for m1 in 0 .. 1 -> (m0 = 1 || m1 = 1 || (m0 = 0 && m1 = 0))))
 
-let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
+prove self_binop_exact (x: int) =
+    ensure (x - x = 0 && (x ^^^ x) = 0 && (x &&& x) = x && (x ||| x) = x && (x = x) && not (x <> x))
+
+let ccI64Bucket (v: int) : int =
+    if v >= -1 && v <= 8 then v + 1
+    elif v = 16 then 10
+    elif v = 32 then 11
+    else -1
+
+let ccLookupSlot (st: int array) (bucket: int) : int =
     let base1 = st.[ST_C0_I64]
-    if base1 > 0 then
-        if v = 0 then (base1 - 1) + CC_OFF_I64_0
-        elif v = 1 then (base1 - 1) + CC_OFF_I64_1
-        elif v = 2 then (base1 - 1) + CC_OFF_I64_2
-        elif v = 3 then (base1 - 1) + CC_OFF_I64_3
-        elif v = 4 then (base1 - 1) + CC_OFF_I64_4
-        elif v = -1 then (base1 - 1) + CC_OFF_I64_NEG1
-        else
-            let s = freshSsa st
-            emitIndent out st indent
-            emitSsa out st s
-            emitStr out st " = arith.constant "
-            emitInt out st v
-            emitStr out st " : i64\n"
-            s
+    if base1 <= 0 || bucket < 0 || bucket >= CC_SLOT_CNT then -1
+    else
+        let packed = if bucket < 12 then st.[ST_C1_I64] else st.[ST_C2_I64]
+        let bitPos = (if bucket < 12 then bucket else bucket - 12) * 5
+        let off1 = (packed >>> bitPos) &&& 31
+        if off1 > 0 then (base1 - 1) + (off1 - 1) else -1
+
+let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
+    let cached = ccLookupSlot st (ccI64Bucket v)
+    if cached >= 0 then cached
     else
         let s = freshSsa st
         emitIndent out st indent
@@ -81,9 +79,8 @@ let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
         s
 
 let emitConstIdx (out: int array) (st: int array) (indent: int) (v: int) : int =
-    let base1 = st.[ST_C0_I64]
-    if base1 > 0 && v = 0 then (base1 - 1) + CC_OFF_IDX_0
-    elif base1 > 0 && v = 1 then (base1 - 1) + CC_OFF_IDX_1
+    let cached = if v >= 0 && v <= 7 then ccLookupSlot st (CC_IDX_BASE + v) else -1
+    if cached >= 0 then cached
     else
         let s = freshSsa st
         emitIndent out st indent
@@ -94,9 +91,8 @@ let emitConstIdx (out: int array) (st: int array) (indent: int) (v: int) : int =
         s
 
 let emitConstBool (out: int array) (st: int array) (indent: int) (b: bool) : int =
-    let base1 = st.[ST_C0_I64]
-    if base1 > 0 then
-        if b then (base1 - 1) + CC_OFF_BOOL_T else (base1 - 1) + CC_OFF_BOOL_F
+    let cached = ccLookupSlot st (if b then CC_SLOT_BOOL_T else CC_SLOT_BOOL_F)
+    if cached >= 0 then cached
     else
         let s = freshSsa st
         emitIndent out st indent
@@ -117,10 +113,17 @@ let emitZero (out: int array) (st: int array) (indent: int) (ty: int) : int =
         emitMlirType out st ty
         emitStr out st "\n"
         s
-    elif ty = TY_UNIT && st.[ST_C0_I64] > 0 then
-        (st.[ST_C0_I64] - 1) + CC_OFF_I32_0
-    elif ty = TY_INT && st.[ST_C0_I64] > 0 then
-        (st.[ST_C0_I64] - 1) + CC_OFF_I64_0
+    elif ty = TY_UNIT then
+        let cached = ccLookupSlot st CC_SLOT_I32_0
+        if cached >= 0 then cached
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant 0 : i32\n"
+            s
+    elif ty = TY_INT then
+        emitConstI64 out st indent 0
     elif ty = TY_BOOL then
         emitConstBool out st indent false
     else
@@ -1294,7 +1297,17 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         elif op = TK_GT then lv > rv
                         else lv >= rv
                     foldedS <- emitConstBool out st indent bv
-                elif lt = TY_INT && rt = TY_INT && ty = TY_INT then
+                elif lt = TY_INT && rt = TY_INT && lhsN >= 0 && rhsN >= 0 && ast.[lhsN * 8] = NK_VAR && ast.[rhsN * 8] = NK_VAR &&
+                     ast.[lhsN * 8 + 4] = 0 && ast.[rhsN * 8 + 4] = 0 then
+                    // Self-operand algebraic identities on immutable integer locals (`self_binop_exact`).
+                    let selfLi = findLocal src sym st (tokStart tok ast.[lhsN * 8 + 1]) (tokLen tok ast.[lhsN * 8 + 1])
+                    let selfRi = findLocal src sym st (tokStart tok ast.[rhsN * 8 + 1]) (tokLen tok ast.[rhsN * 8 + 1])
+                    if selfLi >= 0 && selfLi = selfRi && ((sym.[SYM_LOC_BASE + selfLi * 6 + 3] >>> 28) &&& 1) = 0 then
+                        if op = TK_MINUS || op = TK_BXOR then foldedS <- emitConstI64 out st indent 0
+                        elif op = TK_BAND || op = TK_BOR then foldedS <- emitExpr lhsN indent src tok ast ex stk sym strBuf st out
+                        elif op = TK_EQ || op = TK_LE || op = TK_GE then foldedS <- emitConstBool out st indent true
+                        elif op = TK_NEQ || op = TK_LT || op = TK_GT then foldedS <- emitConstBool out st indent false
+                if foldedS < 0 && lt = TY_INT && rt = TY_INT && ty = TY_INT then
                     if isConstIntExpr nid src tok ast sym st then
                         foldedS <- emitConstI64 out st indent (evalConstIntExpr nid src tok ast sym st)
                     elif isConstIntExpr rhsN src tok ast sym st then
@@ -4028,6 +4041,254 @@ let emitIndirectDispatchers (src: int array) (ast: int array) (ex: int array) (s
             st.[ST_STK_TOP] <- savedTop
         sigId <- sigId + 1
 
+let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (counts: int array) (depth: int) : unit =
+    if nid < 0 || nid >= st.[ST_AST_CNT] || depth > 32 then ()
+    else
+        let o = nid * 8
+        let k = ast.[o]
+        let ty = ast.[o + 6]
+        let w = if inLoop then 2 else 1
+        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
+            // Erased contract clauses emit zero runtime MLIR ops — never hoist their constants!
+            ()
+        elif k = NK_INT then
+            if ty = TY_INT then
+                let b = ccI64Bucket (parseIntVal src tok ast.[o + 1])
+                if b >= 0 then counts.[b] <- counts.[b] + w
+        elif k = NK_BOOL then
+            let idx = if ast.[o + 1] <> 0 then CC_SLOT_BOOL_T else CC_SLOT_BOOL_F
+            counts.[idx] <- counts.[idx] + w
+        elif k = NK_UNIT then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+        elif k = NK_VAR then
+            if ast.[o + 4] = 1 && ty = TY_INT && isConstIntExpr nid src tok ast sym st then
+                let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
+                if b >= 0 then counts.[b] <- counts.[b] + w
+        elif k = NK_UNARY then
+            let op = ast.[o + 1]
+            let subN = ast.[o + 2]
+            if (op = TK_MINUS || op = TK_BNOT) && isConstIntExpr nid src tok ast sym st then
+                let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
+                if b >= 0 then counts.[b] <- counts.[b] + w
+            else
+                if op = TK_NOT then
+                    if subN >= 0 && ast.[subN * 8] = NK_BOOL then
+                        let idx = if ast.[subN * 8 + 1] = 0 then CC_SLOT_BOOL_T else CC_SLOT_BOOL_F
+                        counts.[idx] <- counts.[idx] + w
+                    else
+                        counts.[CC_SLOT_BOOL_T] <- counts.[CC_SLOT_BOOL_T] + w
+                        scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
+                elif op = TK_BNOT then
+                    counts.[0] <- counts.[0] + w
+                    scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
+                else
+                    counts.[1] <- counts.[1] + w
+                    scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_BINOP then
+            let op = ast.[o + 1]
+            let lN = ast.[o + 2]
+            let rN = ast.[o + 3]
+            if op = TK_AND && not (isPureTotalBoolExpr rN ast 0) then
+                counts.[CC_SLOT_BOOL_F] <- counts.[CC_SLOT_BOOL_F] + w
+            elif op = TK_OR && not (isPureTotalBoolExpr rN ast 0) then
+                counts.[CC_SLOT_BOOL_T] <- counts.[CC_SLOT_BOOL_T] + w
+            if ty = TY_INT && isConstIntExpr nid src tok ast sym st then
+                let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
+                if b >= 0 then counts.[b] <- counts.[b] + w
+            elif op = TK_STAR && ty = TY_INT && isConstIntExpr rN src tok ast sym st && pow2Shift (evalConstIntExpr rN src tok ast sym st) > 0 then
+                let sh = pow2Shift (evalConstIntExpr rN src tok ast sym st)
+                let b = ccI64Bucket sh
+                if b >= 0 then counts.[b] <- counts.[b] + w
+                scanFnConsts lN inLoop src tok ast ex sym st counts (depth + 1)
+            elif op = TK_STAR && ty = TY_INT && isConstIntExpr lN src tok ast sym st && pow2Shift (evalConstIntExpr lN src tok ast sym st) > 0 then
+                let sh = pow2Shift (evalConstIntExpr lN src tok ast sym st)
+                let b = ccI64Bucket sh
+                if b >= 0 then counts.[b] <- counts.[b] + w
+                scanFnConsts rN inLoop src tok ast ex sym st counts (depth + 1)
+            else
+                scanFnConsts lN inLoop src tok ast ex sym st counts (depth + 1)
+                scanFnConsts rN inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_INDEX then
+            scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+            let idxN = ast.[o + 2]
+            if isConstIntExpr idxN src tok ast sym st then
+                let cv = evalConstIntExpr idxN src tok ast sym st
+                if cv >= 0 && cv <= 7 then counts.[CC_IDX_BASE + cv] <- counts.[CC_IDX_BASE + cv] + w
+            else
+                scanFnConsts idxN inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_ASSIGN_IDX then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+            let idxN = ast.[o + 2]
+            if isConstIntExpr idxN src tok ast sym st then
+                let cv = evalConstIntExpr idxN src tok ast sym st
+                if cv >= 0 && cv <= 7 then counts.[CC_IDX_BASE + cv] <- counts.[CC_IDX_BASE + cv] + w
+            else
+                scanFnConsts idxN inLoop src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_ASSIGN_VAR then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_ASSIGN_FIELD then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            let fi = ast.[o + 4]
+            if fi >= 0 && fi <= 7 then counts.[CC_IDX_BASE + fi] <- counts.[CC_IDX_BASE + fi] + w
+            scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_FIELD then
+            let fk = ast.[o + 4]
+            if fk <> 2 && fk <> 3 then
+                let fIdx = ast.[o + 5]
+                if fIdx >= 0 && fIdx <= 7 then counts.[CC_IDX_BASE + fIdx] <- counts.[CC_IDX_BASE + fIdx] + w
+                scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_LET then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            if ast.[o + 2] <> 0 && isMemRefTy ast.[o + 5] then
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+            scanFnConsts ast.[o + 4] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_LET_TUP then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            let arity = ast.[o + 2]
+            let mutable ti = 0
+            while ti < arity && ti <= 7 do
+                counts.[CC_IDX_BASE + ti] <- counts.[CC_IDX_BASE + ti] + w
+                ti <- ti + 1
+            scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
+        elif k = NK_BLOCK then
+            let s = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            let mutable i = 0
+            while i < cnt do
+                scanFnConsts ex.[s + i] inLoop src tok ast ex sym st counts (depth + 1)
+                i <- i + 1
+        elif k = NK_IF then
+            scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
+            if ast.[o + 3] >= 0 then scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
+            else counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+        elif k = NK_WHILE then
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            scanFnConsts ast.[o + 1] true src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 2] true src tok ast ex sym st counts (depth + 1)
+        elif k = NK_FOR then
+            counts.[2] <- counts.[2] + 2
+            counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
+            scanFnConsts ast.[o + 5] true src tok ast ex sym st counts (depth + 1)
+        elif k = NK_MATCH then
+            scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable ai = 0
+            while ai < aCnt do
+                let armN = ex.[aStart + ai]
+                if ast.[armN * 8 + 2] >= 0 then
+                    counts.[CC_SLOT_BOOL_F] <- counts.[CC_SLOT_BOOL_F] + w
+                    counts.[CC_SLOT_BOOL_T] <- counts.[CC_SLOT_BOOL_T] + w
+                    scanFnConsts ast.[armN * 8 + 2] inLoop src tok ast ex sym st counts (depth + 1)
+                scanFnConsts ast.[armN * 8 + 3] inLoop src tok ast ex sym st counts (depth + 1)
+                ai <- ai + 1
+        elif k = NK_CALL then
+            let ck = ast.[o + 4]
+            if ck = CK_ARR_ZERO || ck = CK_ARR_BLIT || ck = CK_ARR_CREATE || ck = CK_STR_TOBYTES || ck = CK_STR_FROMBYTES then
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+                counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
+                if ck = CK_ARR_ZERO then counts.[1] <- counts.[1] + w
+                if ck = CK_ARR_BLIT then counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            elif ck = CK_ARR_LEN || ck = CK_STR_LEN then
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+            elif ck = CK_CON_WRITELN || ck = CK_CON_EWRITELN || ck = CK_CON_WRITE then
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+                if ck <> CK_CON_WRITE then counts.[2] <- counts.[2] + w
+            elif ck = CK_CTOR_SOME || ck = CK_CTOR_OK || ck = CK_CTOR_ERR || ck = CK_CTOR_DU then
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+                counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
+                counts.[1] <- counts.[1] + w
+                counts.[2] <- counts.[2] + w
+            let aStart = ast.[o + 2]
+            let aCnt = ast.[o + 3]
+            let mutable i = 0
+            while i < aCnt do
+                scanFnConsts ex.[aStart + i] inLoop src tok ast ex sym st counts (depth + 1)
+                i <- i + 1
+        elif k = NK_RECORD then
+            let baseN = ast.[o + 1]
+            let fStart = ast.[o + 2]
+            let fCnt = ast.[o + 3]
+            let recId = ast.[o + 4]
+            if recId >= 0 then
+                let totFields = sym.[SYM_REC_BASE + recId * 6 + 3]
+                if totFields >= 0 && totFields <= 7 then counts.[CC_IDX_BASE + totFields] <- counts.[CC_IDX_BASE + totFields] + w
+                let mutable ci = 0
+                while ci < totFields && ci <= 7 do
+                    counts.[CC_IDX_BASE + ci] <- counts.[CC_IDX_BASE + ci] + w
+                    ci <- ci + 1
+            if baseN >= 0 then
+                scanFnConsts baseN inLoop src tok ast ex sym st counts (depth + 1)
+            let mutable i = 0
+            while i < fCnt do
+                let vExpr = ex.[fStart + i * 2 + 1]
+                scanFnConsts vExpr inLoop src tok ast ex sym st counts (depth + 1)
+                i <- i + 1
+        elif k = NK_TUPLE || k = NK_ARR_LIT then
+            let s = ast.[o + 1]
+            let cnt = ast.[o + 2]
+            if cnt >= 0 && cnt <= 7 then counts.[CC_IDX_BASE + cnt] <- counts.[CC_IDX_BASE + cnt] + w
+            let mutable i = 0
+            while i < cnt do
+                if i <= 7 then counts.[CC_IDX_BASE + i] <- counts.[CC_IDX_BASE + i] + w
+                scanFnConsts ex.[s + i] inLoop src tok ast ex sym st counts (depth + 1)
+                i <- i + 1
+
+let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
+    st.[ST_C0_I64] <- 0
+    st.[ST_C1_I64] <- 0
+    st.[ST_C2_I64] <- 0
+    if bodyN >= 0 then
+        let counts : int array = Array.zeroCreate CC_SLOT_CNT
+        scanFnConsts bodyN false src tok ast ex sym st counts 0
+        let mutable baseSsa = -1
+        let mutable off = 0
+        let mutable p1 = 0
+        let mutable p2 = 0
+        let mutable b = 0
+        while b < CC_SLOT_CNT do
+            if counts.[b] >= 2 then
+                let s = freshSsa st
+                if baseSsa < 0 then baseSsa <- s
+                emitStr out st "    "
+                emitSsa out st s
+                if b < 12 then
+                    let v =
+                        if b <= 9 then b - 1
+                        elif b = 10 then 16
+                        else 32
+                    emitStr out st " = arith.constant "
+                    emitInt out st v
+                    emitStr out st " : i64\n"
+                    p1 <- p1 ||| ((off + 1) <<< (b * 5))
+                elif b < 20 then
+                    emitStr out st " = arith.constant "
+                    emitInt out st (b - CC_IDX_BASE)
+                    emitStr out st " : index\n"
+                    p2 <- p2 ||| ((off + 1) <<< ((b - 12) * 5))
+                elif b = CC_SLOT_I32_0 then
+                    emitStr out st " = arith.constant 0 : i32\n"
+                    p2 <- p2 ||| ((off + 1) <<< (8 * 5))
+                elif b = CC_SLOT_BOOL_F then
+                    emitStr out st " = arith.constant false\n"
+                    p2 <- p2 ||| ((off + 1) <<< (9 * 5))
+                else
+                    emitStr out st " = arith.constant true\n"
+                    p2 <- p2 ||| ((off + 1) <<< (10 * 5))
+                off <- off + 1
+            b <- b + 1
+        if baseSsa >= 0 then
+            st.[ST_C0_I64] <- baseSsa + 1
+            st.[ST_C1_I64] <- p1
+            st.[ST_C2_I64] <- p2
+
 let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (stk: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
     let t4f = st.[ST_T4_FLAGS]
     if t4f <> 0 then
@@ -4131,65 +4392,8 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             emitStr out st ") -> "
             emitMlirType out st retTy
             emitStr out st " {\n"
-            st.[ST_C0_I64] <- 0
-            st.[ST_C1_I64] <- 0
-            st.[ST_C2_I64] <- 0
-            st.[ST_C0_IDX] <- 0
-            st.[ST_C1_IDX] <- 0
-            st.[ST_C0_I32] <- 0
             let bodyN = if isLam <> 0 then ast.[dn * 8 + 3] else ast.[dn * 8 + 5]
-            let bk = if bodyN >= 0 then ast.[bodyN * 8] else 0
-            if (bk = NK_BLOCK && ast.[bodyN * 8 + 2] >= 2) || bk = NK_IF || bk = NK_WHILE || bk = NK_FOR || bk = NK_MATCH then
-                let sBase = freshSsa st
-                emitStr out st "    "
-                emitSsa out st sBase
-                emitStr out st " = arith.constant 0 : i64\n"
-                let s1 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st s1
-                emitStr out st " = arith.constant 1 : i64\n"
-                let s2 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st s2
-                emitStr out st " = arith.constant 2 : i64\n"
-                let s3 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st s3
-                emitStr out st " = arith.constant 3 : i64\n"
-                let s4 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st s4
-                emitStr out st " = arith.constant 4 : i64\n"
-                let sm1 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st sm1
-                emitStr out st " = arith.constant -1 : i64\n"
-                let si0 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st si0
-                emitStr out st " = arith.constant 0 : index\n"
-                let si1 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st si1
-                emitStr out st " = arith.constant 1 : index\n"
-                let su0 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st su0
-                emitStr out st " = arith.constant 0 : i32\n"
-                let sbf = freshSsa st
-                emitStr out st "    "
-                emitSsa out st sbf
-                emitStr out st " = arith.constant false\n"
-                let sbt = freshSsa st
-                emitStr out st "    "
-                emitSsa out st sbt
-                emitStr out st " = arith.constant true\n"
-                st.[ST_C0_I64] <- sBase + 1
-                st.[ST_C1_I64] <- s1 + 1
-                st.[ST_C2_I64] <- s2 + 1
-                st.[ST_C0_IDX] <- si0 + 1
-                st.[ST_C1_IDX] <- si1 + 1
-                st.[ST_C0_I32] <- su0 + 1
+            emitHoistedEntryConsts bodyN src tok ast ex sym st out
             let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st out
             let bS = emitCoerce out st 2 bS0 ast.[bodyN * 8 + 6] retTy
             emitStr out st "    func.return "
