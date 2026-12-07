@@ -3386,6 +3386,18 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.sitofp "
                 emitSsa out st i64v
                 emitStr out st " : i64 to f64\n"
+            elif ck = CK_SIN || ck = CK_COS || ck = CK_EXP || ck = CK_LOG || ck = CK_SQRT then
+                let xS = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_FLOAT
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                if ck = CK_SIN then emitStr out st " = \"llvm.intr.sin\"("
+                elif ck = CK_COS then emitStr out st " = \"llvm.intr.cos\"("
+                elif ck = CK_EXP then emitStr out st " = \"llvm.intr.exp\"("
+                elif ck = CK_LOG then emitStr out st " = \"llvm.intr.log\"("
+                else emitStr out st " = \"llvm.intr.sqrt\"("
+                emitSsa out st xS
+                emitStr out st ") : (f64) -> f64\n"
             elif ck = CK_MIN || ck = CK_MAX then
                 let aTy = ast.[ex.[argStart] * 8 + 6]
                 let aS = stk.[baseTop]
