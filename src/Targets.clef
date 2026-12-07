@@ -414,11 +414,18 @@ let rec emitJsirPatCond (patN: int) (src: int array) (tok: int array) (ast: int 
                 emitJsirBin "===" sRead litId st out
             elif ck = 1 || ck = 2 then
                 let sr = emitJsirIdent "__s" st out
-                let stg = emitJsirMember sr "tag" st out
                 let tLit = emitJsirNumLit ast.[po + 5] st out
-                emitJsirBin "===" stg tLit st out
+                if ck = 2 && isTagOnlyDuTy sym ast.[po + 6] then
+                    emitJsirBin "===" sr tLit st out
+                else
+                    let stg = emitJsirMember sr "tag" st out
+                    emitJsirBin "===" stg tLit st out
             else
                 emitJsirBoolLit true st out
+        elif pk = NK_PAT_QUAL then
+            let sRead = emitJsirIdent "__s" st out
+            let litId = emitJsirNumLit ast.[po + 5] st out
+            emitJsirBin "===" sRead litId st out
         elif pk = NK_PAT_OR then
             let lhsId = emitJsirPatCond ast.[po + 1] src tok ast sym strBuf st out (depth + 1)
             let logId = emitJsirSsaDef st out
@@ -459,18 +466,21 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             elif vk = 5 then
                 let dci = ast.[o + 5]
                 let tag = sym.[SYM_DU_CASE_BASE + dci * 8 + 3]
-                let objId = emitJsirSsaDef st out
-                emitStr out st "\"jsir.object_expression\"() ({\n"
-                let tVal = emitJsirNumLit tag st out
-                let pId = emitJsirSsaDef st out
-                emitStr out st "\"jsir.object_property\"("
-                emitSsa out st tVal
-                emitStr out st ") <{literal_key = #jsir.identifier<name = \"tag\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
-                emitStr out st "  \"jsir.exprs_region_end\"("
-                emitSsa out st pId
-                emitStr out st ") : (!jsir.any) -> ()\n"
-                emitStr out st "  }) : () -> !jsir.any\n"
-                objId
+                if isTagOnlyDuTy sym ast.[o + 6] then
+                    emitJsirNumLit tag st out
+                else
+                    let objId = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.object_expression\"() ({\n"
+                    let tVal = emitJsirNumLit tag st out
+                    let pId = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.object_property\"("
+                    emitSsa out st tVal
+                    emitStr out st ") <{literal_key = #jsir.identifier<name = \"tag\">, shorthand = false}> : (!jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("
+                    emitSsa out st pId
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> !jsir.any\n"
+                    objId
             elif vk = 3 then
                 emitJsirFnIdent ast.[o + 5] src sym st out
             elif vk = 6 then
@@ -722,10 +732,14 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     let fId = emitJsirFnIdent fi src sym st out
                     let emptyA : int array = Array.zeroCreate 1
                     emitJsirCallIds fId emptyA 0 st out
+            elif fk = 5 then
+                emitJsirNumLit ast.[o + 5] st out
             else
                 let objId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
                 let fTok = ast.[o + 2]
                 emitJsirMemberSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
+        elif k = NK_ENUM_CAST then
+            emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
         elif k = NK_RECORD then
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
@@ -1091,7 +1105,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     else
                         let bId = emitJsirExpr bodyN src tok ast ex sym strBuf st out
                         emitJsirReturn bId st out
-                elif pk = NK_PAT_INT || pk = NK_PAT_BOOL || pk = NK_PAT_STR || pk = NK_PAT_OR || (pk = NK_PAT_VAR && ast.[patN * 8 + 4] <> 0) then
+                elif pk = NK_PAT_INT || pk = NK_PAT_BOOL || pk = NK_PAT_STR || pk = NK_PAT_QUAL || pk = NK_PAT_OR || (pk = NK_PAT_VAR && ast.[patN * 8 + 4] <> 0) then
                     let cmpId = emitJsirPatCond patN src tok ast sym strBuf st out 0
                     emitStr out st "  \"jshir.if_statement\"("
                     emitSsa out st cmpId
@@ -1862,6 +1876,15 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
 let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+    // JSIR exact IEEE-754 integer envelope check: reject enums exceeding 53 exact bits (`CCS8012`)
+    let enumCnt = sym.[SYM_ENUM_CNT]
+    let mutable eChk = 0
+    while eChk < enumCnt && eChk < SYM_ENUM_CAP do
+        let eMeta = sym.[SYM_ENUM_BASE + eChk * SYM_ENUM_STRIDE + 6]
+        if enumMetaExactBits eMeta > 53 then
+            st.[ST_ERR_CNT] <- st.[ST_ERR_CNT] + 1
+            Console.ewriteln "CCS8012 [RangeOverflow]: enum exact bit-width exceeds JSIR 53-bit exact integer envelope"
+        eChk <- eChk + 1
     st.[ST_OUT_LEN] <- 0
     st.[ST_SSA] <- 0
     emitStr out st "\"jsir.file\"() <{comments = []}> ({\n"
@@ -2292,7 +2315,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitStr out st " = hw.constant 0 : i32\n"
             w
 
-let emitFpgaFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
+let emitFpgaFile (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) (out: int array) : unit =
     emitStr out st "module {\n"
     let fnCnt = st.[ST_FN_CNT]
     let mutable fi = 0
@@ -2303,6 +2326,19 @@ let emitFpgaFile (src: int array) (tok: int array) (ast: int array) (ex: int arr
             let dn = sym.[fo + 2]
             let pStart = sym.[fo + 3]
             let pCnt = sym.[fo + 4]
+            let retTy = sym.[fo + 5]
+            let retBits =
+                if isEnumTy retTy then
+                    let rei = retTy - TY_ENUM_BASE
+                    if rei >= 0 && rei < sym.[SYM_ENUM_CNT] && rei < SYM_ENUM_CAP then
+                        let eb = enumMetaExactBits sym.[SYM_ENUM_BASE + rei * SYM_ENUM_STRIDE + 6]
+                        if eb > 0 then eb else 32
+                    else 32
+                elif isTagOnlyDuTy sym retTy then
+                    let rdi = retTy - TY_DU_BASE
+                    let rc = sym.[SYM_DU_BASE + rdi * 6 + 3]
+                    if rc > 0 then phgExactBitsRange 0 (rc - 1) else 1
+                else 32
             st.[ST_SSA] <- 0
             emitStr out st "  hw.module @"
             emitSlice out st src sym.[fo] sym.[fo + 1]
@@ -2314,20 +2350,27 @@ let emitFpgaFile (src: int array) (tok: int array) (ast: int array) (ex: int arr
                 if pnt >= 0 && tokEqLit src tok pnt "clk" then
                     emitStr out st "in %clk : !seq.clock, "
                 else
+                    let eb = phgGetExactBits phgNodes (pn + 1)
+                    let pBits = if eb > 0 && eb <= 64 then eb else 32
                     emitStr out st "in %"
                     if pnt >= 0 then emitSlice out st src (tokStart tok pnt) (tokLen tok pnt)
                     else
                         emitStr out st "p"
                         emitInt out st pi
-                    emitStr out st " : i32, "
+                    emitStr out st " : i"
+                    emitInt out st pBits
+                    emitStr out st ", "
                 pi <- pi + 1
-            emitStr out st "out result : i32) {\n"
+            emitStr out st "out result : i"
+            emitInt out st retBits
+            emitStr out st ") {\n"
             emitStr out st "    %w_zero = hw.constant 0 : i32\n"
             let resW = emitFpgaExpr ast.[dn * 8 + 5] src tok ast ex st out
             emitStr out st "    hw.output %w"
             emitInt out st resW
-            emitStr out st " : i32\n"
-            emitStr out st "  }\n"
+            emitStr out st " : i"
+            emitInt out st retBits
+            emitStr out st "\n  }\n"
         fi <- fi + 1
     emitStr out st "}\n"
 
