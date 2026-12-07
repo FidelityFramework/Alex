@@ -3129,49 +3129,255 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             | CK_ARR_ZERO ->
                 let nNode = ex.[argStart]
                 let nIdx = emitToIndex sym out st indent stk.[baseTop] ast.[nNode * 8 + 6]
-                let arrS = freshSsa st
-                emitIndent out st indent
-                emitSsa out st arrS
-                emitStr out st " = memref.alloc("
-                emitSsa out st nIdx
-                emitStr out st ") : "
-                emitMlirType sym out st ty
-                emitStr out st "\n"
-                let c0 = emitConstIdx out st indent 0
-                let c1 = emitConstIdx out st indent 1
-                let zElem =
+                let cno = (nid + 1) * PN_STRIDE
+                let stackK =
+                    if ty = TY_INT_ARR && cno + PN_RMAX < phgNodes.Length &&
+                       phgNodes.[cno + PN_PLC] = PLC_STACK && phgNodes.[cno + PN_RVALID] = 1 &&
+                       phgNodes.[cno + PN_RMIN] = phgNodes.[cno + PN_RMAX] &&
+                       phgNodes.[cno + PN_RMIN] >= 1 && phgNodes.[cno + PN_RMIN] <= 64 then
+                        phgNodes.[cno + PN_RMIN]
+                    else 0
+                if stackK > 0 then
+                    let arrS = emitStackAllocI64Slots out st indent stackK
+                    let kVec = (stackK / 4) * 4
+                    if kVec > 0 then
+                        let zv = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st zv
+                        emitStr out st " = arith.constant dense<0> : vector<4xi64>\n"
+                        if kVec <= 16 then
+                            let mutable ui = 0
+                            while ui < kVec do
+                                let ci = emitConstIdx out st indent ui
+                                emitIndent out st indent
+                                emitStr out st "vector.store "
+                                emitSsa out st zv
+                                emitStr out st ", "
+                                emitSsa out st arrS
+                                emitStr out st "["
+                                emitSsa out st ci
+                                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                                ui <- ui + 4
+                        else
+                            let c0 = emitConstIdx out st indent 0
+                            let c4 = emitConstIdx out st indent 4
+                            let cKv = emitConstIdx out st indent kVec
+                            let iv = freshSsa st
+                            emitIndent out st indent
+                            emitStr out st "scf.for "
+                            emitSsa out st iv
+                            emitStr out st " = "
+                            emitSsa out st c0
+                            emitStr out st " to "
+                            emitSsa out st cKv
+                            emitStr out st " step "
+                            emitSsa out st c4
+                            emitStr out st " {\n"
+                            emitIndent out st (indent + 1)
+                            emitStr out st "vector.store "
+                            emitSsa out st zv
+                            emitStr out st ", "
+                            emitSsa out st arrS
+                            emitStr out st "["
+                            emitSsa out st iv
+                            emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+                    if kVec < stackK then
+                        let zElem = emitZero sym out st indent TY_INT
+                        let mutable ti = kVec
+                        while ti < stackK do
+                            let ci = emitConstIdx out st indent ti
+                            emitIndent out st indent
+                            emitStr out st "memref.store "
+                            emitSsa out st zElem
+                            emitStr out st ", "
+                            emitSsa out st arrS
+                            emitStr out st "["
+                            emitSsa out st ci
+                            emitStr out st "] : memref<?xi64>\n"
+                            ti <- ti + 1
+                    res <- arrS
+                else
+                    let arrS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st arrS
+                    emitStr out st " = memref.alloc("
+                    emitSsa out st nIdx
+                    emitStr out st ") : "
+                    emitMlirType sym out st ty
+                    emitStr out st "\n"
+                    let c0 = emitConstIdx out st indent 0
+                    let c1 = emitConstIdx out st indent 1
                     if ty = TY_OCTET_ARR then
+                        let c16 = emitConstIdx out st indent 16
+                        let n64 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st n64
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st nIdx
+                        emitStr out st " : index to i64\n"
+                        let m16 = emitConstI64 out st indent (-16)
+                        let nv64 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nv64
+                        emitStr out st " = arith.andi "
+                        emitSsa out st n64
+                        emitStr out st ", "
+                        emitSsa out st m16
+                        emitStr out st " : i64\n"
+                        let nVec = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nVec
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st nv64
+                        emitStr out st " : i64 to index\n"
+                        let zv8 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st zv8
+                        emitStr out st " = arith.constant dense<0> : vector<16xi8>\n"
+                        let ivV = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st ivV
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nVec
+                        emitStr out st " step "
+                        emitSsa out st c16
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "vector.store "
+                        emitSsa out st zv8
+                        emitStr out st ", "
+                        emitSsa out st arrS
+                        emitStr out st "["
+                        emitSsa out st ivV
+                        emitStr out st "] : memref<?xi8>, vector<16xi8>\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
                         let z8 = freshSsa st
                         emitIndent out st indent
                         emitSsa out st z8
                         emitStr out st " = arith.constant 0 : i8\n"
-                        z8
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st nVec
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st z8
+                        emitStr out st ", "
+                        emitSsa out st arrS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : memref<?xi8>\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    elif isI64MemRefTy sym ty then
+                        let c4 = emitConstIdx out st indent 4
+                        let n64 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st n64
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st nIdx
+                        emitStr out st " : index to i64\n"
+                        let m4 = emitConstI64 out st indent (-4)
+                        let nv64 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nv64
+                        emitStr out st " = arith.andi "
+                        emitSsa out st n64
+                        emitStr out st ", "
+                        emitSsa out st m4
+                        emitStr out st " : i64\n"
+                        let nVec = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nVec
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st nv64
+                        emitStr out st " : i64 to index\n"
+                        let zv = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st zv
+                        emitStr out st " = arith.constant dense<0> : vector<4xi64>\n"
+                        let ivV = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st ivV
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nVec
+                        emitStr out st " step "
+                        emitSsa out st c4
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "vector.store "
+                        emitSsa out st zv
+                        emitStr out st ", "
+                        emitSsa out st arrS
+                        emitStr out st "["
+                        emitSsa out st ivV
+                        emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                        let zElem = emitZero sym out st indent TY_INT
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st nVec
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st zElem
+                        emitStr out st ", "
+                        emitSsa out st arrS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : memref<?xi64>\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
                     else
-                        emitZero sym out st indent TY_INT
-                let iv = freshSsa st
-                emitIndent out st indent
-                emitStr out st "scf.for "
-                emitSsa out st iv
-                emitStr out st " = "
-                emitSsa out st c0
-                emitStr out st " to "
-                emitSsa out st nIdx
-                emitStr out st " step "
-                emitSsa out st c1
-                emitStr out st " {\n"
-                emitIndent out st (indent + 1)
-                emitStr out st "memref.store "
-                emitSsa out st zElem
-                emitStr out st ", "
-                emitSsa out st arrS
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : "
-                emitMlirType sym out st ty
-                emitStr out st "\n"
-                emitIndent out st indent
-                emitStr out st "}\n"
-                res <- arrS
+                        let zElem = emitZero sym out st indent TY_INT
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st zElem
+                        emitStr out st ", "
+                        emitSsa out st arrS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st ty
+                        emitStr out st "\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    res <- arrS
             | CK_ARR_BLIT ->
                 let srcS = stk.[baseTop]
                 let srcTy = ast.[ex.[argStart] * 8 + 6]
@@ -3182,12 +3388,151 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let cntIdx = emitToIndex sym out st indent stk.[baseTop + 4] ast.[ex.[argStart + 4] * 8 + 6]
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
+                let mutable tailStart = c0
+                if srcTy = TY_OCTET_ARR && dstTy = TY_OCTET_ARR then
+                    let c16 = emitConstIdx out st indent 16
+                    let cnt64 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cnt64
+                    emitStr out st " = arith.index_cast "
+                    emitSsa out st cntIdx
+                    emitStr out st " : index to i64\n"
+                    let m16 = emitConstI64 out st indent (-16)
+                    let cv64 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cv64
+                    emitStr out st " = arith.andi "
+                    emitSsa out st cnt64
+                    emitStr out st ", "
+                    emitSsa out st m16
+                    emitStr out st " : i64\n"
+                    let cntVec = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cntVec
+                    emitStr out st " = arith.index_cast "
+                    emitSsa out st cv64
+                    emitStr out st " : i64 to index\n"
+                    let ivV = freshSsa st
+                    emitIndent out st indent
+                    emitStr out st "scf.for "
+                    emitSsa out st ivV
+                    emitStr out st " = "
+                    emitSsa out st c0
+                    emitStr out st " to "
+                    emitSsa out st cntVec
+                    emitStr out st " step "
+                    emitSsa out st c16
+                    emitStr out st " {\n"
+                    let siV = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st siV
+                    emitStr out st " = arith.addi "
+                    emitSsa out st srcOff
+                    emitStr out st ", "
+                    emitSsa out st ivV
+                    emitStr out st " : index\n"
+                    let diV = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st diV
+                    emitStr out st " = arith.addi "
+                    emitSsa out st dstOff
+                    emitStr out st ", "
+                    emitSsa out st ivV
+                    emitStr out st " : index\n"
+                    let vl = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st vl
+                    emitStr out st " = vector.load "
+                    emitSsa out st srcS
+                    emitStr out st "["
+                    emitSsa out st siV
+                    emitStr out st "] : memref<?xi8>, vector<16xi8>\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "vector.store "
+                    emitSsa out st vl
+                    emitStr out st ", "
+                    emitSsa out st dstS
+                    emitStr out st "["
+                    emitSsa out st diV
+                    emitStr out st "] : memref<?xi8>, vector<16xi8>\n"
+                    emitIndent out st indent
+                    emitStr out st "}\n"
+                    tailStart <- cntVec
+                elif isI64MemRefTy sym srcTy && isI64MemRefTy sym dstTy then
+                    let c4 = emitConstIdx out st indent 4
+                    let cnt64 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cnt64
+                    emitStr out st " = arith.index_cast "
+                    emitSsa out st cntIdx
+                    emitStr out st " : index to i64\n"
+                    let m4 = emitConstI64 out st indent (-4)
+                    let cv64 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cv64
+                    emitStr out st " = arith.andi "
+                    emitSsa out st cnt64
+                    emitStr out st ", "
+                    emitSsa out st m4
+                    emitStr out st " : i64\n"
+                    let cntVec = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st cntVec
+                    emitStr out st " = arith.index_cast "
+                    emitSsa out st cv64
+                    emitStr out st " : i64 to index\n"
+                    let ivV = freshSsa st
+                    emitIndent out st indent
+                    emitStr out st "scf.for "
+                    emitSsa out st ivV
+                    emitStr out st " = "
+                    emitSsa out st c0
+                    emitStr out st " to "
+                    emitSsa out st cntVec
+                    emitStr out st " step "
+                    emitSsa out st c4
+                    emitStr out st " {\n"
+                    let siV = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st siV
+                    emitStr out st " = arith.addi "
+                    emitSsa out st srcOff
+                    emitStr out st ", "
+                    emitSsa out st ivV
+                    emitStr out st " : index\n"
+                    let diV = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st diV
+                    emitStr out st " = arith.addi "
+                    emitSsa out st dstOff
+                    emitStr out st ", "
+                    emitSsa out st ivV
+                    emitStr out st " : index\n"
+                    let vl = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st vl
+                    emitStr out st " = vector.load "
+                    emitSsa out st srcS
+                    emitStr out st "["
+                    emitSsa out st siV
+                    emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "vector.store "
+                    emitSsa out st vl
+                    emitStr out st ", "
+                    emitSsa out st dstS
+                    emitStr out st "["
+                    emitSsa out st diV
+                    emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                    emitIndent out st indent
+                    emitStr out st "}\n"
+                    tailStart <- cntVec
                 let iv = freshSsa st
                 emitIndent out st indent
                 emitStr out st "scf.for "
                 emitSsa out st iv
                 emitStr out st " = "
-                emitSsa out st c0
+                emitSsa out st tailStart
                 emitStr out st " to "
                 emitSsa out st cntIdx
                 emitStr out st " step "
@@ -3884,6 +4229,325 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st idxS
                 emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
                 res <- emitZero sym out st indent TY_UNIT
+            | CK_SIMD_FIND_EQ4 ->
+                // Self-contained pure-SSA 4-wide SIMD scan (`Simd.findEq4 arr startOff cnt needle : int`).
+                // Broadcasts `needle` ONCE outside loop and keeps `(i, found)` in SSA `iter_args` (zero `memref.alloca`!).
+                let arrS = stk.[baseTop]
+                let start64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
+                let cnt64 = emitCoerce sym out st indent stk.[baseTop + 2] ast.[ex.[argStart + 2] * 8 + 6] TY_INT
+                let needle64 = emitCoerce sym out st indent stk.[baseTop + 3] ast.[ex.[argStart + 3] * 8 + 6] TY_INT
+                let startIdx = freshSsa st
+                emitIndent out st indent
+                emitSsa out st startIdx
+                emitStr out st " = arith.index_cast "
+                emitSsa out st start64
+                emitStr out st " : i64 to index\n"
+                let cntIdx = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cntIdx
+                emitStr out st " = arith.index_cast "
+                emitSsa out st cnt64
+                emitStr out st " : i64 to index\n"
+                let splatS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st splatS
+                emitStr out st " = vector.broadcast "
+                emitSsa out st needle64
+                emitStr out st " : i64 to vector<4xi64>\n"
+                let c0Idx = emitConstIdx out st indent 0
+                let c1Idx = emitConstIdx out st indent 1
+                let c4Idx = emitConstIdx out st indent 4
+                let c0I64 = emitConstI64 out st indent 0
+                let neg1I64 = emitConstI64 out st indent (-1)
+                let wRes = freshSsa st
+                let aI = freshSsa st
+                let aF = freshSsa st
+                emitIndent out st indent
+                emitSsa out st wRes
+                emitStr out st ":2 = scf.while ("
+                emitSsa out st aI
+                emitStr out st " = "
+                emitSsa out st c0Idx
+                emitStr out st ", "
+                emitSsa out st aF
+                emitStr out st " = "
+                emitSsa out st neg1I64
+                emitStr out st ") : (index, i64) -> (index, i64) {\n"
+                let i4S = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st i4S
+                emitStr out st " = arith.addi "
+                emitSsa out st aI
+                emitStr out st ", "
+                emitSsa out st c4Idx
+                emitStr out st " : index\n"
+                let inR1 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st inR1
+                emitStr out st " = arith.cmpi sle, "
+                emitSsa out st i4S
+                emitStr out st ", "
+                emitSsa out st cntIdx
+                emitStr out st " : index\n"
+                let nf1 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nf1
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st aF
+                emitStr out st ", "
+                emitSsa out st c0I64
+                emitStr out st " : i64\n"
+                let go1 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st go1
+                emitStr out st " = arith.andi "
+                emitSsa out st inR1
+                emitStr out st ", "
+                emitSsa out st nf1
+                emitStr out st " : i1\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.condition("
+                emitSsa out st go1
+                emitStr out st ") "
+                emitSsa out st aI
+                emitStr out st ", "
+                emitSsa out st aF
+                emitStr out st " : index, i64\n"
+                emitIndent out st indent
+                emitStr out st "} do {\n"
+                let bI = freshSsa st
+                let bF = freshSsa st
+                emitIndent out st indent
+                emitStr out st "^bb0("
+                emitSsa out st bI
+                emitStr out st ": index, "
+                emitSsa out st bF
+                emitStr out st ": i64):\n"
+                let off1 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st off1
+                emitStr out st " = arith.addi "
+                emitSsa out st startIdx
+                emitStr out st ", "
+                emitSsa out st bI
+                emitStr out st " : index\n"
+                let vecS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st vecS
+                emitStr out st " = vector.load "
+                emitSsa out st arrS
+                emitStr out st "["
+                emitSsa out st off1
+                emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
+                let cmpS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st cmpS
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st vecS
+                emitStr out st ", "
+                emitSsa out st splatS
+                emitStr out st " : vector<4xi64>\n"
+                let mvecS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st mvecS
+                emitStr out st " = vector.bitcast "
+                emitSsa out st cmpS
+                emitStr out st " : vector<4xi1> to vector<1xi4>\n"
+                let m4S = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st m4S
+                emitStr out st " = vector.extract "
+                emitSsa out st mvecS
+                emitStr out st "[0] : i4 from vector<1xi4>\n"
+                let m64S = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st m64S
+                emitStr out st " = arith.extui "
+                emitSsa out st m4S
+                emitStr out st " : i4 to i64\n"
+                let hit1 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st hit1
+                emitStr out st " = arith.cmpi ne, "
+                emitSsa out st m64S
+                emitStr out st ", "
+                emitSsa out st c0I64
+                emitStr out st " : i64\n"
+                let nextF = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nextF
+                emitStr out st " = scf.if "
+                emitSsa out st hit1
+                emitStr out st " -> (i64) {\n"
+                let laneS = freshSsa st
+                emitIndent out st (indent + 2)
+                emitSsa out st laneS
+                emitStr out st " = \"llvm.intr.cttz\"("
+                emitSsa out st m64S
+                emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+                let bI64 = freshSsa st
+                emitIndent out st (indent + 2)
+                emitSsa out st bI64
+                emitStr out st " = arith.index_cast "
+                emitSsa out st bI
+                emitStr out st " : index to i64\n"
+                let fIdx = freshSsa st
+                emitIndent out st (indent + 2)
+                emitSsa out st fIdx
+                emitStr out st " = arith.addi "
+                emitSsa out st bI64
+                emitStr out st ", "
+                emitSsa out st laneS
+                emitStr out st " : i64\n"
+                emitIndent out st (indent + 2)
+                emitStr out st "scf.yield "
+                emitSsa out st fIdx
+                emitStr out st " : i64\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "} else {\n"
+                emitIndent out st (indent + 2)
+                emitStr out st "scf.yield "
+                emitSsa out st bF
+                emitStr out st " : i64\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "}\n"
+                let nextI = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nextI
+                emitStr out st " = arith.addi "
+                emitSsa out st bI
+                emitStr out st ", "
+                emitSsa out st c4Idx
+                emitStr out st " : index\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st nextI
+                emitStr out st ", "
+                emitSsa out st nextF
+                emitStr out st " : index, i64\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                // Pure-SSA scalar tail (0..3 remaining elements)
+                let tRes = freshSsa st
+                let taI = freshSsa st
+                let taF = freshSsa st
+                emitIndent out st indent
+                emitSsa out st tRes
+                emitStr out st ":2 = scf.while ("
+                emitSsa out st taI
+                emitStr out st " = "
+                emitSsa out st wRes
+                emitStr out st "#0, "
+                emitSsa out st taF
+                emitStr out st " = "
+                emitSsa out st wRes
+                emitStr out st "#1) : (index, i64) -> (index, i64) {\n"
+                let inR2 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st inR2
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st taI
+                emitStr out st ", "
+                emitSsa out st cntIdx
+                emitStr out st " : index\n"
+                let nf2 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nf2
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st taF
+                emitStr out st ", "
+                emitSsa out st c0I64
+                emitStr out st " : i64\n"
+                let go2 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st go2
+                emitStr out st " = arith.andi "
+                emitSsa out st inR2
+                emitStr out st ", "
+                emitSsa out st nf2
+                emitStr out st " : i1\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.condition("
+                emitSsa out st go2
+                emitStr out st ") "
+                emitSsa out st taI
+                emitStr out st ", "
+                emitSsa out st taF
+                emitStr out st " : index, i64\n"
+                emitIndent out st indent
+                emitStr out st "} do {\n"
+                let tbI = freshSsa st
+                let tbF = freshSsa st
+                emitIndent out st indent
+                emitStr out st "^bb0("
+                emitSsa out st tbI
+                emitStr out st ": index, "
+                emitSsa out st tbF
+                emitStr out st ": i64):\n"
+                let off2 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st off2
+                emitStr out st " = arith.addi "
+                emitSsa out st startIdx
+                emitStr out st ", "
+                emitSsa out st tbI
+                emitStr out st " : index\n"
+                let elS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st elS
+                emitStr out st " = memref.load "
+                emitSsa out st arrS
+                emitStr out st "["
+                emitSsa out st off2
+                emitStr out st "] : memref<?xi64>\n"
+                let eq2 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st eq2
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st elS
+                emitStr out st ", "
+                emitSsa out st needle64
+                emitStr out st " : i64\n"
+                let tbI64 = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st tbI64
+                emitStr out st " = arith.index_cast "
+                emitSsa out st tbI
+                emitStr out st " : index to i64\n"
+                let nextTF = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nextTF
+                emitStr out st " = arith.select "
+                emitSsa out st eq2
+                emitStr out st ", "
+                emitSsa out st tbI64
+                emitStr out st ", "
+                emitSsa out st tbF
+                emitStr out st " : i64\n"
+                let nextTI = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nextTI
+                emitStr out st " = arith.addi "
+                emitSsa out st tbI
+                emitStr out st ", "
+                emitSsa out st c1Idx
+                emitStr out st " : index\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st nextTI
+                emitStr out st ", "
+                emitSsa out st nextTF
+                emitStr out st " : index, i64\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.addi "
+                emitSsa out st tRes
+                emitStr out st "#1, "
+                emitSsa out st c0I64
+                emitStr out st " : i64\n"
             | _ ->
                 res <- emitZero sym out st indent ty
             st.[ST_STK_TOP] <- baseTop
