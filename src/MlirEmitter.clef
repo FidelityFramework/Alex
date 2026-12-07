@@ -977,67 +977,68 @@ let pow2Shift (v: int) : int =
 
 let rec evalConstIntExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : int =
     let o = nid * 8
-    let k = ast.[o]
-    if k = NK_INT then
+    match ast.[o] with
+    | NK_INT ->
         parseIntVal src tok ast.[o + 1]
-    elif k = NK_VAR then
+    | NK_VAR ->
         let ti = ast.[o + 1]
         let ci = findConst src sym st (tokStart tok ti) (tokLen tok ti)
         sym.[SYM_CONST_BASE + ci * 4 + 2]
-    elif k = NK_UNARY then
+    | NK_UNARY ->
         let op = ast.[o + 1]
         let sv = evalConstIntExpr ast.[o + 2] src tok ast sym st
         if op = TK_MINUS then 0 - sv else ~~~sv
-    else
+    | _ ->
         let op = ast.[o + 1]
         let lv = evalConstIntExpr ast.[o + 2] src tok ast sym st
         let rv = evalConstIntExpr ast.[o + 3] src tok ast sym st
-        if op = TK_PLUS then lv + rv
-        elif op = TK_MINUS then lv - rv
-        elif op = TK_STAR then lv * rv
-        elif op = TK_BAND then lv &&& rv
-        elif op = TK_BOR then lv ||| rv
-        elif op = TK_BXOR then lv ^^^ rv
-        elif op = TK_SHL then
-            if rv >= 0 && rv <= 62 then lv <<< rv else 0
-        else
-            if rv >= 0 && rv <= 62 then lv >>> rv else 0
+        match op with
+        | TK_PLUS -> lv + rv
+        | TK_MINUS -> lv - rv
+        | TK_STAR -> lv * rv
+        | TK_BAND -> lv &&& rv
+        | TK_BOR -> lv ||| rv
+        | TK_BXOR -> lv ^^^ rv
+        | TK_SHL -> if rv >= 0 && rv <= 62 then lv <<< rv else 0
+        | _ -> if rv >= 0 && rv <= 62 then lv >>> rv else 0
 
 let rec isConstIntExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (sym: int array) (st: int array) : bool =
     if nid < 0 then false
     else
         let o = nid * 8
-        let k = ast.[o]
         let ty = ast.[o + 6]
         if ty <> TY_INT then false
-        elif k = NK_INT then true
-        elif k = NK_VAR then
-            let ti = ast.[o + 1]
-            let ns = tokStart tok ti
-            let nl = tokLen tok ti
-            if findLocal src sym st ns nl >= 0 then false
-            else
-                let vk = ast.[o + 4]
-                if vk = 3 || vk = 4 || vk = 5 then false
+        else
+            match ast.[o] with
+            | NK_INT -> true
+            | NK_VAR ->
+                let ti = ast.[o + 1]
+                let ns = tokStart tok ti
+                let nl = tokLen tok ti
+                if findLocal src sym st ns nl >= 0 then false
                 else
-                    let ci = findConst src sym st ns nl
-                    ci >= 0 && sym.[SYM_CONST_BASE + ci * 4 + 3] = TY_INT
-        elif k = NK_UNARY then
-            let op = ast.[o + 1]
-            (op = TK_MINUS || op = TK_BNOT) && isConstIntExpr ast.[o + 2] src tok ast sym st
-        elif k = NK_BINOP then
-            let op = ast.[o + 1]
-            let lhsN = ast.[o + 2]
-            let rhsN = ast.[o + 3]
-            if (op = TK_PLUS || op = TK_MINUS || op = TK_STAR || op = TK_BAND || op = TK_BOR || op = TK_BXOR) then
-                isConstIntExpr lhsN src tok ast sym st && isConstIntExpr rhsN src tok ast sym st
-            elif op = TK_SHL || op = TK_SHR then
-                if isConstIntExpr lhsN src tok ast sym st && isConstIntExpr rhsN src tok ast sym st then
-                    let rv = evalConstIntExpr rhsN src tok ast sym st
-                    rv >= 0 && rv <= 62
-                else false
-            else false
-        else false
+                    match ast.[o + 4] with
+                    | 3 | 4 | 5 -> false
+                    | _ ->
+                        let ci = findConst src sym st ns nl
+                        ci >= 0 && sym.[SYM_CONST_BASE + ci * 4 + 3] = TY_INT
+            | NK_UNARY ->
+                let op = ast.[o + 1]
+                (op = TK_MINUS || op = TK_BNOT) && isConstIntExpr ast.[o + 2] src tok ast sym st
+            | NK_BINOP ->
+                let op = ast.[o + 1]
+                let lhsN = ast.[o + 2]
+                let rhsN = ast.[o + 3]
+                match op with
+                | TK_PLUS | TK_MINUS | TK_STAR | TK_BAND | TK_BOR | TK_BXOR ->
+                    isConstIntExpr lhsN src tok ast sym st && isConstIntExpr rhsN src tok ast sym st
+                | TK_SHL | TK_SHR ->
+                    if isConstIntExpr lhsN src tok ast sym st && isConstIntExpr rhsN src tok ast sym st then
+                        let rv = evalConstIntExpr rhsN src tok ast sym st
+                        rv >= 0 && rv <= 62
+                    else false
+                | _ -> false
+            | _ -> false
 
 // Live Clef proof guards for guarded power-of-2 `/` & `%` strength reduction (zero runtime MLIR ops).
 prove pow2_div_nonneg_exact =
@@ -1053,58 +1054,62 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: int array) (ast: int a
     if nid < 0 || depth > 12 then false
     else
         let o = nid * 8
-        let k = ast.[o]
         let ty = ast.[o + 6]
         if ty <> TY_INT then false
         elif isConstIntExpr nid src tok ast sym st then
             evalConstIntExpr nid src tok ast sym st >= 0
-        elif k = NK_LENGTH then true
-        elif k = NK_INDEX then
-            let arrN = ast.[o + 1]
-            arrN >= 0 && (ast.[arrN * 8 + 6] = TY_STR || ast.[arrN * 8 + 6] = TY_OCTET_ARR)
-        elif k = NK_VAR then
-            let ti = ast.[o + 1]
-            let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
-            if li >= 0 then
-                let slotInfo = sym.[SYM_LOC_BASE + li * 6 + 3]
-                let isMut = (slotInfo >>> 28) &&& 1
-                let isNn = (slotInfo >>> 29) &&& 1
-                isMut = 0 && isNn <> 0
-            else false
-        elif k = NK_CALL then
-            let ck = ast.[o + 4]
-            if ck = CK_ARR_LEN || ck = CK_STR_LEN || ck = CK_BITS_POPCOUNT || ck = CK_BITS_CTZ || ck = CK_ABS then true
-            elif ck = CK_CAST_INT && ast.[o + 3] = 1 then
-                let a0 = ex.[ast.[o + 2]]
-                a0 >= 0 && (ast.[a0 * 8 + 6] = TY_CHAR || isNonNegIntExpr a0 src tok ast ex sym st (depth + 1))
-            else false
-        elif k = NK_BINOP then
-            let op = ast.[o + 1]
-            let lN = ast.[o + 2]
-            let rN = ast.[o + 3]
-            if op = TK_BAND then
-                (isConstIntExpr lN src tok ast sym st && evalConstIntExpr lN src tok ast sym st >= 0)
-                || (isConstIntExpr rN src tok ast sym st && evalConstIntExpr rN src tok ast sym st >= 0)
-            elif op = TK_BOR || op = TK_BXOR then
-                isNonNegIntExpr lN src tok ast ex sym st (depth + 1) && isNonNegIntExpr rN src tok ast ex sym st (depth + 1)
-            elif op = TK_SHR then
-                isNonNegIntExpr lN src tok ast ex sym st (depth + 1) && isConstIntExpr rN src tok ast sym st && evalConstIntExpr rN src tok ast sym st >= 0 && evalConstIntExpr rN src tok ast sym st <= 62
-            else false
-        else false
+        else
+            match ast.[o] with
+            | NK_LENGTH -> true
+            | NK_INDEX ->
+                let arrN = ast.[o + 1]
+                arrN >= 0 && (ast.[arrN * 8 + 6] = TY_STR || ast.[arrN * 8 + 6] = TY_OCTET_ARR)
+            | NK_VAR ->
+                let ti = ast.[o + 1]
+                let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+                if li >= 0 then
+                    let slotInfo = sym.[SYM_LOC_BASE + li * 6 + 3]
+                    let isMut = (slotInfo >>> 28) &&& 1
+                    let isNn = (slotInfo >>> 29) &&& 1
+                    isMut = 0 && isNn <> 0
+                else false
+            | NK_CALL ->
+                match ast.[o + 4] with
+                | CK_ARR_LEN | CK_STR_LEN | CK_BITS_POPCOUNT | CK_BITS_CTZ | CK_ABS -> true
+                | CK_CAST_INT ->
+                    if ast.[o + 3] = 1 then
+                        let a0 = ex.[ast.[o + 2]]
+                        a0 >= 0 && (ast.[a0 * 8 + 6] = TY_CHAR || isNonNegIntExpr a0 src tok ast ex sym st (depth + 1))
+                    else false
+                | _ -> false
+            | NK_BINOP ->
+                let lN = ast.[o + 2]
+                let rN = ast.[o + 3]
+                match ast.[o + 1] with
+                | TK_BAND ->
+                    (isConstIntExpr lN src tok ast sym st && evalConstIntExpr lN src tok ast sym st >= 0)
+                    || (isConstIntExpr rN src tok ast sym st && evalConstIntExpr rN src tok ast sym st >= 0)
+                | TK_BOR | TK_BXOR ->
+                    isNonNegIntExpr lN src tok ast ex sym st (depth + 1) && isNonNegIntExpr rN src tok ast ex sym st (depth + 1)
+                | TK_SHR ->
+                    isNonNegIntExpr lN src tok ast ex sym st (depth + 1) && isConstIntExpr rN src tok ast sym st && evalConstIntExpr rN src tok ast sym st >= 0 && evalConstIntExpr rN src tok ast sym st <= 62
+                | _ -> false
+            | _ -> false
 
 let rec leafBodyCost (nid: int) (ast: int array) (budget: int) : int =
     if nid < 0 || budget <= 0 then -1
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT || k = NK_BOOL || k = NK_UNIT then 1
-        elif k = NK_VAR then
-            let vk = ast.[o + 4]
-            if vk = 3 || vk = 4 || vk = 5 then -1 else 1
-        elif k = NK_UNARY then
+        match ast.[o] with
+        | NK_INT | NK_BOOL | NK_UNIT -> 1
+        | NK_VAR ->
+            match ast.[o + 4] with
+            | 3 | 4 | 5 -> -1
+            | _ -> 1
+        | NK_UNARY ->
             let c = leafBodyCost ast.[o + 2] ast (budget - 1)
             if c < 0 then -1 else 1 + c
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let lhsN = ast.[o + 2]
             let rhsN = ast.[o + 3]
             if ast.[lhsN * 8 + 6] = TY_STR then -1
@@ -1114,13 +1119,13 @@ let rec leafBodyCost (nid: int) (ast: int array) (budget: int) : int =
                 else
                     let c2 = leafBodyCost rhsN ast (budget - 1 - c1)
                     if c2 < 0 then -1 else 1 + c1 + c2
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             let c1 = leafBodyCost ast.[o + 1] ast (budget - 1)
             if c1 < 0 then -1
             else
                 let c2 = leafBodyCost ast.[o + 2] ast (budget - 1 - c1)
                 if c2 < 0 then -1 else 1 + c1 + c2
-        elif k = NK_IF then
+        | NK_IF ->
             let elseN = ast.[o + 3]
             if elseN < 0 then -1
             else
@@ -1132,7 +1137,7 @@ let rec leafBodyCost (nid: int) (ast: int array) (budget: int) : int =
                     else
                         let c3 = leafBodyCost elseN ast (budget - 1 - c1 - c2)
                         if c3 < 0 then -1 else 1 + c1 + c2 + c3
-        else -1
+        | _ -> -1
 
 let isInlineableLeaf (fi: int) (argCnt: int) (ast: int array) (sym: int array) (st: int array) : bool =
     if fi = st.[ST_CUR_FN] then false
@@ -5731,46 +5736,45 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
     if nid < 0 || nid >= st.[ST_AST_CNT] || depth > 32 then ()
     else
         let o = nid * 8
-        let k = ast.[o]
         let ty = ast.[o + 6]
         let w = if inLoop then 2 else 1
-        if k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
-            // Erased contract clauses emit zero runtime MLIR ops — never hoist their constants!
-            ()
-        elif k = NK_INT then
+        match ast.[o] with
+        | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES | NK_PROVE_LET -> ()
+        | NK_INT ->
             if ty = TY_INT then
                 let b = ccI64Bucket (parseIntVal src tok ast.[o + 1])
                 if b >= 0 then counts.[b] <- counts.[b] + w
-        elif k = NK_BOOL then
+        | NK_BOOL ->
             let idx = if ast.[o + 1] <> 0 then CC_SLOT_BOOL_T else CC_SLOT_BOOL_F
             counts.[idx] <- counts.[idx] + w
-        elif k = NK_UNIT then
+        | NK_UNIT ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
-        elif k = NK_VAR then
+        | NK_VAR ->
             if ast.[o + 4] = 1 && ty = TY_INT && isConstIntExpr nid src tok ast sym st then
                 let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
                 if b >= 0 then counts.[b] <- counts.[b] + w
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             let op = ast.[o + 1]
             let subN = ast.[o + 2]
             if (op = TK_MINUS || op = TK_BNOT) && isConstIntExpr nid src tok ast sym st then
                 let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
                 if b >= 0 then counts.[b] <- counts.[b] + w
             else
-                if op = TK_NOT then
+                match op with
+                | TK_NOT ->
                     if subN >= 0 && ast.[subN * 8] = NK_BOOL then
                         let idx = if ast.[subN * 8 + 1] = 0 then CC_SLOT_BOOL_T else CC_SLOT_BOOL_F
                         counts.[idx] <- counts.[idx] + w
                     else
                         counts.[CC_SLOT_BOOL_T] <- counts.[CC_SLOT_BOOL_T] + w
                         scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
-                elif op = TK_BNOT then
+                | TK_BNOT ->
                     counts.[0] <- counts.[0] + w
                     scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
-                else
+                | _ ->
                     counts.[1] <- counts.[1] + w
                     scanFnConsts subN inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lN = ast.[o + 2]
             let rN = ast.[o + 3]
@@ -5794,7 +5798,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
             else
                 scanFnConsts lN inLoop src tok ast ex sym st counts (depth + 1)
                 scanFnConsts rN inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
             let idxN = ast.[o + 2]
             if isConstIntExpr idxN src tok ast sym st then
@@ -5802,7 +5806,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                 if cv >= 0 && cv <= 7 then counts.[CC_IDX_BASE + cv] <- counts.[CC_IDX_BASE + cv] + w
             else
                 scanFnConsts idxN inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
             let idxN = ast.[o + 2]
@@ -5812,16 +5816,16 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
             else
                 scanFnConsts idxN inLoop src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             let fi = ast.[o + 4]
             if fi >= 0 && fi <= 7 then counts.[CC_IDX_BASE + fi] <- counts.[CC_IDX_BASE + fi] + w
             scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             let fk = ast.[o + 4]
             if fk = 5 then
                 let b = ccI64Bucket ast.[o + 5]
@@ -5830,14 +5834,14 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                 let fIdx = ast.[o + 5]
                 if fIdx >= 0 && fIdx <= 7 then counts.[CC_IDX_BASE + fIdx] <- counts.[CC_IDX_BASE + fIdx] + w
                 scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_LET then
+        | NK_LET ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             if ast.[o + 2] <> 0 && isMemRefTy sym ast.[o + 5] then
                 counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
             scanFnConsts ast.[o + 4] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             let arity = ast.[o + 2]
             let mutable ti = 0
@@ -5845,29 +5849,29 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                 counts.[CC_IDX_BASE + ti] <- counts.[CC_IDX_BASE + ti] + w
                 ti <- ti + 1
             scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let s = ast.[o + 1]
             let cnt = ast.[o + 2]
             let mutable i = 0
             while i < cnt do
                 scanFnConsts ex.[s + i] inLoop src tok ast ex sym st counts (depth + 1)
                 i <- i + 1
-        elif k = NK_IF then
+        | NK_IF ->
             scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
             if ast.[o + 3] >= 0 then scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
             else counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             scanFnConsts ast.[o + 1] true src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 2] true src tok ast ex sym st counts (depth + 1)
-        elif k = NK_FOR then
+        | NK_FOR ->
             counts.[2] <- counts.[2] + 2
             counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
             scanFnConsts ast.[o + 2] inLoop src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 3] inLoop src tok ast ex sym st counts (depth + 1)
             scanFnConsts ast.[o + 5] true src tok ast ex sym st counts (depth + 1)
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             scanFnConsts ast.[o + 1] inLoop src tok ast ex sym st counts (depth + 1)
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
@@ -5880,30 +5884,37 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                     scanFnConsts ast.[armN * 8 + 2] inLoop src tok ast ex sym st counts (depth + 1)
                 scanFnConsts ast.[armN * 8 + 3] inLoop src tok ast ex sym st counts (depth + 1)
                 ai <- ai + 1
-        elif k = NK_CALL then
-            let ck = ast.[o + 4]
-            if ck = CK_ARR_ZERO || ck = CK_ARR_BLIT || ck = CK_ARR_CREATE || ck = CK_STR_TOBYTES || ck = CK_STR_FROMBYTES then
+        | NK_CALL ->
+            match ast.[o + 4] with
+            | CK_ARR_ZERO ->
                 counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
                 counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
-                if ck = CK_ARR_ZERO then counts.[1] <- counts.[1] + w
-                if ck = CK_ARR_BLIT then counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
-            elif ck = CK_ARR_LEN || ck = CK_STR_LEN then
+                counts.[1] <- counts.[1] + w
+            | CK_ARR_BLIT ->
                 counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
-            elif ck = CK_CON_WRITELN || ck = CK_CON_EWRITELN || ck = CK_CON_WRITE then
+                counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
+                counts.[CC_SLOT_I32_0] <- counts.[CC_SLOT_I32_0] + w
+            | CK_ARR_CREATE | CK_STR_TOBYTES | CK_STR_FROMBYTES ->
                 counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
-                if ck <> CK_CON_WRITE then counts.[2] <- counts.[2] + w
-            elif ck = CK_CTOR_SOME || ck = CK_CTOR_OK || ck = CK_CTOR_ERR || ck = CK_CTOR_DU then
+                counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
+            | CK_ARR_LEN | CK_STR_LEN | CK_CON_WRITE ->
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+            | CK_CON_WRITELN | CK_CON_EWRITELN ->
+                counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
+                counts.[2] <- counts.[2] + w
+            | CK_CTOR_SOME | CK_CTOR_OK | CK_CTOR_ERR | CK_CTOR_DU ->
                 counts.[CC_IDX_BASE] <- counts.[CC_IDX_BASE] + w
                 counts.[CC_IDX_BASE + 1] <- counts.[CC_IDX_BASE + 1] + w
                 counts.[1] <- counts.[1] + w
                 counts.[2] <- counts.[2] + w
+            | _ -> ()
             let aStart = ast.[o + 2]
             let aCnt = ast.[o + 3]
             let mutable i = 0
             while i < aCnt do
                 scanFnConsts ex.[aStart + i] inLoop src tok ast ex sym st counts (depth + 1)
                 i <- i + 1
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -5922,7 +5933,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                 let vExpr = ex.[fStart + i * 2 + 1]
                 scanFnConsts vExpr inLoop src tok ast ex sym st counts (depth + 1)
                 i <- i + 1
-        elif k = NK_TUPLE || k = NK_ARR_LIT then
+        | NK_TUPLE | NK_ARR_LIT ->
             let s = ast.[o + 1]
             let cnt = ast.[o + 2]
             if cnt >= 0 && cnt <= 7 then counts.[CC_IDX_BASE + cnt] <- counts.[CC_IDX_BASE + cnt] + w
@@ -5931,6 +5942,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: int array)
                 if i <= 7 then counts.[CC_IDX_BASE + i] <- counts.[CC_IDX_BASE + i] + w
                 scanFnConsts ex.[s + i] inLoop src tok ast ex sym st counts (depth + 1)
                 i <- i + 1
+        | _ -> ()
 
 let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
     st.[ST_C0_I64] <- 0

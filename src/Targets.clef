@@ -388,22 +388,22 @@ let rec emitJsirPatCond (patN: int) (src: int array) (tok: int array) (ast: int 
     if patN < 0 || depth >= 64 then emitJsirBoolLit false st out
     else
         let po = patN * 8
-        let pk = ast.[po]
-        if pk = NK_PAT_INT then
+        match ast.[po] with
+        | NK_PAT_INT ->
             let sRead = emitJsirIdent "__s" st out
             let pv = parseIntVal src tok ast.[po + 1]
             let nVal = if ast.[po + 2] <> 0 then -pv else pv
             let litId = emitJsirNumLit nVal st out
             emitJsirBin "===" sRead litId st out
-        elif pk = NK_PAT_BOOL then
+        | NK_PAT_BOOL ->
             let sRead = emitJsirIdent "__s" st out
             let litId = emitJsirBoolLit (ast.[po + 1] <> 0) st out
             emitJsirBin "===" sRead litId st out
-        elif pk = NK_PAT_STR then
+        | NK_PAT_STR ->
             let sRead = emitJsirIdent "__s" st out
             let litId = emitJsirStrLitSid ast.[po + 7] sym strBuf st out
             emitJsirBin "===" sRead litId st out
-        elif pk = NK_PAT_VAR then
+        | NK_PAT_VAR ->
             let ck = ast.[po + 4]
             if ck = 3 then
                 let sRead = emitJsirIdent "__s" st out
@@ -422,11 +422,11 @@ let rec emitJsirPatCond (patN: int) (src: int array) (tok: int array) (ast: int 
                     emitJsirBin "===" stg tLit st out
             else
                 emitJsirBoolLit true st out
-        elif pk = NK_PAT_QUAL then
+        | NK_PAT_QUAL ->
             let sRead = emitJsirIdent "__s" st out
             let litId = emitJsirNumLit ast.[po + 5] st out
             emitJsirBin "===" sRead litId st out
-        elif pk = NK_PAT_OR then
+        | NK_PAT_OR ->
             let lhsId = emitJsirPatCond ast.[po + 1] src tok ast sym strBuf st out (depth + 1)
             let logId = emitJsirSsaDef st out
             emitStr out st "\"jshir.logical_expression\"("
@@ -438,7 +438,7 @@ let rec emitJsirPatCond (patN: int) (src: int array) (tok: int array) (ast: int 
             emitStr out st ") : (!jsir.any) -> ()\n"
             emitStr out st "  }) : (!jsir.any) -> !jsir.any\n"
             logId
-        else
+        | _ ->
             emitJsirBoolLit true st out
 
 let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : int =
@@ -2255,8 +2255,8 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
         w
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT then
+        match ast.[o] with
+        | NK_INT ->
             let w = freshSsa st
             emitStr out st "    %w"
             emitInt out st w
@@ -2264,7 +2264,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitInt out st (parseIntVal src tok ast.[o + 1])
             emitStr out st " : i32\n"
             w
-        elif k = NK_VAR then
+        | NK_VAR ->
             let ti = ast.[o + 1]
             let w = freshSsa st
             emitStr out st "    %w"
@@ -2273,27 +2273,30 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitSlice out st src (tokStart tok ti) (tokLen tok ti)
             emitStr out st ", %w_zero : i32\n"
             w
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let lv = emitFpgaExpr ast.[o + 2] src tok ast ex st out
             let rv = emitFpgaExpr ast.[o + 3] src tok ast ex st out
             let op = ast.[o + 1]
             let w = freshSsa st
             emitStr out st "    %w"
             emitInt out st w
-            if op = TK_MINUS then emitStr out st " = comb.sub %w"
-            elif op = TK_BAND then emitStr out st " = comb.and %w"
-            elif op = TK_BOR then emitStr out st " = comb.or %w"
-            elif op = TK_BXOR then emitStr out st " = comb.xor %w"
-            elif op = TK_EQ then emitStr out st " = comb.icmp eq %w"
-            elif op = TK_LT then emitStr out st " = comb.icmp slt %w"
-            elif op = TK_GT then emitStr out st " = comb.icmp sgt %w"
-            else emitStr out st " = comb.add %w"
+            let opStr =
+                match op with
+                | TK_MINUS -> " = comb.sub %w"
+                | TK_BAND -> " = comb.and %w"
+                | TK_BOR -> " = comb.or %w"
+                | TK_BXOR -> " = comb.xor %w"
+                | TK_EQ -> " = comb.icmp eq %w"
+                | TK_LT -> " = comb.icmp slt %w"
+                | TK_GT -> " = comb.icmp sgt %w"
+                | _ -> " = comb.add %w"
+            emitStr out st opStr
             emitInt out st lv
             emitStr out st ", %w"
             emitInt out st rv
             emitStr out st " : i32\n"
             w
-        elif k = NK_IF then
+        | NK_IF ->
             let cv = emitFpgaExpr ast.[o + 1] src tok ast ex st out
             let tv = emitFpgaExpr ast.[o + 2] src tok ast ex st out
             let ev = emitFpgaExpr ast.[o + 3] src tok ast ex st out
@@ -2308,7 +2311,7 @@ let rec emitFpgaExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitInt out st ev
             emitStr out st " : i32\n"
             w
-        else
+        | _ ->
             let w = freshSsa st
             emitStr out st "    %w"
             emitInt out st w
