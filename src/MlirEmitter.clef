@@ -478,12 +478,12 @@ let emitStrGlobalRef (sid: int) (indent: int) (sym: int array) (st: int array) (
 
 let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (phgNodes: int array) (out: int array) : int =
     let o = pid * 8
-    let k = ast.[o]
-    if k = NK_PAT_WILD then
+    match ast.[o] with
+    | NK_PAT_WILD ->
         emitConstBool out st indent true
-    elif k = NK_PAT_VAR then
-        let ck = ast.[o + 4]
-        if ck = 1 || ck = 2 then
+    | NK_PAT_VAR ->
+        match ast.[o + 4] with
+        | 1 | 2 ->
             let wantTag = ast.[o + 5]
             let tagS =
                 if isTagOnlyDuTy sym scrutTy then scrutS
@@ -498,7 +498,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitSsa out st wt
             emitStr out st " : i64\n"
             cmp
-        elif ck = 3 then
+        | 3 ->
             let v = ast.[o + 5]
             if scrutTy = TY_BOOL then
                 let c = emitConstBool out st indent (v <> 0)
@@ -535,9 +535,9 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 emitMlirType sym out st scrutTy
                 emitStr out st "\n"
                 cmp
-        else
+        | _ ->
             emitConstBool out st indent true
-    elif k = NK_PAT_INT then
+    | NK_PAT_INT ->
         let rawV = parseIntVal src tok ast.[o + 1]
         let v = if ast.[o + 2] <> 0 then -rawV else rawV
         let c =
@@ -563,7 +563,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         emitMlirType sym out st scrutTy
         emitStr out st "\n"
         cmp
-    elif k = NK_PAT_QUAL then
+    | NK_PAT_QUAL ->
         let v = ast.[o + 5]
         let c = emitConstI64 out st indent v
         let cmp = freshSsa st
@@ -575,7 +575,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         emitSsa out st c
         emitStr out st " : i64\n"
         cmp
-    elif k = NK_PAT_BOOL then
+    | NK_PAT_BOOL ->
         let c = emitConstBool out st indent (ast.[o + 1] <> 0)
         let cmp = freshSsa st
         emitIndent out st indent
@@ -586,7 +586,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         emitSsa out st c
         emitStr out st " : i1\n"
         cmp
-    elif k = NK_PAT_STR then
+    | NK_PAT_STR ->
         let sid = ast.[o + 7]
         let litS = emitStrGlobalRef sid indent sym st out
         let cmp = freshSsa st
@@ -598,7 +598,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         emitSsa out st litS
         emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> i1\n"
         cmp
-    elif k = NK_PAT_TUP then
+    | NK_PAT_TUP ->
         let pStart = ast.[o + 1]
         let pCnt = ast.[o + 2]
         let toff = SYM_TUP_BASE + (scrutTy - TY_TUP_BASE) * 8
@@ -623,7 +623,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             acc <- nxt
             i <- i + 1
         acc
-    elif k = NK_PAT_CTOR then
+    | NK_PAT_CTOR ->
         let sStart = ast.[o + 2]
         let sCnt = ast.[o + 3]
         let wantTag = ast.[o + 5]
@@ -689,7 +689,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitIndent out st indent
             emitStr out st "}\n"
             res
-    elif k = NK_PAT_OR then
+    | NK_PAT_OR ->
         let dp = phgGetDispatchPlan phgNodes (pid + 1)
         let pSlot = phgGetPlanSlot phgNodes (pid + 1)
         if dp = DP_BITMASK_O1 && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
@@ -869,7 +869,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitIndent out st indent
             emitStr out st "}\n"
             res
-    else
+    | _ ->
         let s = freshSsa st
         emitIndent out st indent
         emitSsa out st s
@@ -1171,42 +1171,40 @@ let rec isPureTotalBoolExpr (nid: int) (ast: int array) (depth: int) : bool =
     if nid < 0 || depth > 12 then false
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_BOOL || k = NK_INT || k = NK_UNIT then true
-        elif k = NK_VAR then
+        match ast.[o] with
+        | NK_BOOL | NK_INT | NK_UNIT -> true
+        | NK_VAR ->
             let vk = ast.[o + 4]
             vk <> 4 && vk <> 5 && vk <> 6
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             isPureTotalBoolExpr ast.[o + 2] ast (depth + 1)
-        elif k = NK_LENGTH then
+        | NK_LENGTH ->
             isPureTotalBoolExpr ast.[o + 1] ast (depth + 1)
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lN = ast.[o + 2]
             let rN = ast.[o + 3]
             if op = TK_SLASH || op = TK_MOD then false
             elif lN >= 0 && ast.[lN * 8 + 6] = TY_STR then false
             else isPureTotalBoolExpr lN ast (depth + 1) && isPureTotalBoolExpr rN ast (depth + 1)
-        else false
+        | _ -> false
 
 /// Extract a single settled tag value from a single-tag pattern for direct `DP_INDEX_SWITCH`.
 let extractSingleArmTag (pid: int) (src: int array) (tok: int array) (ast: int array) : int =
     if pid < 0 then 0
     else
         let po = pid * 8
-        let pk = ast.[po]
-        if pk = NK_PAT_INT then
+        match ast.[po] with
+        | NK_PAT_INT ->
             let rv = parseIntVal src tok ast.[po + 1]
             if ast.[po + 2] <> 0 then -rv else rv
-        elif pk = NK_PAT_BOOL then
+        | NK_PAT_BOOL ->
             if ast.[po + 1] <> 0 then 1 else 0
-        elif pk = NK_PAT_VAR && ast.[po + 4] >= 1 then
+        | NK_PAT_VAR ->
+            if ast.[po + 4] >= 1 then ast.[po + 5] else 0
+        | NK_PAT_CTOR | NK_PAT_QUAL ->
             ast.[po + 5]
-        elif pk = NK_PAT_CTOR then
-            ast.[po + 5]
-        elif pk = NK_PAT_QUAL then
-            ast.[po + 5]
-        else 0
+        | _ -> 0
 
 /// Check whether a loop body contains any `PLC_STACK` payload-DU allocation requiring `memref.alloca_scope` reclamation.
 let rec exprHasStackDu (nid: int) (ast: int array) (ex: int array) (sym: int array) (phgNodes: int array) (depth: int) : bool =
@@ -1370,7 +1368,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
         let o = nid * 8
         let k = ast.[o]
         let ty = ast.[o + 6]
-        if k = NK_INT then
+        match k with
+        | NK_INT ->
             let v = parseIntVal src tok ast.[o + 1]
             if ty = TY_INT then
                 emitConstI64 out st indent v
@@ -1384,7 +1383,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitMlirType sym out st ty
                 emitStr out st "\n"
                 s
-        elif k = NK_FLOAT then
+        | NK_FLOAT ->
             let ti = ast.[o + 1]
             let fs = tokStart tok ti
             let fl = tokLen tok ti
@@ -1408,13 +1407,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSlice out st src fs fl
             emitStr out st " : f64\n"
             s
-        elif k = NK_BOOL then
+        | NK_BOOL ->
             emitConstBool out st indent (ast.[o + 1] <> 0)
-        elif k = NK_UNIT then
+        | NK_UNIT ->
             emitZero sym out st indent TY_UNIT
-        elif k = NK_STR then
+        | NK_STR ->
             emitStrGlobalRef ast.[o + 7] indent sym st out
-        elif k = NK_VAR then
+        | NK_VAR ->
             let ti = ast.[o + 1]
             let ns = tokStart tok ti
             let nl = tokLen tok ti
@@ -1526,7 +1525,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                             s
                     else
                         emitZero sym out st indent ty
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             let fk = ast.[o + 4]
             if fk = 2 then
                 // Module-qualified function as first-class value
@@ -1559,11 +1558,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let fIdx = ast.[o + 5]
                 let raw = emitLoadI64Slot out st indent lhsS fIdx
                 emitUnpackFromI64 sym out st indent raw ty
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             let argN = ast.[o + 3]
             let aS = emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
             emitCoerce sym out st indent aS ast.[argN * 8 + 6] ty
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -1591,7 +1590,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStoreI64Slot out st indent mem fIdx pS
                 i <- i + 1
             mem
-        elif k = NK_TUPLE then
+        | NK_TUPLE ->
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
             let mem = emitAllocI64Slots out st indent cnt
@@ -1603,11 +1602,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStoreI64Slot out st indent mem i pS
                 i <- i + 1
             mem
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let fi = ast.[o + 5]
             let lamId = sym.[SYM_FN_BASE + fi * 8 + 7]
             emitClosureEnv fi lamId indent src sym st out
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             let op = ast.[o + 1]
             let subN = ast.[o + 2]
             if (op = TK_MINUS || op = TK_BNOT) && isConstIntExpr nid src tok ast sym st then
@@ -1706,7 +1705,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitMlirType sym out st subTy
                     emitStr out st "\n"
                     r
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lhsN = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -1996,7 +1995,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitMlirType sym out st lt
                         emitStr out st "\n"
                         res
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -2047,7 +2046,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitUnpackFromI64 sym out st indent ld (arrElemTy at sym)
             else
                 ld
-        elif k = NK_LENGTH then
+        | NK_LENGTH ->
             let tgtN = ast.[o + 1]
             let tgtS = emitExpr tgtN indent src tok ast ex stk sym strBuf st phgNodes out
             let tt = ast.[tgtN * 8 + 6]
@@ -2069,7 +2068,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             emitSsa out st d
             emitStr out st " : index to i64\n"
             len64
-        elif k = NK_CALL then
+        | NK_CALL ->
             let calleeN = ast.[o + 1]
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
@@ -2097,7 +2096,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     pushStk stk st aS
                     i <- i + 1
             let mutable res = -1
-            if ck = CK_USER || ck = CK_FN_LAMBDA then
+            match ck with
+            | CK_USER | CK_FN_LAMBDA ->
                 let fi = ast.[o + 5]
                 let fo = SYM_FN_BASE + fi * 8
                 let fnFlags = sym.[fo + 6]
@@ -2271,7 +2271,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitStr out st ") -> "
                         emitMlirType sym out st retTy
                         emitStr out st "\n"
-            elif ck = CK_FN_INDIRECT then
+            | CK_FN_INDIRECT ->
                 let sigId = ast.[o + 5]
                 let so = SYM_FNSIG_BASE + sigId * 8
                 let pCnt = sym.[so]
@@ -2305,7 +2305,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ") -> "
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
-            elif ck = CK_CTOR_SOME then
+            | CK_CTOR_SOME ->
                 let mem = emitAllocI64Slots out st indent 2
                 let t1 = emitConstI64 out st indent 1
                 emitStoreI64Slot out st indent mem 0 t1
@@ -2313,7 +2313,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
                 emitStoreI64Slot out st indent mem 1 pS
                 res <- mem
-            elif ck = CK_CTOR_OK then
+            | CK_CTOR_OK ->
                 let mem = emitAllocI64Slots out st indent 2
                 let t0 = emitConstI64 out st indent 0
                 emitStoreI64Slot out st indent mem 0 t0
@@ -2321,7 +2321,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
                 emitStoreI64Slot out st indent mem 1 pS
                 res <- mem
-            elif ck = CK_CTOR_ERR then
+            | CK_CTOR_ERR ->
                 let mem = emitAllocI64Slots out st indent 2
                 let t1 = emitConstI64 out st indent 1
                 emitStoreI64Slot out st indent mem 0 t1
@@ -2329,7 +2329,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
                 emitStoreI64Slot out st indent mem 1 pS
                 res <- mem
-            elif ck = CK_CTOR_DU then
+            | CK_CTOR_DU ->
                 let dci = ast.[o + 5]
                 let co = SYM_DU_CASE_BASE + dci * 8
                 let di = sym.[co + 2]
@@ -2373,7 +2373,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitStoreI64Slot out st indent mem (pi + 1) pS
                         pi <- pi + 1
                 res <- mem
-            elif ck = CK_OPT_ISSOME || ck = CK_OPT_ISNONE || ck = CK_RES_ISOK || ck = CK_RES_ISERR then
+            | CK_OPT_ISSOME | CK_OPT_ISNONE | CK_RES_ISOK | CK_RES_ISERR ->
                 let wantTag = if ck = CK_OPT_ISSOME || ck = CK_RES_ISERR then 1 else 0
                 let tagS = emitLoadI64Slot out st indent stk.[baseTop] 0
                 let wt = emitConstI64 out st indent wantTag
@@ -2385,7 +2385,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st wt
                 emitStr out st " : i64\n"
-            elif ck = CK_OPT_DEFAULT then
+            | CK_OPT_DEFAULT ->
                 let defS = stk.[baseTop]
                 let optS = stk.[baseTop + 1]
                 let tagS = emitLoadI64Slot out st indent optS 0
@@ -2424,17 +2424,17 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-            elif ck = CK_FST || ck = CK_SND then
+            | CK_FST | CK_SND ->
                 let slotIdx = if ck = CK_FST then 0 else 1
                 let raw = emitLoadI64Slot out st indent stk.[baseTop] slotIdx
                 res <- emitUnpackFromI64 sym out st indent raw ty
-            elif ck >= CK_CAST_INT && ck <= CK_CAST_CHAR then
+            | CK_CAST_INT | CK_CAST_CHAR ->
                 let aNode = ex.[argStart]
                 let aTy = ast.[aNode * 8 + 6]
                 res <- emitCoerce sym out st indent stk.[baseTop] aTy ty
-            elif ck = CK_IGNORE then
+            | CK_IGNORE ->
                 res <- emitZero sym out st indent TY_UNIT
-            elif ck = CK_ABS then
+            | CK_ABS ->
                 // Pure bitwise sign-mask constant-time `abs`: mask = x >>> 63; (x ^^^ mask) - mask (0 arith.select, 0 branches!)
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 let c63 = emitConstI64 out st indent 63
@@ -2462,13 +2462,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st maskS
                 emitStr out st " : i64\n"
-            elif ck = CK_PROOF_EQUALS || ck = CK_PROOF_ATMOST then
+            | CK_PROOF_EQUALS | CK_PROOF_ATMOST ->
                 res <- stk.[baseTop]
-            elif (ck >= CK_TRACE_OF && ck <= CK_DIST_DIVERGENCE) || ck = CK_DIST_COMPOSE || ck = CK_DIST_RENYI then
+            | CK_TRACE_OF | CK_TRACE_SAME_BRANCHES | CK_TRACE_SAME_MEM | CK_TRACE_SAME_RESULT | CK_TRACE_ALIGN_LOOPS | CK_DIST_OF | CK_DIST_DIVERGENCE | CK_DIST_COMPOSE | CK_DIST_RENYI ->
                 res <- emitZero sym out st indent TY_UNIT
-            elif ck = CK_DIST_GAUSSIAN then
+            | CK_DIST_GAUSSIAN ->
                 res <- emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] ty
-            elif ck = CK_ARR_INIT then
+            | CK_ARR_INIT ->
                 let nNode = ex.[argStart]
                 let fNode = ex.[argStart + 1]
                 let fTy = ast.[fNode * 8 + 6]
@@ -2506,7 +2506,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- arrS
-            elif ck = CK_ARR_MAP then
+            | CK_ARR_MAP ->
                 let fNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
                 let fTy = ast.[fNode * 8 + 6]
@@ -2550,7 +2550,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- arrS
-            elif ck = CK_ARR_FILTER then
+            | CK_ARR_FILTER ->
                 let pNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
                 let pTy = ast.[pNode * 8 + 6]
@@ -2658,7 +2658,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- outArr
-            elif ck = CK_ARR_EXISTS then
+            | CK_ARR_EXISTS ->
                 let pNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
                 let pTy = ast.[pNode * 8 + 6]
@@ -2748,7 +2748,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st foundSlot
                 emitStr out st "[] : memref<i1>\n"
                 res <- outB
-            elif ck = CK_LIST_EXISTS then
+            | CK_LIST_EXISTS ->
                 let fnNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
                 let fnTy = ast.[fnNode * 8 + 6]
@@ -2884,7 +2884,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitSsa out st foundSlot
                     emitStr out st "[] : memref<i1>\n"
                     res <- outB
-            elif ck = CK_LIST_FILTER || ck = CK_LIST_MAP then
+            | CK_LIST_FILTER | CK_LIST_MAP ->
                 let fnNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
                 let fnTy = ast.[fnNode * 8 + 6]
@@ -3126,7 +3126,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st "["
                     emitSsa out st c0
                     emitStr out st "] : memref<1xmemref<?xi64>>\n"
-            elif ck = CK_ARR_ZERO then
+            | CK_ARR_ZERO ->
                 let nNode = ex.[argStart]
                 let nIdx = emitToIndex sym out st indent stk.[baseTop] ast.[nNode * 8 + 6]
                 let arrS = freshSsa st
@@ -3172,7 +3172,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- arrS
-            elif ck = CK_ARR_BLIT then
+            | CK_ARR_BLIT ->
                 let srcS = stk.[baseTop]
                 let srcTy = ast.[ex.[argStart] * 8 + 6]
                 let srcOff = emitToIndex sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6]
@@ -3251,7 +3251,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- emitZero sym out st indent TY_UNIT
-            elif ck = CK_ARR_LEN then
+            | CK_ARR_LEN ->
                 let arrS = stk.[baseTop]
                 let arrTy = ast.[ex.[argStart] * 8 + 6]
                 let c0 = emitConstIdx out st indent 0
@@ -3271,7 +3271,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.index_cast "
                 emitSsa out st d
                 emitStr out st " : index to i64\n"
-            elif ck = CK_ARR_CREATE then
+            | CK_ARR_CREATE ->
                 let nNode = ex.[argStart]
                 let vNode = ex.[argStart + 1]
                 let nIdx = emitToIndex sym out st indent stk.[baseTop] ast.[nNode * 8 + 6]
@@ -3333,15 +3333,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- arrS
-            elif ck = CK_CON_WRITELN then
+            | CK_CON_WRITELN ->
                 res <- emitWriteStream out st indent stk.[baseTop] true false
-            elif ck = CK_CON_WRITE then
+            | CK_CON_WRITE ->
                 res <- emitWriteStream out st indent stk.[baseTop] false false
-            elif ck = CK_CON_EWRITELN then
+            | CK_CON_EWRITELN ->
                 res <- emitWriteStream out st indent stk.[baseTop] true true
-            elif ck = CK_CON_EWRITE then
+            | CK_CON_EWRITE ->
                 res <- emitWriteStream out st indent stk.[baseTop] false true
-            elif ck = CK_FMT_INT then
+            | CK_FMT_INT ->
                 let v64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 res <- freshSsa st
                 emitIndent out st indent
@@ -3349,7 +3349,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = func.call @__phg_format_int("
                 emitSsa out st v64
                 emitStr out st ") : (i64) -> memref<?xi8>\n"
-            elif ck = CK_FMT_FLOAT then
+            | CK_FMT_FLOAT ->
                 let i64v = freshSsa st
                 emitIndent out st indent
                 emitSsa out st i64v
@@ -3362,7 +3362,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = func.call @__phg_format_int("
                 emitSsa out st i64v
                 emitStr out st ") : (i64) -> memref<?xi8>\n"
-            elif ck = CK_FLOAT_CONV then
+            | CK_FLOAT_CONV ->
                 let aTy = ast.[ex.[argStart] * 8 + 6]
                 if isFloatTy aTy then
                     res <- stk.[baseTop]
@@ -3374,7 +3374,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitStr out st " = arith.sitofp "
                     emitSsa out st v64
                     emitStr out st " : i64 to f64\n"
-            elif ck = CK_FLOAT_FLOOR || ck = CK_FLOAT_CEIL || ck = CK_FLOAT_ROUND || ck = CK_FLOAT_TRUNC then
+            | CK_FLOAT_FLOOR | CK_FLOAT_CEIL | CK_FLOAT_ROUND | CK_FLOAT_TRUNC ->
                 let i64v = freshSsa st
                 emitIndent out st indent
                 emitSsa out st i64v
@@ -3387,7 +3387,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.sitofp "
                 emitSsa out st i64v
                 emitStr out st " : i64 to f64\n"
-            elif ck = CK_SIN || ck = CK_COS || ck = CK_EXP || ck = CK_LOG || ck = CK_SQRT then
+            | CK_SIN | CK_COS | CK_EXP | CK_LOG | CK_SQRT ->
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_FLOAT
                 res <- freshSsa st
                 emitIndent out st indent
@@ -3399,7 +3399,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 else emitStr out st " = \"llvm.intr.sqrt\"("
                 emitSsa out st xS
                 emitStr out st ") : (f64) -> f64\n"
-            elif ck = CK_MIN || ck = CK_MAX then
+            | CK_MIN | CK_MAX ->
                 let aTy = ast.[ex.[argStart] * 8 + 6]
                 let aS = stk.[baseTop]
                 let bS = stk.[baseTop + 1]
@@ -3430,7 +3430,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " : "
                 emitMlirType sym out st aTy
                 emitStr out st "\n"
-            elif ck = CK_SIGN then
+            | CK_SIGN ->
                 let v64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 let c0 = emitConstI64 out st indent 0
                 let c1 = emitConstI64 out st indent 1
@@ -3471,7 +3471,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st p1
                 emitStr out st " : i64\n"
-            elif ck = CK_CLAMP then
+            | CK_CLAMP ->
                 let loS = stk.[baseTop]
                 let hiS = stk.[baseTop + 1]
                 let xS = stk.[baseTop + 2]
@@ -3511,7 +3511,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st c1
                 emitStr out st " : i64\n"
-            elif ck = CK_STR_TOBYTES then
+            | CK_STR_TOBYTES ->
                 let sBuf = stk.[baseTop]
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
@@ -3577,7 +3577,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- dst
-            elif ck = CK_STR_FROMBYTES then
+            | CK_STR_FROMBYTES ->
                 let sBuf = stk.[baseTop]
                 let srcTy = ast.[ex.[argStart] * 8 + 6]
                 let c0 = emitConstIdx out st indent 0
@@ -3652,7 +3652,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitIndent out st indent
                 emitStr out st "}\n"
                 res <- dst
-            elif ck = CK_STR_LEN then
+            | CK_STR_LEN ->
                 let c0 = emitConstIdx out st indent 0
                 let d = freshSsa st
                 emitIndent out st indent
@@ -3668,7 +3668,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.index_cast "
                 emitSsa out st d
                 emitStr out st " : index to i64\n"
-            elif ck = CK_STR_CAT2 then
+            | CK_STR_CAT2 ->
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
@@ -3677,24 +3677,25 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st stk.[baseTop + 1]
                 emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> memref<?xi8>\n"
-            elif ck >= CK_BITS_SHR_U && ck <= CK_BITS_GE_U then
+            | CK_BITS_SHR_U | CK_BITS_DIV_U | CK_BITS_REM_U | CK_BITS_LT_U | CK_BITS_LE_U | CK_BITS_GT_U | CK_BITS_GE_U ->
                 let l64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 let r64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                if ck = CK_BITS_SHR_U then emitStr out st " = arith.shrui "
-                elif ck = CK_BITS_DIV_U then emitStr out st " = arith.divui "
-                elif ck = CK_BITS_REM_U then emitStr out st " = arith.remui "
-                elif ck = CK_BITS_LT_U then emitStr out st " = arith.cmpi ult, "
-                elif ck = CK_BITS_LE_U then emitStr out st " = arith.cmpi ule, "
-                elif ck = CK_BITS_GT_U then emitStr out st " = arith.cmpi ugt, "
-                else emitStr out st " = arith.cmpi uge, "
+                match ck with
+                | CK_BITS_SHR_U -> emitStr out st " = arith.shrui "
+                | CK_BITS_DIV_U -> emitStr out st " = arith.divui "
+                | CK_BITS_REM_U -> emitStr out st " = arith.remui "
+                | CK_BITS_LT_U -> emitStr out st " = arith.cmpi ult, "
+                | CK_BITS_LE_U -> emitStr out st " = arith.cmpi ule, "
+                | CK_BITS_GT_U -> emitStr out st " = arith.cmpi ugt, "
+                | _ -> emitStr out st " = arith.cmpi uge, "
                 emitSsa out st l64
                 emitStr out st ", "
                 emitSsa out st r64
                 emitStr out st " : i64\n"
-            elif ck = CK_BITS_CTZ then
+            | CK_BITS_CTZ ->
                 let x64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 res <- freshSsa st
                 emitIndent out st indent
@@ -3702,7 +3703,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = \"llvm.intr.cttz\"("
                 emitSsa out st x64
                 emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
-            elif ck = CK_BITS_POPCOUNT then
+            | CK_BITS_POPCOUNT ->
                 let x64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 res <- freshSsa st
                 emitIndent out st indent
@@ -3710,7 +3711,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = \"llvm.intr.ctpop\"("
                 emitSsa out st x64
                 emitStr out st ") : (i64) -> i64\n"
-            elif ck = CK_BITS_SELECT then
+            | CK_BITS_SELECT ->
                 // Pure bitwise constant-time select: mask = 0 - (cond &&& 1); (a &&& mask) ||| (b &&& ~~~mask) (0 arith.select!)
                 let cond64 = emitCoerce sym out st indent stk.[baseTop] ast.[ex.[argStart] * 8 + 6] TY_INT
                 let a64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
@@ -3766,7 +3767,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st ", "
                 emitSsa out st p2
                 emitStr out st " : i64\n"
-            elif ck = CK_SIMD_MATCH_EQ4 then
+            | CK_SIMD_MATCH_EQ4 ->
                 let arrS = stk.[baseTop]
                 let off64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
                 let needle64 = emitCoerce sym out st indent stk.[baseTop + 2] ast.[ex.[argStart + 2] * 8 + 6] TY_INT
@@ -3816,7 +3817,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = arith.extui "
                 emitSsa out st m4S
                 emitStr out st " : i4 to i64\n"
-            elif ck = CK_SIMD_ANY_NZ4 then
+            | CK_SIMD_ANY_NZ4 ->
                 let arrS = stk.[baseTop]
                 let off64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.[ex.[argStart + 1] * 8 + 6] TY_INT
                 let idxS = freshSsa st
@@ -3839,7 +3840,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStr out st " = vector.reduction <or>, "
                 emitSsa out st vecS
                 emitStr out st " : vector<4xi64> into i64\n"
-            elif ck = CK_SIMD_OR4 || ck = CK_SIMD_AND4 then
+            | CK_SIMD_OR4 | CK_SIMD_AND4 ->
                 let dstS = stk.[baseTop]
                 let srcS = stk.[baseTop + 1]
                 let off64 = emitCoerce sym out st indent stk.[baseTop + 2] ast.[ex.[argStart + 2] * 8 + 6] TY_INT
@@ -3883,11 +3884,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitSsa out st idxS
                 emitStr out st "] : memref<?xi64>, vector<4xi64>\n"
                 res <- emitZero sym out st indent TY_UNIT
-            else
+            | _ ->
                 res <- emitZero sym out st indent ty
             st.[ST_STK_TOP] <- baseTop
             res
-        elif k = NK_LET then
+        | NK_LET ->
             let nameTok = ast.[o + 1]
             let isMut = ast.[o + 2]
             let varTy = ast.[o + 5]
@@ -3949,7 +3950,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                             emitStr out st ">\n"
                         pushLocal sym st (tokStart tok nameTok) (tokLen tok nameTok) varTy (slot ||| (1 <<< 28))
                 emitZero sym out st indent TY_UNIT
-        elif k = NK_LET_TUP then
+        | NK_LET_TUP ->
             let nStart = ast.[o + 1]
             let arity = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -3966,7 +3967,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     pushLocal sym st (tokStart tok nt) (tokLen tok nt) eTy elemS
                 i <- i + 1
             emitZero sym out st indent TY_UNIT
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             let ti = ast.[o + 1]
             let rhsN = ast.[o + 2]
             let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -4003,7 +4004,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitMlirType sym out st varTy
                     emitStr out st ">\n"
             emitZero sym out st indent TY_UNIT
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             let arrN = ast.[o + 1]
             let idxN = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -4053,7 +4054,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             emitMlirType sym out st at
             emitStr out st "\n"
             emitZero sym out st indent TY_UNIT
-        elif k = NK_IF then
+        | NK_IF ->
             let condN = ast.[o + 1]
             let thenN = ast.[o + 2]
             let elseN = ast.[o + 3]
@@ -4129,7 +4130,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     emitIndent out st indent
                     emitStr out st "}\n"
                     res
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let scrutN = ast.[o + 1]
             let armStart = ast.[o + 2]
             let armCnt = ast.[o + 3]
@@ -4628,7 +4629,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                         emitMlirType sym out st ty
                         emitStr out st ">\n"
                     outV
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             let wBodyN = ast.[o + 2]
             let wrapAlloca = exprHasStackDu wBodyN ast ex sym phgNodes 0
             emitIndent out st indent
@@ -4658,7 +4659,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             emitIndent out st indent
             emitStr out st "}\n"
             emitZero sym out st indent TY_UNIT
-        elif k = NK_FOR then
+        | NK_FOR ->
             let varTok = ast.[o + 1]
             let loN = ast.[o + 2]
             let hiN = ast.[o + 3]
@@ -4735,7 +4736,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             emitIndent out st indent
             emitStr out st "}\n"
             emitZero sym out st indent TY_UNIT
-        elif k = NK_ARR_LIT then
+        | NK_ARR_LIT ->
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
             let arrS = emitAllocI64Slots out st indent cnt
@@ -4761,7 +4762,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                 emitStoreI64Slot out st indent arrS i valS
                 i <- i + 1
             arrS
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             let recN = ast.[o + 1]
             let rhsN = ast.[o + 3]
             let fIdx = ast.[o + 4]
@@ -4772,12 +4773,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             let packed = emitPackToI64 sym out st indent rhsS fTy
             emitStoreI64Slot out st indent recS fIdx packed
             emitZero sym out st indent TY_UNIT
-        elif k = NK_REQUIRE || k = NK_ENSURE || k = NK_PROVE || k = NK_INVARIANT || k = NK_DECREASES || k = NK_PROVE_LET then
+        | NK_REQUIRE | NK_ENSURE | NK_PROVE | NK_INVARIANT | NK_DECREASES | NK_PROVE_LET ->
             // RFC 0004 & T3/T4: 100% static erasure (zero MLIR ops!)
             emitZero sym out st indent TY_UNIT
-        elif k = NK_FORALL then
+        | NK_FORALL ->
             emitConstBool out st indent true
-        elif k = NK_CHECK then
+        | NK_CHECK ->
             if ast.[o + 7] <> 0 then
                 // Statically proved `check` -> 100% elided (zero MLIR ops!)
                 emitZero sym out st indent TY_UNIT
@@ -4815,7 +4816,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
                     res
                 else
                     emitZero sym out st indent TY_UNIT
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let savedLoc = st.[ST_LOC_CNT]
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
@@ -4895,7 +4896,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: int array) (ast
             st.[ST_LOC_CNT] <- savedLoc
             if lastS < 0 then emitZero sym out st indent TY_UNIT
             else lastS
-        else
+        | _ ->
             emitZero sym out st indent ty
 
 // =========================================================================

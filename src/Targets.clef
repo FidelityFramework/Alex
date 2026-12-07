@@ -28,12 +28,13 @@ let emitJsirEscapedSlice (src: int array) (off: int) (slen: int) (st: int array)
     let mutable i = 0
     while i < slen do
         let c = src.[off + i]
-        if c = 34 then emitStr out st "\\\""
-        elif c = 92 then emitStr out st "\\\\"
-        elif c = 10 then emitStr out st "\\n"
-        elif c = 13 then emitStr out st "\\r"
-        elif c = 9 then emitStr out st "\\t"
-        else emitOctet out st c
+        match c with
+        | 34 -> emitStr out st "\\\""
+        | 92 -> emitStr out st "\\\\"
+        | 10 -> emitStr out st "\\n"
+        | 13 -> emitStr out st "\\r"
+        | 9 -> emitStr out st "\\t"
+        | _ -> emitOctet out st c
         i <- i + 1
     emitOctet out st 34
 
@@ -447,18 +448,19 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
     else
         let o = nid * 8
         let k = ast.[o]
-        if k = NK_INT then
+        match k with
+        | NK_INT ->
             emitJsirNumLit (parseIntVal src tok ast.[o + 1]) st out
-        elif k = NK_FLOAT then
+        | NK_FLOAT ->
             let ft = ast.[o + 1]
             emitJsirFloatSlice src (tokStart tok ft) (tokLen tok ft) st out
-        elif k = NK_BOOL then
+        | NK_BOOL ->
             emitJsirBoolLit (ast.[o + 1] <> 0) st out
-        elif k = NK_UNIT then
+        | NK_UNIT ->
             emitJsirNumLit 0 st out
-        elif k = NK_STR then
+        | NK_STR ->
             emitJsirStrLitSid ast.[o + 7] sym strBuf st out
-        elif k = NK_VAR then
+        | NK_VAR ->
             let ti = ast.[o + 1]
             let vk = ast.[o + 4]
             if vk = 4 then
@@ -493,13 +495,13 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     emitJsirCallIds fId emptyA 0 st out
             else
                 emitJsirIdentSlice src (tokStart tok ti) (tokLen tok ti) st out
-        elif k = NK_UNARY then
+        | NK_UNARY ->
             let op = ast.[o + 1]
             let subId = emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
             if op = TK_MINUS then emitJsirUnary "-" subId st out
             elif op = TK_NOT then emitJsirUnary "!" subId st out
             else emitJsirUnary "~" subId st out
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let op = ast.[o + 1]
             let lhsN = ast.[o + 2]
             let rhsN = ast.[o + 3]
@@ -545,7 +547,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 elif op = TK_SHL then emitJsirBin "<<" lhsId rhsId st out
                 elif op = TK_SHR then emitJsirBin ">>" lhsId rhsId st out
                 else emitJsirBin "+" lhsId rhsId st out
-        elif k = NK_IF then
+        | NK_IF ->
             // Google JSHIR `jshir.conditional_expression`: Region 0 = alternate (else), Region 1 = consequent (then)!
             let condId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
             let cId = emitJsirSsaDef st out
@@ -565,7 +567,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitStr out st ") : (!jsir.any) -> ()\n"
             emitStr out st "  }) : (!jsir.any) -> !jsir.any\n"
             cId
-        elif k = NK_WHILE then
+        | NK_WHILE ->
             let fnId = emitJsirSsaDef st out
             emitStr out st "\"jsir.arrow_function_expression\"() <{async = false, generator = false}> ({\n"
             emitStr out st "  \"jsir.exprs_region_end\"() : () -> ()\n"
@@ -595,7 +597,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitSsa out st pId
             emitStr out st ") : (!jsir.any) -> !jsir.any\n"
             callId
-        elif k = NK_FOR then
+        | NK_FOR ->
             let varTok = ast.[o + 1]
             let isDown = ast.[o + 4]
             let fnId = emitJsirSsaDef st out
@@ -669,7 +671,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitSsa out st pId
             emitStr out st ") : (!jsir.any) -> !jsir.any\n"
             callId
-        elif k = NK_ARR_LIT || k = NK_TUPLE then
+        | NK_ARR_LIT | NK_TUPLE ->
             let eStart = ast.[o + 1]
             let cnt = ast.[o + 2]
             let eIds : int array = Array.zeroCreate (if cnt > 0 then cnt else 1)
@@ -688,24 +690,24 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitJsirAnyTypes cnt st out
             emitStr out st ") -> !jsir.any\n"
             id
-        elif k = NK_ASSIGN_FIELD then
+        | NK_ASSIGN_FIELD ->
             let objId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
             let fTok = ast.[o + 2]
             let mRef = emitJsirMemberRefSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
             let vId = emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
             emitJsirAssign mRef vId st out
-        elif k = NK_ASSIGN_VAR then
+        | NK_ASSIGN_VAR ->
             let ti = ast.[o + 1]
             let vRef = emitJsirIdentRefSlice src (tokStart tok ti) (tokLen tok ti) st out
             let vId = emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
             emitJsirAssign vRef vId st out
-        elif k = NK_ASSIGN_IDX then
+        | NK_ASSIGN_IDX ->
             let arrId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
             let idxId = emitJsirExpr ast.[o + 2] src tok ast ex sym strBuf st out
             let mRef = emitJsirMemberRefIdx arrId idxId st out
             let vId = emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
             emitJsirAssign mRef vId st out
-        elif k = NK_INDEX then
+        | NK_INDEX ->
             let arrN = ast.[o + 1]
             let at = ast.[arrN * 8 + 6]
             let arrId = emitJsirExpr arrN src tok ast ex sym strBuf st out
@@ -717,10 +719,10 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 emitJsirCallIds ccId args 1 st out
             else
                 emitJsirMemberIdx arrId idxId st out
-        elif k = NK_LENGTH then
+        | NK_LENGTH ->
             let arrId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
             emitJsirMember arrId "length" st out
-        elif k = NK_FIELD then
+        | NK_FIELD ->
             let fk = ast.[o + 4]
             if fk = 2 then
                 emitJsirFnIdent ast.[o + 5] src sym st out
@@ -738,9 +740,9 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 let objId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
                 let fTok = ast.[o + 2]
                 emitJsirMemberSlice objId src (tokStart tok fTok) (tokLen tok fTok) st out
-        elif k = NK_ENUM_CAST then
+        | NK_ENUM_CAST ->
             emitJsirExpr ast.[o + 3] src tok ast ex sym strBuf st out
-        elif k = NK_RECORD then
+        | NK_RECORD ->
             let baseN = ast.[o + 1]
             let fStart = ast.[o + 2]
             let fCnt = ast.[o + 3]
@@ -773,7 +775,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitJsirExprsEnd pIds pi st out
             emitStr out st "  }) : () -> !jsir.any\n"
             objId
-        elif k = NK_LAMBDA then
+        | NK_LAMBDA ->
             let pStart = ast.[o + 1]
             let pCnt = ast.[o + 2]
             let fnId = emitJsirSsaDef st out
@@ -795,7 +797,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitStr out st ") : (!jsir.any) -> ()\n"
             emitStr out st "  }) : () -> !jsir.any\n"
             fnId
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             let fnId = emitJsirSsaDef st out
@@ -886,40 +888,58 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             emitSsa out st pId
             emitStr out st ") : (!jsir.any) -> !jsir.any\n"
             callId
-        elif k = NK_CALL then
+        | NK_CALL ->
             let ck = ast.[o + 4]
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
-            if ck = CK_USER && ast.[o + 5] >= 0 && (sym.[SYM_FN_BASE + ast.[o + 5] * 8 + 6] &&& FN_FLAG_JS_EXTERN) <> 0 then
-                // `[<JsExtern(...)>]` lowers through `__clef_call_host` (Tier 1-3) or `__clef_call_host_t0` (Tier 0)!
-                let cfi = ast.[o + 5]
-                let cfo = SYM_FN_BASE + cfi * 8
-                let cFlags = sym.[cfo + 6]
-                let isTier0 = (cFlags &&& FN_FLAG_JS_TIER0) <> 0
-                let pStart = sym.[cfo + 3]
-                let pCnt = sym.[cfo + 4]
-                let nameId = emitJsirExternNameLit cfi src tok sym st out
-                let dropUnit = argCnt = 1 && pCnt = 1 && ast.[ex.[pStart] * 8 + 6] = TY_UNIT
-                let realArgCnt = if dropUnit then 0 else argCnt
-                let callArgs : int array = Array.zeroCreate (1 + realArgCnt)
-                callArgs.[0] <- nameId
-                let mutable ai = 0
-                while ai < realArgCnt do
-                    let rawArg = emitJsirExpr ex.[argStart + ai] src tok ast ex sym strBuf st out
-                    let pTy = if ai < pCnt then ast.[ex.[pStart + ai] * 8 + 6] else TY_UNKNOWN
-                    callArgs.[1 + ai] <- wrapJsirOutboundArg rawArg pTy sym st out
-                    ai <- ai + 1
-                let hostFn = emitJsirIdent (if isTier0 then "__clef_call_host_t0" else "__clef_call_host") st out
-                let rawRes = emitJsirCallIds hostFn callArgs (1 + realArgCnt) st out
-                wrapJsirInboundRet rawRes sym.[cfo + 5] isTier0 sym st out
-            elif ck = CK_CON_WRITELN then
+            match ck with
+            | CK_USER ->
+                if ast.[o + 5] >= 0 && (sym.[SYM_FN_BASE + ast.[o + 5] * 8 + 6] &&& FN_FLAG_JS_EXTERN) <> 0 then
+                    // `[<JsExtern(...)>]` lowers through `__clef_call_host` (Tier 1-3) or `__clef_call_host_t0` (Tier 0)!
+                    let cfi = ast.[o + 5]
+                    let cfo = SYM_FN_BASE + cfi * 8
+                    let cFlags = sym.[cfo + 6]
+                    let isTier0 = (cFlags &&& FN_FLAG_JS_TIER0) <> 0
+                    let pStart = sym.[cfo + 3]
+                    let pCnt = sym.[cfo + 4]
+                    let nameId = emitJsirExternNameLit cfi src tok sym st out
+                    let dropUnit = argCnt = 1 && pCnt = 1 && ast.[ex.[pStart] * 8 + 6] = TY_UNIT
+                    let realArgCnt = if dropUnit then 0 else argCnt
+                    let callArgs : int array = Array.zeroCreate (1 + realArgCnt)
+                    callArgs.[0] <- nameId
+                    let mutable ai = 0
+                    while ai < realArgCnt do
+                        let rawArg = emitJsirExpr ex.[argStart + ai] src tok ast ex sym strBuf st out
+                        let pTy = if ai < pCnt then ast.[ex.[pStart + ai] * 8 + 6] else TY_UNKNOWN
+                        callArgs.[1 + ai] <- wrapJsirOutboundArg rawArg pTy sym st out
+                        ai <- ai + 1
+                    let hostFn = emitJsirIdent (if isTier0 then "__clef_call_host_t0" else "__clef_call_host") st out
+                    let rawRes = emitJsirCallIds hostFn callArgs (1 + realArgCnt) st out
+                    wrapJsirInboundRet rawRes sym.[cfo + 5] isTier0 sym st out
+                elif ast.[o + 5] >= 0 then
+                    let calleeId = emitJsirFnIdent ast.[o + 5] src sym st out
+                    let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
+                    let mutable i = 0
+                    while i < argCnt do
+                        aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
+                        i <- i + 1
+                    emitJsirCallIds calleeId aIds argCnt st out
+                else
+                    let calleeId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
+                    let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
+                    let mutable i = 0
+                    while i < argCnt do
+                        aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
+                        i <- i + 1
+                    emitJsirCallIds calleeId aIds argCnt st out
+            | CK_CON_WRITELN ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let conId = emitJsirIdent "console" st out
                 let logId = emitJsirMember conId "log" st out
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- a0
                 emitJsirCallIds logId args 1 st out
-            elif ck = CK_CON_WRITE then
+            | CK_CON_WRITE ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let s0 = emitJsirCall1 "String" a0 st out
                 let procId = emitJsirIdent "process" st out
@@ -928,26 +948,26 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- s0
                 emitJsirCallIds wrId args 1 st out
-            elif ck = CK_CON_EWRITELN then
+            | CK_CON_EWRITELN ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let conId = emitJsirIdent "console" st out
                 let errId = emitJsirMember conId "error" st out
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- a0
                 emitJsirCallIds errId args 1 st out
-            elif ck = CK_FMT_INT || ck = CK_FMT_FLOAT then
+            | CK_FMT_INT | CK_FMT_FLOAT ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "String" a0 st out
-            elif ck = CK_STR_CAT2 then
+            | CK_STR_CAT2 ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let a1 = if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let s0 = emitJsirCall1 "String" a0 st out
                 let s1 = emitJsirCall1 "String" a1 st out
                 emitJsirBin "+" s0 s1 st out
-            elif ck = CK_STR_LEN || ck = CK_ARR_LEN then
+            | CK_STR_LEN | CK_ARR_LEN ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 emitJsirMember a0 "length" st out
-            elif ck = CK_ARR_ZERO || ck = CK_ARR_CREATE then
+            | CK_ARR_ZERO | CK_ARR_CREATE ->
                 let nId = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 let vId = if ck = CK_ARR_CREATE && argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 let arrCtor = emitJsirIdent "Array" st out
@@ -961,31 +981,31 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 let args : int array = Array.zeroCreate 1
                 args.[0] <- vId
                 emitJsirCallIds fillId args 1 st out
-            elif ck = CK_CTOR_SOME then
+            | CK_CTOR_SOME ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "__clef_some" a0 st out
-            elif ck = CK_CTOR_OK then
+            | CK_CTOR_OK ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "__clef_ok" a0 st out
-            elif ck = CK_CTOR_ERR then
+            | CK_CTOR_ERR ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "__clef_err" a0 st out
-            elif ck = CK_FST then
+            | CK_FST ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let z0 = emitJsirNumLit 0 st out
                 emitJsirMemberIdx a0 z0 st out
-            elif ck = CK_SND then
+            | CK_SND ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let o1 = emitJsirNumLit 1 st out
                 emitJsirMemberIdx a0 o1 st out
-            elif ck = CK_CAST_INT || ck = CK_FLOAT_CONV then
+            | CK_CAST_INT | CK_FLOAT_CONV ->
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 emitJsirCall1 "Number" a0 st out
-            elif ck = CK_BITS_SHR_U then
+            | CK_BITS_SHR_U ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let a1 = emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
                 emitJsirBin ">>>" a0 a1 st out
-            elif ck = CK_CTOR_DU then
+            | CK_CTOR_DU ->
                 let dci = ast.[o + 5]
                 let co = SYM_DU_CASE_BASE + dci * 8
                 let tag = sym.[co + 3]
@@ -1030,42 +1050,24 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 emitJsirExprsEnd pIds (fldCnt + 1) st out
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
-            elif ck = CK_IGNORE then
+            | CK_IGNORE ->
                 if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 else emitJsirNumLit 0 st out
-            elif ck = CK_OPT_ISSOME then
+            | CK_OPT_ISSOME | CK_RES_ISERR ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let tg = emitJsirMember a0 "tag" st out
                 let one = emitJsirNumLit 1 st out
                 emitJsirBin "===" tg one st out
-            elif ck = CK_OPT_ISNONE then
+            | CK_OPT_ISNONE | CK_RES_ISOK ->
                 let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let tg = emitJsirMember a0 "tag" st out
                 let z0 = emitJsirNumLit 0 st out
                 emitJsirBin "===" tg z0 st out
-            elif ck = CK_RES_ISOK then
-                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                let tg = emitJsirMember a0 "tag" st out
-                let z0 = emitJsirNumLit 0 st out
-                emitJsirBin "===" tg z0 st out
-            elif ck = CK_RES_ISERR then
-                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                let tg = emitJsirMember a0 "tag" st out
-                let one = emitJsirNumLit 1 st out
-                emitJsirBin "===" tg one st out
-            elif ck = CK_OPT_DEFAULT then
+            | CK_OPT_DEFAULT ->
                 let d0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
                 let o1 = emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
                 emitJsirCall2 "__clef_opt_default" d0 o1 st out
-            elif ck = CK_USER && ast.[o + 5] >= 0 then
-                let calleeId = emitJsirFnIdent ast.[o + 5] src sym st out
-                let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
-                let mutable i = 0
-                while i < argCnt do
-                    aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
-                    i <- i + 1
-                emitJsirCallIds calleeId aIds argCnt st out
-            else
+            | _ ->
                 let calleeId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
                 let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
                 let mutable i = 0
@@ -1073,7 +1075,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                     aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
                     i <- i + 1
                 emitJsirCallIds calleeId aIds argCnt st out
-        elif k = NK_MATCH then
+        | NK_MATCH ->
             let scrutN = ast.[o + 1]
             let armStart = ast.[o + 2]
             let armCnt = ast.[o + 3]
@@ -1219,7 +1221,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             let args : int array = Array.zeroCreate 1
             args.[0] <- scrutId
             emitJsirCallIds pId args 1 st out
-        else
+        | _ ->
             emitJsirNumLit 0 st out
 
 /// Emit the Clef Declared Boundary Preamble in genuine Google `jsir`/`jshir` MLIR (`spec/javascript-boundary.md §3-§8`).
@@ -2112,8 +2114,8 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: int array) (ast: int array
         v
     else
         let o = nid * 8
-        let k = ast.[o]
-        if k = NK_INT then
+        match ast.[o] with
+        | NK_INT ->
             let v = freshSsa st
             emitStr out st "      "
             emitSsa out st v
@@ -2121,7 +2123,7 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: int array) (ast: int array
             emitInt out st (parseIntVal src tok ast.[o + 1])
             emitStr out st " : i64\n"
             v
-        elif k = NK_VAR then
+        | NK_VAR ->
             let ti = ast.[o + 1]
             let v = freshSsa st
             emitStr out st "      "
@@ -2132,28 +2134,28 @@ let rec emitGpuExpr (nid: int) (src: int array) (tok: int array) (ast: int array
             emitStr out st ", %c0_gpu : i64\n"
             let _ = z
             v
-        elif k = NK_BINOP then
+        | NK_BINOP ->
             let lv = emitGpuExpr ast.[o + 2] src tok ast ex st out
             let rv = emitGpuExpr ast.[o + 3] src tok ast ex st out
-            let op = ast.[o + 1]
             let r = freshSsa st
             emitStr out st "      "
             emitSsa out st r
-            if op = TK_MINUS then emitStr out st " = arith.subi "
-            elif op = TK_STAR then emitStr out st " = arith.muli "
-            elif op = TK_SLASH then emitStr out st " = arith.divsi "
-            else emitStr out st " = arith.addi "
+            match ast.[o + 1] with
+            | TK_MINUS -> emitStr out st " = arith.subi "
+            | TK_STAR -> emitStr out st " = arith.muli "
+            | TK_SLASH -> emitStr out st " = arith.divsi "
+            | _ -> emitStr out st " = arith.addi "
             emitSsa out st lv
             emitStr out st ", "
             emitSsa out st rv
             emitStr out st " : i64\n"
             r
-        elif k = NK_BLOCK then
+        | NK_BLOCK ->
             let bStart = ast.[o + 1]
             let bCnt = ast.[o + 2]
             if bCnt > 0 then emitGpuExpr ex.[bStart + bCnt - 1] src tok ast ex st out
             else emitGpuExpr (-1) src tok ast ex st out
-        else
+        | _ ->
             let v = freshSsa st
             emitStr out st "      "
             emitSsa out st v
