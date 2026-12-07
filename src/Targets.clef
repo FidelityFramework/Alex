@@ -289,6 +289,96 @@ let emitJsirVarDeclInit (kind: string) (name: string) (valId: int) (st: int arra
     emitStr out st ") : (!jsir.any) -> ()\n"
     emitStr out st "  }) : () -> ()\n"
 
+let emitJsirFnNameRaw (fi: int) (src: int array) (sym: int array) (st: int array) (out: int array) : unit =
+    let fo = SYM_FN_BASE + fi * 8
+    let flags = sym.[fo + 6]
+    let ownerTag = (flags >>> 16) &&& 4095
+    if ownerTag > 0 then
+        let mo = SYM_MOD_BASE + (ownerTag - 1) * 6
+        emitSlice out st src sym.[mo] sym.[mo + 1]
+        emitStr out st "__"
+    emitSlice out st src sym.[fo] sym.[fo + 1]
+
+let emitJsirFnIdent (fi: int) (src: int array) (sym: int array) (st: int array) (out: int array) : int =
+    let id = emitJsirSsaDef st out
+    emitStr out st "\"jsir.identifier\"() <{name = \""
+    emitJsirFnNameRaw fi src sym st out
+    emitStr out st "\"}> : () -> !jsir.any\n"
+    id
+
+let emitJsirExternNameLit (cfi: int) (src: int array) (tok: int array) (sym: int array) (st: int array) (out: int array) : int =
+    let cfo = SYM_FN_BASE + cfi * 8
+    let cSymTok = sym.[cfo + 7]
+    if cSymTok >= 0 && tokLen tok cSymTok >= 2 then
+        let id = emitJsirSsaDef st out
+        emitStr out st "\"jsir.string_literal\"() <{value = "
+        emitSlice out st src (tokStart tok cSymTok) (tokLen tok cSymTok)
+        emitStr out st "}> : () -> !jsir.any\n"
+        id
+    else
+        let id = emitJsirSsaDef st out
+        emitStr out st "\"jsir.string_literal\"() <{value = \""
+        emitSlice out st src sym.[cfo] sym.[cfo + 1]
+        emitStr out st "\"}> : () -> !jsir.any\n"
+        id
+
+let isJsirOptTy (ty: int) : bool =
+    ty >= TY_OPT_BASE && ty < TY_RES_BASE
+
+let isJsirNestedOptTy (ty: int) (sym: int array) : bool =
+    if ty >= TY_OPT_BASE && ty < TY_RES_BASE then
+        let inner = sym.[SYM_OPT_BASE + (ty - TY_OPT_BASE)]
+        inner >= TY_OPT_BASE && inner < TY_RES_BASE
+    else false
+
+let wrapJsirOutboundArg (valId: int) (paramTy: int) (sym: int array) (st: int array) (out: int array) : int =
+    if isJsirNestedOptTy paramTy sym then emitJsirCall1 "__clef_out_opt_null" valId st out
+    elif isJsirOptTy paramTy then emitJsirCall1 "__clef_out_opt" valId st out
+    elif paramTy >= TY_FN_BASE && paramTy < TY_TVAR_BASE then
+        // `spec/javascript-boundary.md` §3.3: narrow primitive inbound arguments to Clef callbacks at entry
+        let so = SYM_FNSIG_BASE + (paramTy - TY_FN_BASE) * 8
+        let pCnt = sym.[so]
+        if pCnt = 1 then
+            let p0 = sym.[so + 3]
+            if p0 = TY_INT then
+                let nf = emitJsirIdent "__clef_narrow_int" st out
+                emitJsirCall2 "__clef_wrap_cb1" valId nf st out
+            elif p0 = TY_STR then
+                let nf = emitJsirIdent "__clef_narrow_string" st out
+                emitJsirCall2 "__clef_wrap_cb1" valId nf st out
+            elif p0 = TY_BOOL then
+                let nf = emitJsirIdent "__clef_narrow_bool" st out
+                emitJsirCall2 "__clef_wrap_cb1" valId nf st out
+            else valId
+        else valId
+    else valId
+
+let wrapJsirInboundRet (valId: int) (retTy: int) (isTier0: bool) (sym: int array) (st: int array) (out: int array) : int =
+    if isTier0 then
+        if isJsirNestedOptTy retTy sym then emitJsirCall1 "__clef_in_opt_null" valId st out
+        elif isJsirOptTy retTy then emitJsirCall1 "__clef_in_opt" valId st out
+        else valId
+    elif retTy >= TY_RES_BASE && retTy < TY_FN_BASE then
+        let okTy = sym.[SYM_RES_BASE + (retTy - TY_RES_BASE) * 2]
+        if isJsirNestedOptTy okTy sym then
+            let fnId = emitJsirIdent "__clef_in_opt_null" st out
+            emitJsirCall2 "__clef_map_ok" valId fnId st out
+        elif isJsirOptTy okTy then
+            let fnId = emitJsirIdent "__clef_in_opt" st out
+            emitJsirCall2 "__clef_map_ok" valId fnId st out
+        else valId
+    else valId
+
+let emitJsirHostGet (fi: int) (src: int array) (tok: int array) (sym: int array) (st: int array) (out: int array) : int =
+    let fo = SYM_FN_BASE + fi * 8
+    let flags = sym.[fo + 6]
+    let isTier0 = (flags &&& FN_FLAG_JS_TIER0) <> 0
+    let nameId = emitJsirExternNameLit fi src tok sym st out
+    let rawId =
+        if isTier0 then emitJsirCall1 "__clef_get_host_t0" nameId st out
+        else emitJsirCall1 "__clef_get_host" nameId st out
+    wrapJsirInboundRet rawId sym.[fo + 5] isTier0 sym st out
+
 let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : int =
     if nid < 0 then
         emitJsirNumLit 0 st out
@@ -326,6 +416,16 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 emitStr out st ") : (!jsir.any) -> ()\n"
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
+            elif vk = 3 then
+                emitJsirFnIdent ast.[o + 5] src sym st out
+            elif vk = 6 then
+                let fi = ast.[o + 5]
+                if (sym.[SYM_FN_BASE + fi * 8 + 6] &&& FN_FLAG_JS_EXTERN) <> 0 then
+                    emitJsirHostGet fi src tok sym st out
+                else
+                    let fId = emitJsirFnIdent fi src sym st out
+                    let emptyA : int array = Array.zeroCreate 1
+                    emitJsirCallIds fId emptyA 0 st out
             else
                 emitJsirIdentSlice src (tokStart tok ti) (tokLen tok ti) st out
         elif k = NK_UNARY then
@@ -558,9 +658,15 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
         elif k = NK_FIELD then
             let fk = ast.[o + 4]
             if fk = 2 then
+                emitJsirFnIdent ast.[o + 5] src sym st out
+            elif fk = 3 then
                 let fi = ast.[o + 5]
-                let fo = SYM_FN_BASE + fi * 8
-                emitJsirIdentSlice src sym.[fo] sym.[fo + 1] st out
+                if (sym.[SYM_FN_BASE + fi * 8 + 6] &&& FN_FLAG_JS_EXTERN) <> 0 then
+                    emitJsirHostGet fi src tok sym st out
+                else
+                    let fId = emitJsirFnIdent fi src sym st out
+                    let emptyA : int array = Array.zeroCreate 1
+                    emitJsirCallIds fId emptyA 0 st out
             else
                 let objId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
                 let fTok = ast.[o + 2]
@@ -716,45 +822,27 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
             let argStart = ast.[o + 2]
             let argCnt = ast.[o + 3]
             if ck = CK_USER && ast.[o + 5] >= 0 && (sym.[SYM_FN_BASE + ast.[o + 5] * 8 + 6] &&& FN_FLAG_JS_EXTERN) <> 0 then
-                // `[<JsExtern("hostFn")>]` lowers directly through `__clef_call_host` boundary membrane!
+                // `[<JsExtern(...)>]` lowers through `__clef_call_host` (Tier 1-3) or `__clef_call_host_t0` (Tier 0)!
                 let cfi = ast.[o + 5]
                 let cfo = SYM_FN_BASE + cfi * 8
-                let cSymTok = sym.[cfo + 7]
-                let nameId =
-                    if cSymTok >= 0 && tokLen tok cSymTok >= 2 then
-                        // Strip quotes from string token literal
-                        let id = emitJsirSsaDef st out
-                        emitStr out st "\"jsir.string_literal\"() <{value = "
-                        emitSlice out st src (tokStart tok cSymTok) (tokLen tok cSymTok)
-                        emitStr out st "}> : () -> !jsir.any\n"
-                        id
-                    else
-                        let id = emitJsirSsaDef st out
-                        emitStr out st "\"jsir.string_literal\"() <{value = \""
-                        emitSlice out st src sym.[cfo] sym.[cfo + 1]
-                        emitStr out st "\"}> : () -> !jsir.any\n"
-                        id
-                let argValId =
-                    if argCnt = 0 then emitJsirNumLit 0 st out
-                    elif argCnt = 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
-                    else
-                        let eIds : int array = Array.zeroCreate argCnt
-                        let mutable ai = 0
-                        while ai < argCnt do
-                            eIds.[ai] <- emitJsirExpr ex.[argStart + ai] src tok ast ex sym strBuf st out
-                            ai <- ai + 1
-                        let aId = emitJsirSsaDef st out
-                        emitStr out st "\"jsir.array_expression\"("
-                        let mutable aj = 0
-                        while aj < argCnt do
-                            if aj > 0 then emitStr out st ", "
-                            emitSsa out st eIds.[aj]
-                            aj <- aj + 1
-                        emitStr out st ") : ("
-                        emitJsirAnyTypes argCnt st out
-                        emitStr out st ") -> !jsir.any\n"
-                        aId
-                emitJsirCall2 "__clef_call_host" nameId argValId st out
+                let cFlags = sym.[cfo + 6]
+                let isTier0 = (cFlags &&& FN_FLAG_JS_TIER0) <> 0
+                let pStart = sym.[cfo + 3]
+                let pCnt = sym.[cfo + 4]
+                let nameId = emitJsirExternNameLit cfi src tok sym st out
+                let dropUnit = argCnt = 1 && pCnt = 1 && ast.[ex.[pStart] * 8 + 6] = TY_UNIT
+                let realArgCnt = if dropUnit then 0 else argCnt
+                let callArgs : int array = Array.zeroCreate (1 + realArgCnt)
+                callArgs.[0] <- nameId
+                let mutable ai = 0
+                while ai < realArgCnt do
+                    let rawArg = emitJsirExpr ex.[argStart + ai] src tok ast ex sym strBuf st out
+                    let pTy = if ai < pCnt then ast.[ex.[pStart + ai] * 8 + 6] else TY_UNKNOWN
+                    callArgs.[1 + ai] <- wrapJsirOutboundArg rawArg pTy sym st out
+                    ai <- ai + 1
+                let hostFn = emitJsirIdent (if isTier0 then "__clef_call_host_t0" else "__clef_call_host") st out
+                let rawRes = emitJsirCallIds hostFn callArgs (1 + realArgCnt) st out
+                wrapJsirInboundRet rawRes sym.[cfo + 5] isTier0 sym st out
             elif ck = CK_CON_WRITELN then
                 let a0 = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirStrConst "" st out
                 let conId = emitJsirIdent "console" st out
@@ -873,6 +961,41 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: int array) (ast: int arra
                 emitJsirExprsEnd pIds (fldCnt + 1) st out
                 emitStr out st "  }) : () -> !jsir.any\n"
                 objId
+            elif ck = CK_IGNORE then
+                if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                else emitJsirNumLit 0 st out
+            elif ck = CK_OPT_ISSOME then
+                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let tg = emitJsirMember a0 "tag" st out
+                let one = emitJsirNumLit 1 st out
+                emitJsirBin "===" tg one st out
+            elif ck = CK_OPT_ISNONE then
+                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let tg = emitJsirMember a0 "tag" st out
+                let z0 = emitJsirNumLit 0 st out
+                emitJsirBin "===" tg z0 st out
+            elif ck = CK_RES_ISOK then
+                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let tg = emitJsirMember a0 "tag" st out
+                let z0 = emitJsirNumLit 0 st out
+                emitJsirBin "===" tg z0 st out
+            elif ck = CK_RES_ISERR then
+                let a0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let tg = emitJsirMember a0 "tag" st out
+                let one = emitJsirNumLit 1 st out
+                emitJsirBin "===" tg one st out
+            elif ck = CK_OPT_DEFAULT then
+                let d0 = emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out
+                let o1 = emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                emitJsirCall2 "__clef_opt_default" d0 o1 st out
+            elif ck = CK_USER && ast.[o + 5] >= 0 then
+                let calleeId = emitJsirFnIdent ast.[o + 5] src sym st out
+                let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
+                let mutable i = 0
+                while i < argCnt do
+                    aIds.[i] <- emitJsirExpr ex.[argStart + i] src tok ast ex sym strBuf st out
+                    i <- i + 1
+                emitJsirCallIds calleeId aIds argCnt st out
             else
                 let calleeId = emitJsirExpr ast.[o + 1] src tok ast ex sym strBuf st out
                 let aIds : int array = Array.zeroCreate (if argCnt > 0 then argCnt else 1)
@@ -1147,7 +1270,7 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirReturn o3 st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export function __clef_in_opt(v) { return v === undefined ? __clef_none() : __clef_some(v); }
+    // export function __clef_in_opt(v) { return (v === undefined || v === null) ? __clef_none() : __clef_some(v); }
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_in_opt\">}> ({\n"
     let p4 = emitJsirIdentRef "v" st out
@@ -1156,7 +1279,18 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
     let v4 = emitJsirIdent "v" st out
     let u4 = emitJsirIdent "undefined" st out
-    let c4 = emitJsirBin "===" v4 u4 st out
+    let c4a = emitJsirBin "===" v4 u4 st out
+    let c4 = emitJsirSsaDef st out
+    emitStr out st "\"jshir.logical_expression\"("
+    emitSsa out st c4a
+    emitStr out st ") <{operator_ = \"||\"}> ({\n"
+    let v4n = emitJsirIdent "v" st out
+    let nl4 = emitJsirSsaDef st out
+    emitStr out st "\"jsir.null_literal\"() : () -> !jsir.any\n"
+    let c4b = emitJsirBin "===" v4n nl4 st out
+    emitStr out st "  \"jsir.expr_region_end\"("
+    emitSsa out st c4b
+    emitStr out st ") : (!jsir.any) -> ()\n  }) : (!jsir.any) -> !jsir.any\n"
     let t4 = emitJsirSsaDef st out
     emitStr out st "\"jshir.conditional_expression\"("
     emitSsa out st c4
@@ -1241,6 +1375,126 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirReturn vv6 st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
+    // export function __clef_out_opt(o) { if (o.tag === 0) return undefined; return o.value; }
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_out_opt\">}> ({\n"
+    let p6o = emitJsirIdentRef "o" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p6o
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let o6o1 = emitJsirIdent "o" st out
+    let t6o1 = emitJsirMember o6o1 "tag" st out
+    let z6o1 = emitJsirNumLit 0 st out
+    let c6o1 = emitJsirBin "===" t6o1 z6o1 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st c6o1
+    emitStr out st ") ({\n"
+    let u6o1 = emitJsirIdent "undefined" st out
+    emitJsirReturn u6o1 st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let o6o2 = emitJsirIdent "o" st out
+    let v6o2 = emitJsirMember o6o2 "value" st out
+    emitJsirReturn v6o2 st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export function __clef_opt_default(d, o) { if (o.tag === 1) return o.value; return d; }
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_opt_default\">}> ({\n"
+    let p6da = emitJsirIdentRef "d" st out
+    let p6db = emitJsirIdentRef "o" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p6da
+    emitStr out st ", "
+    emitSsa out st p6db
+    emitStr out st ") : (!jsir.any, !jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let o6d1 = emitJsirIdent "o" st out
+    let t6d1 = emitJsirMember o6d1 "tag" st out
+    let one6d = emitJsirNumLit 1 st out
+    let c6d1 = emitJsirBin "===" t6d1 one6d st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st c6d1
+    emitStr out st ") ({\n"
+    let o6d2 = emitJsirIdent "o" st out
+    let v6d2 = emitJsirMember o6d2 "value" st out
+    emitJsirReturn v6d2 st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let d6d = emitJsirIdent "d" st out
+    emitJsirReturn d6d st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export function __clef_map_ok(res, f) { if (res.tag === 0) return __clef_ok(f(res.value)); return res; }
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_map_ok\">}> ({\n"
+    let p6ma = emitJsirIdentRef "res" st out
+    let p6mb = emitJsirIdentRef "f" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p6ma
+    emitStr out st ", "
+    emitSsa out st p6mb
+    emitStr out st ") : (!jsir.any, !jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let r6m1 = emitJsirIdent "res" st out
+    let t6m1 = emitJsirMember r6m1 "tag" st out
+    let z6m1 = emitJsirNumLit 0 st out
+    let c6m1 = emitJsirBin "===" t6m1 z6m1 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st c6m1
+    emitStr out st ") ({\n"
+    let f6m = emitJsirIdent "f" st out
+    let r6m2 = emitJsirIdent "res" st out
+    let v6m = emitJsirMember r6m2 "value" st out
+    let fa6m : int array = Array.zeroCreate 1
+    fa6m.[0] <- v6m
+    let mv6m = emitJsirCallIds f6m fa6m 1 st out
+    let ok6m = emitJsirCall1 "__clef_ok" mv6m st out
+    emitJsirReturn ok6m st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let r6m3 = emitJsirIdent "res" st out
+    emitJsirReturn r6m3 st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export function __clef_wrap_cb1(cb, narrow) { return (a0) => { const r = narrow(a0); if (r.tag === 0) return cb(r.value); return undefined; }; }
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_wrap_cb1\">}> ({\n"
+    let p6ca = emitJsirIdentRef "cb" st out
+    let p6cb = emitJsirIdentRef "narrow" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p6ca
+    emitStr out st ", "
+    emitSsa out st p6cb
+    emitStr out st ") : (!jsir.any, !jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let fn6c = emitJsirSsaDef st out
+    emitStr out st "\"jsir.arrow_function_expression\"() <{async = false, generator = false}> ({\n"
+    let p6c0 = emitJsirIdentRef "a0" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p6c0
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let n6c = emitJsirIdent "narrow" st out
+    let a6c = emitJsirIdent "a0" st out
+    let na6c : int array = Array.zeroCreate 1
+    na6c.[0] <- a6c
+    let rVal6c = emitJsirCallIds n6c na6c 1 st out
+    emitJsirVarDeclInit "const" "r" rVal6c st out
+    let r6c1 = emitJsirIdent "r" st out
+    let t6c1 = emitJsirMember r6c1 "tag" st out
+    let z6c1 = emitJsirNumLit 0 st out
+    let c6c1 = emitJsirBin "===" t6c1 z6c1 st out
+    emitStr out st "  \"jshir.if_statement\"("
+    emitSsa out st c6c1
+    emitStr out st ") ({\n"
+    let cb6c = emitJsirIdent "cb" st out
+    let r6c2 = emitJsirIdent "r" st out
+    let v6c2 = emitJsirMember r6c2 "value" st out
+    let ca6c : int array = Array.zeroCreate 1
+    ca6c.[0] <- v6c2
+    let cv6c = emitJsirCallIds cb6c ca6c 1 st out
+    emitJsirReturn cv6c st out
+    emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
+    let u6c = emitJsirIdent "undefined" st out
+    emitJsirReturn u6c st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : () -> !jsir.any\n"
+    emitJsirReturn fn6c st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
     // export function __clef_narrow_int(v)
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_narrow_int\">}> ({\n"
@@ -1323,11 +1577,15 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirReturn err9 st out
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export function __clef_call_host(fnName, arg) — synchronous host membrane via `jshir.try_statement`
+    // export function __clef_call_host(fnName, ...args) — synchronous host membrane via `jshir.try_statement`
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_call_host\">}> ({\n"
     let p10a = emitJsirIdentRef "fnName" st out
-    let p10b = emitJsirIdentRef "arg" st out
+    let p10bRaw = emitJsirIdentRef "args" st out
+    let p10b = emitJsirSsaDef st out
+    emitStr out st "\"jsir.rest_element_ref\"("
+    emitSsa out st p10bRaw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
     emitStr out st "  \"jsir.exprs_region_end\"("
     emitSsa out st p10a
     emitStr out st ", "
@@ -1372,9 +1630,13 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirReturn herr10 st out
     emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
     let h10b = emitJsirIdent "h" st out
-    let a10 = emitJsirIdent "arg" st out
+    let a10Raw = emitJsirIdent "args" st out
+    let a10Sp = emitJsirSsaDef st out
+    emitStr out st "\"jsir.spread_element\"("
+    emitSsa out st a10Raw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
     let ha10 : int array = Array.zeroCreate 1
-    ha10.[0] <- a10
+    ha10.[0] <- a10Sp
     let res10 = emitJsirCallIds h10b ha10 1 st out
     let ok10 = emitJsirCall1 "__clef_ok" res10 st out
     emitJsirReturn ok10 st out
@@ -1392,11 +1654,86 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : (!jsir.any) -> ()\n  }, {\n  }) : () -> ()\n"
     emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
 
-    // export async function __clef_call_host_async(fnName, arg) — async Promise rejection membrane via `jshir.try_statement` + `jsir.await_expression`
+    // export function __clef_call_host_t0(fnName, ...args) — Tier-0 Proven Elision direct host call (no try/catch, no Result wrap)
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_call_host_t0\">}> ({\n"
+    let p10ta = emitJsirIdentRef "fnName" st out
+    let p10tbRaw = emitJsirIdentRef "args" st out
+    let p10tb = emitJsirSsaDef st out
+    emitStr out st "\"jsir.rest_element_ref\"("
+    emitSsa out st p10tbRaw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p10ta
+    emitStr out st ", "
+    emitSsa out st p10tb
+    emitStr out st ") : (!jsir.any, !jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let gt10t = emitJsirIdent "globalThis" st out
+    let ch10t = emitJsirMember gt10t "__clefHost" st out
+    let fn10t = emitJsirIdent "fnName" st out
+    let h10t = emitJsirMemberIdx ch10t fn10t st out
+    let a10tRaw = emitJsirIdent "args" st out
+    let a10tSp = emitJsirSsaDef st out
+    emitStr out st "\"jsir.spread_element\"("
+    emitSsa out st a10tRaw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
+    let ha10t : int array = Array.zeroCreate 1
+    ha10t.[0] <- a10tSp
+    let res10t = emitJsirCallIds h10t ha10t 1 st out
+    emitJsirReturn res10t st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export function __clef_get_host(name) — guarded Tier 1-3 host global singleton lookup
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_get_host\">}> ({\n"
+    let p10ga = emitJsirIdentRef "name" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p10ga
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    emitStr out st "  \"jshir.try_statement\"() ({\n  \"jshir.block_statement\"() ({\n"
+    let gt10g = emitJsirIdent "globalThis" st out
+    let ch10g = emitJsirMember gt10g "__clefHost" st out
+    let nm10g = emitJsirIdent "name" st out
+    let val10g = emitJsirMemberIdx ch10g nm10g st out
+    let ok10g = emitJsirCall1 "__clef_ok" val10g st out
+    emitJsirReturn ok10g st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n"
+    let ex10g = emitJsirIdentRef "ex" st out
+    emitStr out st "  \"jshir.catch_clause\"("
+    emitSsa out st ex10g
+    emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+    let exr10g = emitJsirIdent "ex" st out
+    let exs10g = emitJsirCall1 "String" exr10g st out
+    let pfx10g = emitJsirStrConst "host get threw: " st out
+    let cmsg10g = emitJsirBin "+" pfx10g exs10g st out
+    let cerr10g = emitJsirCall1 "__clef_err" cmsg10g st out
+    emitJsirReturn cerr10g st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : (!jsir.any) -> ()\n  }, {\n  }) : () -> ()\n"
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export function __clef_get_host_t0(name) — Tier-0 direct host global singleton lookup
+    emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
+    emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \"__clef_get_host_t0\">}> ({\n"
+    let p10gt = emitJsirIdentRef "name" st out
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st p10gt
+    emitStr out st ") : (!jsir.any) -> ()\n  }, {\n  \"jshir.block_statement\"() ({\n"
+    let gt10gt = emitJsirIdent "globalThis" st out
+    let ch10gt = emitJsirMember gt10gt "__clefHost" st out
+    let nm10gt = emitJsirIdent "name" st out
+    let val10gt = emitJsirMemberIdx ch10gt nm10gt st out
+    emitJsirReturn val10gt st out
+    emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
+
+    // export async function __clef_call_host_async(fnName, ...args) — async Promise rejection membrane via `jshir.try_statement` + `jsir.await_expression`
     emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
     emitStr out st "  \"jsir.function_declaration\"() <{async = true, generator = false, id = #jsir.identifier<name = \"__clef_call_host_async\">}> ({\n"
     let p11a = emitJsirIdentRef "fnName" st out
-    let p11b = emitJsirIdentRef "arg" st out
+    let p11bRaw = emitJsirIdentRef "args" st out
+    let p11b = emitJsirSsaDef st out
+    emitStr out st "\"jsir.rest_element_ref\"("
+    emitSsa out st p11bRaw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
     emitStr out st "  \"jsir.exprs_region_end\"("
     emitSsa out st p11a
     emitStr out st ", "
@@ -1441,9 +1778,13 @@ let emitJsirPreamble (st: int array) (out: int array) : unit =
     emitJsirReturn herr11 st out
     emitStr out st "  }, {\n  }) : (!jsir.any) -> ()\n"
     let h11b = emitJsirIdent "h" st out
-    let a11 = emitJsirIdent "arg" st out
+    let a11Raw = emitJsirIdent "args" st out
+    let a11Sp = emitJsirSsaDef st out
+    emitStr out st "\"jsir.spread_element\"("
+    emitSsa out st a11Raw
+    emitStr out st ") : (!jsir.any) -> !jsir.any\n"
     let ha11 : int array = Array.zeroCreate 1
-    ha11.[0] <- a11
+    ha11.[0] <- a11Sp
     let prom11 = emitJsirCallIds h11b ha11 1 st out
     let aw11 = emitJsirSsaDef st out
     emitStr out st "\"jsir.await_expression\"("
@@ -1517,7 +1858,7 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int ar
             let pCnt = sym.[fo + 4]
             emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
             emitStr out st "  \"jsir.function_declaration\"() <{async = false, generator = false, id = #jsir.identifier<name = \""
-            emitSlice out st src sym.[fo] sym.[fo + 1]
+            emitJsirFnNameRaw fi src sym st out
             emitStr out st "\">}> ({\n"
             let pIds : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
             let mutable pi = 0
