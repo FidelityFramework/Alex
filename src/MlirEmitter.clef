@@ -7047,6 +7047,17 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
                     li <- li + 1
                 emitStr out st "]>\n"
         mpi <- mpi + 1
+    // Emit call-by-need memoization globals for non-trivial 0-parameter module bindings
+    let mutable mgi = 0
+    while mgi < fnCnt do
+        if fnNeedsGlobalMemo mgi ast sym st then
+            emitStr out st "  memref.global \"private\" @__clef_memo_state_"
+            emitInt out st mgi
+            emitStr out st " : memref<1xi8> = dense<0>\n"
+            emitStr out st "  memref.global \"private\" @__clef_memo_val_"
+            emitInt out st mgi
+            emitStr out st " : memref<1xi64> = dense<0>\n"
+        mgi <- mgi + 1
     // Emit every top-level function, nested-module function, lifted lambda & extern wrapper
     let mutable fi2 = 0
     while fi2 < fnCnt do
@@ -7154,13 +7165,109 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
                     ci <- ci + 1
                 if (eLamFlags &&& LAM_FLAG_REC) <> 0 && sym.[fo + 1] > 0 then
                     pushLocal sym st sym.[fo] sym.[fo + 1] ast.[dn * 8 + 6] envParamSsa
-            let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
-            let bS = emitCoerce sym out st 2 bS0 ast.[bodyN * 8 + 6] retTy
-            emitStr out st "    func.return "
-            emitSsa out st bS
-            emitStr out st " : "
-            emitMlirType sym out st retTy
-            emitStr out st "\n"
+            if fnNeedsGlobalMemo fi2 ast sym st then
+                let gState = freshSsa st
+                emitIndent out st 2
+                emitSsa out st gState
+                emitStr out st " = memref.get_global @__clef_memo_state_"
+                emitInt out st fi2
+                emitStr out st " : memref<1xi8>\n"
+                let gVal = freshSsa st
+                emitIndent out st 2
+                emitSsa out st gVal
+                emitStr out st " = memref.get_global @__clef_memo_val_"
+                emitInt out st fi2
+                emitStr out st " : memref<1xi64>\n"
+                let c0Idx = emitConstIdx out st 2 0
+                let stByte = freshSsa st
+                emitIndent out st 2
+                emitSsa out st stByte
+                emitStr out st " = memref.load "
+                emitSsa out st gState
+                emitStr out st "["
+                emitSsa out st c0Idx
+                emitStr out st "] : memref<1xi8>\n"
+                let c0Byte = freshSsa st
+                emitIndent out st 2
+                emitSsa out st c0Byte
+                emitStr out st " = arith.constant 0 : i8\n"
+                let isInit = freshSsa st
+                emitIndent out st 2
+                emitSsa out st isInit
+                emitStr out st " = arith.cmpi ne, "
+                emitSsa out st stByte
+                emitStr out st ", "
+                emitSsa out st c0Byte
+                emitStr out st " : i8\n"
+                let resS = freshSsa st
+                emitIndent out st 2
+                emitSsa out st resS
+                emitStr out st " = scf.if "
+                emitSsa out st isInit
+                emitStr out st " -> ("
+                emitMlirType sym out st retTy
+                emitStr out st ") {\n"
+                let rawCached = freshSsa st
+                emitIndent out st 3
+                emitSsa out st rawCached
+                emitStr out st " = memref.load "
+                emitSsa out st gVal
+                emitStr out st "["
+                emitSsa out st c0Idx
+                emitStr out st "] : memref<1xi64>\n"
+                let unpacked = emitUnpackFromI64 sym out st 3 rawCached retTy
+                emitIndent out st 3
+                emitStr out st "scf.yield "
+                emitSsa out st unpacked
+                emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+                emitIndent out st 2
+                emitStr out st "} else {\n"
+                let bS0 = emitExpr bodyN 3 src tok ast ex stk sym strBuf st phgNodes out
+                let bS = emitCoerce sym out st 3 bS0 ast.[bodyN * 8 + 6] retTy
+                let packed = emitPackToI64 sym out st 3 bS retTy
+                emitIndent out st 3
+                emitStr out st "memref.store "
+                emitSsa out st packed
+                emitStr out st ", "
+                emitSsa out st gVal
+                emitStr out st "["
+                emitSsa out st c0Idx
+                emitStr out st "] : memref<1xi64>\n"
+                let c1Byte = freshSsa st
+                emitIndent out st 3
+                emitSsa out st c1Byte
+                emitStr out st " = arith.constant 1 : i8\n"
+                emitIndent out st 3
+                emitStr out st "memref.store "
+                emitSsa out st c1Byte
+                emitStr out st ", "
+                emitSsa out st gState
+                emitStr out st "["
+                emitSsa out st c0Idx
+                emitStr out st "] : memref<1xi8>\n"
+                emitIndent out st 3
+                emitStr out st "scf.yield "
+                emitSsa out st bS
+                emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+                emitIndent out st 2
+                emitStr out st "}\n"
+                emitStr out st "    func.return "
+                emitSsa out st resS
+                emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+            else
+                let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
+                let bS = emitCoerce sym out st 2 bS0 ast.[bodyN * 8 + 6] retTy
+                emitStr out st "    func.return "
+                emitSsa out st bS
+                emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
             emitStr out st "  }\n"
             st.[ST_C0_I64] <- 0
             st.[ST_C1_I64] <- 0
@@ -7182,8 +7289,23 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
         let retTy = sym.[fo + 5]
         let takesArgv = pCnt = 1 && ast.[ex.[pStart] * 8 + 6] = TY_STR_ARR
         st.[ST_SSA] <- 0
+        let eagerFns : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+        let eagerCnt = collectEagerGlobalsSorted sym st eagerFns
         if takesArgv then
             emitStr out st "  func.func @main(%argc: i32, %argv: index) -> i32 {\n"
+            let mutable ei0 = 0
+            while ei0 < eagerCnt do
+                let efi = eagerFns.[ei0]
+                let eRetTy = sym.[SYM_FN_BASE + efi * 8 + 5]
+                let es = freshSsa st
+                emitStr out st "    "
+                emitSsa out st es
+                emitStr out st " = func.call "
+                emitFnSymName efi src sym out st
+                emitStr out st "() : () -> "
+                emitMlirType sym out st eRetTy
+                emitStr out st "\n"
+                ei0 <- ei0 + 1
             emitStr out st "    %c1_32 = arith.constant 1 : i32\n"
             emitStr out st "    %c0_32 = arith.constant 0 : i32\n"
             emitStr out st "    %sub1 = arith.subi %argc, %c1_32 : i32\n"
@@ -7209,6 +7331,19 @@ let emitFile (src: int array) (tok: int array) (ast: int array) (ex: int array) 
             emitStr out st "\n"
         else
             emitStr out st "  func.func @main() -> i32 {\n"
+            let mutable ei1 = 0
+            while ei1 < eagerCnt do
+                let efi = eagerFns.[ei1]
+                let eRetTy = sym.[SYM_FN_BASE + efi * 8 + 5]
+                let es = freshSsa st
+                emitStr out st "    "
+                emitSsa out st es
+                emitStr out st " = func.call "
+                emitFnSymName efi src sym out st
+                emitStr out st "() : () -> "
+                emitMlirType sym out st eRetTy
+                emitStr out st "\n"
+                ei1 <- ei1 + 1
             if pCnt = 1 then
                 emitStr out st "    %u0 = arith.constant 0 : i32\n"
                 emitStr out st "    %rc = func.call @clef_"

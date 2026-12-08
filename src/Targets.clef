@@ -2755,6 +2755,120 @@ let emitJsirBodyExpr (bodyN: int) (src: int array) (tok: int array) (ast: int ar
         let retVal = emitJsirExpr bodyN src tok ast ex sym strBuf st out
         emitJsirReturn retVal st out
 
+let emitJsirMemoIdent (fi: int) (isVal: bool) (isRef: bool) (st: int array) (out: int array) : int =
+    let id = emitJsirSsaDef st out
+    if isRef then emitStr out st "\"jsir.identifier_ref\"() <{name = \"__clef_m_"
+    else emitStr out st "\"jsir.identifier\"() <{name = \"__clef_m_"
+    emitInt out st fi
+    if isVal then emitStr out st "_v\"}> : () -> !jsir.any\n"
+    else emitStr out st "_s\"}> : () -> !jsir.any\n"
+    id
+
+let emitJsirMemoLetZero (fi: int) (isVal: bool) (st: int array) (out: int array) : unit =
+    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+    let rId = emitJsirMemoIdent fi isVal true st out
+    let zId = emitJsirNumLit 0 st out
+    let dId = emitJsirSsaDef st out
+    emitStr out st "\"jsir.variable_declarator\"("
+    emitSsa out st rId
+    emitStr out st ", "
+    emitSsa out st zId
+    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+    emitStr out st "  \"jsir.exprs_region_end\"("
+    emitSsa out st dId
+    emitStr out st ") : (!jsir.any) -> ()\n"
+    emitStr out st "  }) : () -> ()\n"
+
+let emitJsirMemoStore (fi: int) (valId: int) (st: int array) (out: int array) : unit =
+    let vRef = emitJsirMemoIdent fi true true st out
+    let aVal = emitJsirAssign vRef valId st out
+    emitJsirExprStmt aVal st out
+    let sRef = emitJsirMemoIdent fi false true st out
+    let oneId = emitJsirNumLit 1 st out
+    let aSt = emitJsirAssign sRef oneId st out
+    emitJsirExprStmt aSt st out
+
+let emitJsirMemoBodyAssign (fi: int) (bodyN: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (strBuf: int array) (st: int array) (out: int array) : unit =
+    if bodyN >= 0 && ast.[bodyN * 8] = NK_BLOCK then
+        let o = bodyN * 8
+        let bStart = ast.[o + 1]
+        let bCnt = ast.[o + 2]
+        let mutable i = 0
+        while i < bCnt do
+            let sn = ex.[bStart + i]
+            let sk = ast.[sn * 8]
+            if i = bCnt - 1 && sk <> NK_LET && sk <> NK_LET_TUP then
+                let vId = emitJsirExpr sn src tok ast ex sym strBuf st out
+                emitJsirMemoStore fi vId st out
+            elif sk = NK_LET then
+                let nt = ast.[sn * 8 + 1]
+                if nt >= 0 then
+                    emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+                    let rId = emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
+                    let vId = emitJsirExpr ast.[sn * 8 + 4] src tok ast ex sym strBuf st out
+                    let dId = emitJsirSsaDef st out
+                    emitStr out st "\"jsir.variable_declarator\"("
+                    emitSsa out st rId
+                    emitStr out st ", "
+                    emitSsa out st vId
+                    emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                    emitStr out st "  \"jsir.exprs_region_end\"("
+                    emitSsa out st dId
+                    emitStr out st ") : (!jsir.any) -> ()\n"
+                    emitStr out st "  }) : () -> ()\n"
+                else
+                    let vId = emitJsirExpr ast.[sn * 8 + 4] src tok ast ex sym strBuf st out
+                    emitJsirExprStmt vId st out
+                if i = bCnt - 1 then
+                    let zId = emitJsirNumLit 0 st out
+                    emitJsirMemoStore fi zId st out
+            elif sk = NK_LET_TUP then
+                let nStart = ast.[sn * 8 + 1]
+                let arity = ast.[sn * 8 + 2]
+                emitStr out st "  \"jsir.variable_declaration\"() <{kind = \"let\"}> ({\n"
+                let rIds : int array = Array.zeroCreate (if arity > 0 then arity else 1)
+                let mutable ti = 0
+                while ti < arity do
+                    let nt = ex.[nStart + ti]
+                    rIds.[ti] <-
+                        if nt >= 0 then emitJsirIdentRefSlice src (tokStart tok nt) (tokLen tok nt) st out
+                        else emitJsirIdentRef "_u" st out
+                    ti <- ti + 1
+                let patId = emitJsirSsaDef st out
+                emitStr out st "\"jsir.array_pattern_ref\"("
+                let mutable tj = 0
+                while tj < arity do
+                    if tj > 0 then emitStr out st ", "
+                    emitSsa out st rIds.[tj]
+                    tj <- tj + 1
+                emitStr out st ") : ("
+                emitJsirAnyTypes arity st out
+                emitStr out st ") -> !jsir.any\n"
+                let vId = emitJsirExpr ast.[sn * 8 + 3] src tok ast ex sym strBuf st out
+                let dId = emitJsirSsaDef st out
+                emitStr out st "\"jsir.variable_declarator\"("
+                emitSsa out st patId
+                emitStr out st ", "
+                emitSsa out st vId
+                emitStr out st ") : (!jsir.any, !jsir.any) -> !jsir.any\n"
+                emitStr out st "  \"jsir.exprs_region_end\"("
+                emitSsa out st dId
+                emitStr out st ") : (!jsir.any) -> ()\n"
+                emitStr out st "  }) : () -> ()\n"
+                if i = bCnt - 1 then
+                    let zId = emitJsirNumLit 0 st out
+                    emitJsirMemoStore fi zId st out
+            else
+                let vId = emitJsirExpr sn src tok ast ex sym strBuf st out
+                emitJsirExprStmt vId st out
+            i <- i + 1
+        if bCnt = 0 then
+            let zId = emitJsirNumLit 0 st out
+            emitJsirMemoStore fi zId st out
+    else
+        let retVal = emitJsirExpr bodyN src tok ast ex sym strBuf st out
+        emitJsirMemoStore fi retVal st out
+
 let emitJsirHostClass (fi: int) (src: int array) (tok: int array) (ast: int array) (ex: int array) (sym: int array) (st: int array) (out: int array) : unit =
     let fo = SYM_FN_BASE + fi * 8
     let dn = sym.[fo + 2]
@@ -2982,6 +3096,10 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int ar
             let pStart = sym.[fo + 3]
             let pCnt = sym.[fo + 4]
             let isAsyncFn = (flags &&& FN_FLAG_JS_ASYNC) <> 0
+            let isMemoGlobal = fnNeedsGlobalMemo fi ast sym st
+            if isMemoGlobal then
+                emitJsirMemoLetZero fi false st out
+                emitJsirMemoLetZero fi true st out
             sym.[SYM_TC_FLAGS + 4] <- if isAsyncFn then 1 else 0
             emitStr out st "  \"jsir.export_named_declaration\"() ({\n"
             if isAsyncFn then
@@ -3001,7 +3119,19 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int ar
                 pi <- pi + 1
             emitJsirExprsEnd pIds pCnt st out
             emitStr out st "  }, {\n  \"jshir.block_statement\"() ({\n"
-            emitJsirBodyExpr ast.[dn * 8 + 5] src tok ast ex sym strBuf st out
+            if isMemoGlobal then
+                let sCur = emitJsirMemoIdent fi false false st out
+                let z0 = emitJsirNumLit 0 st out
+                let needEval = emitJsirBin "===" sCur z0 st out
+                emitStr out st "  \"jshir.if_statement\"("
+                emitSsa out st needEval
+                emitStr out st ") ({\n  \"jshir.block_statement\"() ({\n"
+                emitJsirMemoBodyAssign fi ast.[dn * 8 + 5] src tok ast ex sym strBuf st out
+                emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }, {\n  }) : (!jsir.any) -> ()\n"
+                let vCur = emitJsirMemoIdent fi true false st out
+                emitJsirReturn vCur st out
+            else
+                emitJsirBodyExpr ast.[dn * 8 + 5] src tok ast ex sym strBuf st out
             emitStr out st "  }, {\n  ^bb0:\n  }) : () -> ()\n  }) : () -> ()\n  }, {\n  ^bb0:\n  }) : () -> ()\n"
             sym.[SYM_TC_FLAGS + 4] <- 0
         fi <- fi + 1
@@ -3030,6 +3160,21 @@ let emitJsirFile (runEntry: bool) (src: int array) (tok: int array) (ast: int ar
             emitStr out st ") : (!jsir.any) -> ()\n"
             emitStr out st "  }) : () -> ()\n"
         fi <- fi + 1
+    // Execute explicit module-level `let x = eager expr` startup frontiers in compilation order before entry
+    let jsEagerFns : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+    let jsEagerCnt = collectEagerGlobalsSorted sym st jsEagerFns
+    let jsSkipBits = FN_FLAG_EXTERN ||| FN_FLAG_LAMBDA ||| FN_FLAG_ERASED ||| FN_FLAG_UNREACHABLE ||| FN_FLAG_GENERIC_TMPL ||| FN_FLAG_JS_HOST_CLASS ||| FN_FLAG_JS_BRIDGE
+    let emptyArgsJs : int array = Array.zeroCreate 1
+    let mutable je = 0
+    while je < jsEagerCnt do
+        let efi = jsEagerFns.[je]
+        let efl = sym.[SYM_FN_BASE + efi * 8 + 6]
+        let isDefVal = (efl &&& FN_FLAG_JS_EXPORT_DEFAULT) <> 0 && sym.[SYM_FN_BASE + efi * 8 + 4] = 0
+        if (efl &&& jsSkipBits) = 0 && not isDefVal then
+            let efId = emitJsirFnIdent efi src sym st out
+            let ecId = emitJsirCallIds efId emptyArgsJs 0 st out
+            emitJsirExprStmt ecId st out
+        je <- je + 1
     if runEntry && st.[ST_ENTRY_FN] >= 0 then
         let efo = SYM_FN_BASE + st.[ST_ENTRY_FN] * 8
         let eId = emitJsirIdentSlice src sym.[efo] sym.[efo + 1] st out
