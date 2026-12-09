@@ -623,6 +623,12 @@ let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (s
     if hasFnFlag flags FnFlag.Lambda then
         emitStr out st "@clef___lam_"
         emitInt out st _sFn.Aux.[fo]
+    elif _sFn.NameLen.[fo] = 0 then
+        emitStr out st "@clef___do_"
+        emitInt out st fi
+    elif bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "_" then
+        emitStr out st "@clef___anon_"
+        emitInt out st fi
     else
         let ownerTag = (flags >>> 16) &&& 4095
         if ownerTag > 0 then
@@ -11624,8 +11630,8 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
             else
-                emitStr out st "    %rc = func.call @clef_"
-                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitStr out st "    %rc = func.call "
+                emitFnSymName entryFi src sym out st
                 emitStr out st "() : () -> "
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
@@ -11634,6 +11640,46 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
             emitStr out st "    func.return %rc32 : i32\n"
         else
             emitStr out st "    func.return %rc : i32\n"
+        emitStr out st "  }\n"
+    elif entryFi = -2 then
+        st.[(stSlotIdx StateSlot.Ssa)] <- 0
+        let scriptFns : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
+        let mutable scriptCnt = collectEagerGlobalsSorted sym st scriptFns
+        let skipScriptBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.Eager)
+        let mutable afi = 0
+        while afi < fnCnt && scriptCnt < scriptFns.Length do
+            let afl = _sFn.Flags.[afi]
+            if _sFn.ParamCnt.[afi] = 0 && (afl &&& skipScriptBits) = 0 && _sFn.NameLen.[afi] = 1 && bytesEqLit src _sFn.NameOff.[afi] 1 "_" then
+                scriptFns.[scriptCnt] <- afi
+                scriptCnt <- scriptCnt + 1
+            afi <- afi + 1
+        // Sort script actions by source offset so top-level `do`, `let _ =`, and eager bindings execute in exact source order.
+        let mutable si = 1
+        while si < scriptCnt do
+            let keyFi = scriptFns.[si]
+            let keyOff = _sFn.NameOff.[keyFi]
+            let mutable sj = si - 1
+            while sj >= 0 && _sFn.NameOff.[scriptFns.[sj]] > keyOff do
+                scriptFns.[sj + 1] <- scriptFns.[sj]
+                sj <- sj - 1
+            scriptFns.[sj + 1] <- keyFi
+            si <- si + 1
+        emitStr out st "  func.func @main() -> i32 {\n"
+        let mutable eiS = 0
+        while eiS < scriptCnt do
+            let efi = scriptFns.[eiS]
+            let eRetTy = _sFn.RetTy.[efi]
+            let es = freshSsa st
+            emitStr out st "    "
+            emitSsa out st es
+            emitStr out st " = func.call "
+            emitFnSymName efi src sym out st
+            emitStr out st "() : () -> "
+            emitMlirType sym out st eRetTy
+            emitStr out st "\n"
+            eiS <- eiS + 1
+        emitStr out st "    %c0_script = arith.constant 0 : i32\n"
+        emitStr out st "    func.return %c0_script : i32\n"
         emitStr out st "  }\n"
 
 let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
