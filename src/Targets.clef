@@ -1332,7 +1332,9 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 let recvTy = mlirRepTy sym ast.Ty.[recvN]
                 let objId = emitJsirExpr recvN src tok ast ex sym strBuf st out
                 let fTok = ast.F2.[o]
-                if isBitPackedTy sym recvTy then
+                if isBoundedSingleIntStructTy sym recvTy then
+                    objId
+                elif isBitPackedTy sym recvTy then
                     let ri = recvTy - (int TypeRange.RecBase)
                     let ro = ri
                     let fIdx = ast.F5.[o]
@@ -1376,6 +1378,8 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     elif isBitPackedTy sym fTy then
                         let subW = recLayoutTotalBits sym (fTy - (int TypeRange.RecBase))
                         if subW > 32 then emitJsirCall1 "BigInt" rawNum st out else rawNum
+                    elif isBoundedSingleIntStructTy sym fTy then
+                        rawNum
                     elif fTy >= (int TypeRange.RecBase) && fTy < (int TypeRange.DuBase) then
                         // Wrap single-field [<Struct>] domain wrapper as `{ FieldName: rawNum }`
                         let sRi = fTy - (int TypeRange.RecBase)
@@ -1404,7 +1408,14 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let fStart = ast.F2.[o]
             let fCnt = ast.F3.[o]
             let recId = ast.F4.[o]
-            if isBitPackedRec sym recId then
+            if isBoundedSingleIntStructRec sym recId then
+                if fCnt >= 1 then
+                    emitJsirExpr ex.[fStart + 1] src tok ast ex sym strBuf st out
+                elif baseN >= 0 then
+                    emitJsirExpr baseN src tok ast ex sym strBuf st out
+                else
+                    emitJsirNumLit 0 st out
+            elif isBitPackedRec sym recId then
                 let ro = recId
                 let rfStart = _sRec.FldStart.[ro]
                 let totalW = recLayoutTotalBits sym recId
@@ -1456,7 +1467,7 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             let numV =
                                 if fTy = (int PrimType.Bool) then
                                     emitJsirCall1 "Number" fvId st out
-                                elif isBitPackedTy sym fTy then
+                                elif isBitPackedTy sym fTy || isBoundedSingleIntStructTy sym fTy then
                                     fvId
                                 elif fTy >= (int TypeRange.RecBase) && fTy < (int TypeRange.DuBase) then
                                     let sRi = fTy - (int TypeRange.RecBase)
@@ -1824,7 +1835,13 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             | CallKind.ArenaAlloc | CallKind.ArenaAllocFill ->
                 let aId = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
                 let nId = if argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                let vId = if ck = (int CallKind.ArenaAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
+                let vId =
+                    if ck = (int CallKind.ArenaAllocFill) && argCnt >= 3 then emitJsirExpr ex.[argStart + 2] src tok ast ex sym strBuf st out
+                    else
+                        let eTy = mlirRepTy sym (contiguousElemTy sym ast.Ty.[o])
+                        if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
+                        elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
+                        else emitJsirNumLit 0 st out
                 let args : int array = Array.zeroCreate 3
                 args.[0] <- aId; args.[1] <- nId; args.[2] <- vId
                 emitJsirCallIds (emitJsirIdent "__clef_arena_alloc_fill" st out) args 3 st out
@@ -1843,7 +1860,13 @@ let rec emitJsirExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitJsirCall1 "__clef_arena_reset" aId st out
             | CallKind.ArrZero | CallKind.ArrCreate ->
                 let nId = if argCnt >= 1 then emitJsirExpr ex.[argStart] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
-                let vId = if ck = (int CallKind.ArrCreate) && argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out else emitJsirNumLit 0 st out
+                let vId =
+                    if ck = (int CallKind.ArrCreate) && argCnt >= 2 then emitJsirExpr ex.[argStart + 1] src tok ast ex sym strBuf st out
+                    else
+                        let eTy = mlirRepTy sym (contiguousElemTy sym ast.Ty.[o])
+                        if eTy = (int PrimType.Bool) then emitJsirBoolLit false st out
+                        elif isBitPackedTy sym eTy && recLayoutTotalBits sym (eTy - (int TypeRange.RecBase)) > 32 then emitJsirCall1 "BigInt" (emitJsirNumLit 0 st out) st out
+                        else emitJsirNumLit 0 st out
                 let arrCtor = emitJsirIdent "Array" st out
                 let newId = emitJsirSsaDef st out
                 emitStr out st "\"jsir.new_expression\"("
@@ -3625,7 +3648,7 @@ let emitJsirStdlibShims (st: int array) (out: int array) : unit =
         let lo = emitJsirIdent "o" st out
         let lv = emitJsirIdent "v" st out
         let lIdx = if lane = 0 then lo else emitJsirBin "+" lo (emitJsirNumLit lane st out) st out
-        let lElem = emitJsirMemberIdx la lIdx st out
+        let lElem = emitJsirCall2 "__clef_view_get" la lIdx st out
         let lEq = emitJsirBin "===" lElem lv st out
         let lBv = emitJsirNumLit bitVal st out
         emitJsirBin "*" lEq lBv st out
