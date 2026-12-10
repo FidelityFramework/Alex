@@ -14,5 +14,10 @@ Fidelity.PHG = { path = "../../../Fidelity.PHG/src/Fidelity.PHG/Fidelity.PHG.fid
 [build]
 output_kind = "library"
 sources = [
-    "MlirEmitter.clef"
+    "MlirByteWriter.clef",
+    "MlirLeafInliner.clef",
+    "MlirPatterns.clef",
+    "MlirWitnesses.clef",
+    "MlirRuntimeHelpers.clef",
+    "MlirCguEmitter.clef"
 ]
