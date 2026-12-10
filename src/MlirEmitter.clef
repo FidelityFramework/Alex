@@ -6,15 +6,6 @@ open ClefCompiler.PhgStore
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
 // =========================================================================
 
-let isGenericArrTy (ty: int) : bool =
-    ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax)
-
-let arrElemTy (ty: int) (sym: SymStore) : int =
-    if ty = (int PrimType.IntArr) || ty = (int PrimType.OctetArr) then (int PrimType.Int)
-    elif ty = (int PrimType.StrArr) then (int PrimType.Str)
-    elif ty >= (int TypeRange.ArrBase) && ty <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (ty - (int TypeRange.ArrBase))]
-    else (int PrimType.Int)
-
 let mlirRepTy (sym: SymStore) (ty: int) : int =
     let _sRec = sym.Core.Rec
     let mutable cur = ty
