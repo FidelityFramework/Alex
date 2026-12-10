@@ -2018,7 +2018,7 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 | _ -> false
             | _ -> false
 
-let rec leafBodyCost (nid: int) (ast: AstSoA) (budget: int) : int =
+let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (budget: int) : int =
     if nid < 0 || budget <= 0 then -1
     else
         let o = nid
@@ -2026,42 +2026,121 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (budget: int) : int =
         | NodeKind.Int | NodeKind.Bool | NodeKind.Unit -> 1
         | NodeKind.Var ->
             match toVarKind ast.F4.[o].Idx with
-            | VarKind.FnRef | VarKind.OptionNone | VarKind.NullaryDu -> -1
+            | VarKind.FnRef | VarKind.ZeroArgFn | VarKind.OptionNone | VarKind.NullaryDu -> -1
+            | VarKind.ConstLit ->
+                let vty = ast.Ty.[o].Idx
+                if vty = (int PrimType.Int) || vty = (int PrimType.Bool) || vty = (int PrimType.Char) then 1 else -1
             | _ -> 1
         | NodeKind.Unary ->
-            let c = leafBodyCost ast.F2.[o].Idx ast (budget - 1)
+            let c = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1)
             if c < 0 then -1 else 1 + c
+        | NodeKind.EnumCast ->
+            let c = leafBodyCost ast.F3.[o].Idx ast ex sym (budget - 1)
+            if c < 0 then -1 else 1 + c
+        | NodeKind.ArrLength ->
+            let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
+            if c < 0 then -1 else 1 + c
+        | NodeKind.Field ->
+            let fk = toFieldKind ast.F4.[o].Idx
+            if fk = FieldKind.EnumMember then 1
+            elif fk = FieldKind.RecordField then
+                let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
+                if c < 0 then -1 else 1 + c
+            else -1
+        | NodeKind.Record ->
+            let baseN = ast.F1.[o].Idx
+            let rty = mlirRepTy sym ast.Ty.[o].Idx
+            if baseN >= 0 || rty < (int TypeRange.RecBase) || rty >= (int TypeRange.DuBase) then -1
+            else
+                let recId = rty - (int TypeRange.RecBase)
+                if not (isBoundedSingleIntStructRec sym recId || isBitPackedRec sym recId) then -1
+                else
+                    let fStart = ast.F2.[o].Idx
+                    let fCnt = ast.F3.[o].Idx
+                    let mutable tot = 1
+                    let mutable ok = true
+                    let mutable i = 0
+                    while i < fCnt && ok do
+                        let c = leafBodyCost ex.[fStart + i * 2 + 1] ast ex sym (budget - tot)
+                        if c < 0 then ok <- false
+                        else tot <- tot + c
+                        i <- i + 1
+                    if ok && tot <= budget then tot else -1
+        | NodeKind.Call ->
+            let ck = toCallKind ast.F4.[o].Idx
+            if ck = CallKind.CastInt || ck = CallKind.CastChar || ck = CallKind.BitsShrU || ck = CallKind.BitsCtz || ck = CallKind.BitsPopcount || ck = CallKind.BitsSelect || ck = CallKind.Abs || ck = CallKind.Fst || ck = CallKind.Snd then
+                let aStart = ast.F2.[o].Idx
+                let aCnt = ast.F3.[o].Idx
+                let mutable tot = 1
+                let mutable ok = true
+                let mutable i = 0
+                while i < aCnt && ok do
+                    let c = leafBodyCost ex.[aStart + i] ast ex sym (budget - tot)
+                    if c < 0 then ok <- false
+                    else tot <- tot + c
+                    i <- i + 1
+                if ok && tot <= budget then tot else -1
+            else -1
         | NodeKind.Binop ->
             let lhsN = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
             if ast.Ty.[lhsN].Idx = (int PrimType.Str) then -1
             else
-                let c1 = leafBodyCost lhsN ast (budget - 1)
+                let c1 = leafBodyCost lhsN ast ex sym (budget - 1)
                 if c1 < 0 then -1
                 else
-                    let c2 = leafBodyCost rhsN ast (budget - 1 - c1)
+                    let c2 = leafBodyCost rhsN ast ex sym (budget - 1 - c1)
                     if c2 < 0 then -1 else 1 + c1 + c2
         | NodeKind.Index ->
-            let c1 = leafBodyCost ast.F1.[o].Idx ast (budget - 1)
+            let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
             if c1 < 0 then -1
             else
-                let c2 = leafBodyCost ast.F2.[o].Idx ast (budget - 1 - c1)
+                let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1)
                 if c2 < 0 then -1 else 1 + c1 + c2
         | NodeKind.If ->
             let elseN = ast.F3.[o].Idx
             if elseN < 0 then -1
             else
-                let c1 = leafBodyCost ast.F1.[o].Idx ast (budget - 1)
+                let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
                 if c1 < 0 then -1
                 else
-                    let c2 = leafBodyCost ast.F2.[o].Idx ast (budget - 1 - c1)
+                    let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1)
                     if c2 < 0 then -1
                     else
-                        let c3 = leafBodyCost elseN ast (budget - 1 - c1 - c2)
+                        let c3 = leafBodyCost elseN ast ex sym (budget - 1 - c1 - c2)
                         if c3 < 0 then -1 else 1 + c1 + c2 + c3
+        | NodeKind.Block ->
+            let bStart = ast.F1.[o].Idx
+            let bCnt = ast.F2.[o].Idx
+            let mutable tot = 0
+            let mutable letCnt = 0
+            let mutable exprCnt = 0
+            let mutable ok = true
+            let mutable i = 0
+            while i < bCnt && ok do
+                let sn = ex.[bStart + i]
+                let sk = toNodeKind ((int ast.Kind.[sn]))
+                if sk = NodeKind.Require || sk = NodeKind.Ensure || sk = NodeKind.Prove || sk = NodeKind.Invariant || sk = NodeKind.Decreases || sk = NodeKind.ProveLet || sk = NodeKind.RequireLet || sk = NodeKind.ProveLetTup || sk = NodeKind.RequireLetTup then
+                    ()
+                elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 && i + 1 < bCnt && letCnt < 2 then
+                    let c = leafBodyCost ast.F4.[sn].Idx ast ex sym (budget - tot - 1)
+                    if c < 0 then ok <- false
+                    else
+                        tot <- tot + c + 1
+                        letCnt <- letCnt + 1
+                elif i + 1 = bCnt then
+                    let c = leafBodyCost sn ast ex sym (budget - tot)
+                    if c < 0 then ok <- false
+                    else
+                        tot <- tot + c
+                        exprCnt <- exprCnt + 1
+                else
+                    ok <- false
+                i <- i + 1
+            if ok && exprCnt = 1 && tot > 0 && tot <= budget then tot else -1
         | _ -> -1
 
-let isInlineableLeaf (fi: int) (argCnt: int) (ast: AstSoA) (sym: SymStore) (st: int array) : bool =
+let isInlineableLeaf (fi: int) (argCnt: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) : bool =
     let _sFn = sym.Core.Fn
     if fi = st.[(stSlotIdx StateSlot.CurFn)] then false
     else
@@ -2074,7 +2153,7 @@ let isInlineableLeaf (fi: int) (argCnt: int) (ast: AstSoA) (sym: SymStore) (st: 
             if dn < 0 then false
             else
                 let bodyN = ast.F5.[dn]
-                leafBodyCost bodyN ast 20 > 0
+                leafBodyCost bodyN ast ex sym 20 > 0
 
 // Live Clef proof guards for pure total boolean lowering & left algebraic identities (zero runtime MLIR ops).
 prove pure_bool_and_or_exact =
@@ -4192,7 +4271,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let pTy = if j < pCnt then ast.Ty.[ex.[pStart + j]].Idx else aTy
                     stk.[baseTop + j] <- emitCoerce sym out st indent stk.[baseTop + j] aTy pTy
                     j <- j + 1
-                if hasFnFlag fnFlags FnFlag.Erased || (ck = (int CallKind.User) && isInlineableLeaf fi argCnt ast sym st) then
+                if hasFnFlag fnFlags FnFlag.Erased || (ck = (int CallKind.User) && isInlineableLeaf fi argCnt ast ex sym st) then
                     // RFC 0004 erased `require` unfolding OR transparent pure small-leaf inlining (scope-isolated via ST_LOC_FLOOR)
                     let dn = _sFn.DeclNode.[fo]
                     let bodyN = ast.F5.[dn]
