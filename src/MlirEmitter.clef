@@ -419,6 +419,69 @@ let emitPackToI64 (sym: SymStore) (out: int array) (st: int array) (indent: int)
     else
         ssa
 
+/// Inline portable MLIR unbox (`id -> chunk/slot load from @__phg_<chunkBase>chunks`),
+/// eliminating function-call & O0 caller-save spill overhead across every SoA/View/array access.
+let emitInlineUnbox (chunkBase: string) (memTy: string) (out: int array) (st: int array) (indent: int) (idSsa: int) : int =
+    let c12 = emitConstI64 out st indent 12
+    let mask = emitConstI64 out st indent 4095
+    let cIdx64 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st cIdx64
+    emitStr out st " = arith.shrui "
+    emitSsa out st idSsa
+    emitStr out st ", "
+    emitSsa out st c12
+    emitStr out st " : i64\n"
+    let sIdx64 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st sIdx64
+    emitStr out st " = arith.andi "
+    emitSsa out st idSsa
+    emitStr out st ", "
+    emitSsa out st mask
+    emitStr out st " : i64\n"
+    let cIdx = freshSsa st
+    emitIndent out st indent
+    emitSsa out st cIdx
+    emitStr out st " = arith.index_cast "
+    emitSsa out st cIdx64
+    emitStr out st " : i64 to index\n"
+    let sIdx = freshSsa st
+    emitIndent out st indent
+    emitSsa out st sIdx
+    emitStr out st " = arith.index_cast "
+    emitSsa out st sIdx64
+    emitStr out st " : i64 to index\n"
+    let chunks = freshSsa st
+    emitIndent out st indent
+    emitSsa out st chunks
+    emitStr out st " = memref.get_global @__phg_"
+    emitStr out st chunkBase
+    emitStr out st "chunks : memref<16384xmemref<4096x"
+    emitStr out st memTy
+    emitStr out st ">>\n"
+    let chunk = freshSsa st
+    emitIndent out st indent
+    emitSsa out st chunk
+    emitStr out st " = memref.load "
+    emitSsa out st chunks
+    emitStr out st "["
+    emitSsa out st cIdx
+    emitStr out st "] : memref<16384xmemref<4096x"
+    emitStr out st memTy
+    emitStr out st ">>\n"
+    let res = freshSsa st
+    emitIndent out st indent
+    emitSsa out st res
+    emitStr out st " = memref.load "
+    emitSsa out st chunk
+    emitStr out st "["
+    emitSsa out st sIdx
+    emitStr out st "] : memref<4096x"
+    emitStr out st memTy
+    emitStr out st ">\n"
+    res
+
 let emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
     let rty = mlirRepTy sym ty
     if isFloatTy rty then
@@ -431,40 +494,18 @@ let emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: 
         r
     elif isAnyViewTy rty then
         let cb = containerStorageBits sym rty
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        if cb = 8 then emitStr out st " = func.call @__phg_unbox_oview("
-        elif cb = 16 then emitStr out st " = func.call @__phg_unbox_v16("
-        elif cb = 32 then emitStr out st " = func.call @__phg_unbox_v32("
-        else emitStr out st " = func.call @__phg_unbox_view("
-        emitSsa out st ssa
-        emitStr out st ") : (i64) -> memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ", strided<[1], offset: ?>>\n"
-        r
+        if cb = 8 then emitInlineUnbox "ov" "memref<?xi8, strided<[1], offset: ?>>" out st indent ssa
+        elif cb = 16 then emitInlineUnbox "v16" "memref<?xi16, strided<[1], offset: ?>>" out st indent ssa
+        elif cb = 32 then emitInlineUnbox "v32" "memref<?xi32, strided<[1], offset: ?>>" out st indent ssa
+        else emitInlineUnbox "v" "memref<?xi64, strided<[1], offset: ?>>" out st indent ssa
     elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
         let cb = containerStorageBits sym rty
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        if cb = 8 then emitStr out st " = func.call @__phg_unbox_ref("
-        elif cb = 16 then emitStr out st " = func.call @__phg_unbox_i16ref("
-        elif cb = 32 then emitStr out st " = func.call @__phg_unbox_i32ref("
-        else emitStr out st " = func.call @__phg_unbox_i64ref("
-        emitSsa out st ssa
-        emitStr out st ") : (i64) -> memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ">\n"
-        r
+        if cb = 8 then emitInlineUnbox "h" "memref<?xi8>" out st indent ssa
+        elif cb = 16 then emitInlineUnbox "i16" "memref<?xi16>" out st indent ssa
+        elif cb = 32 then emitInlineUnbox "i32" "memref<?xi32>" out st indent ssa
+        else emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
     elif isI64MemRefTy sym rty then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = func.call @__phg_unbox_i64ref("
-        emitSsa out st ssa
-        emitStr out st ") : (i64) -> memref<?xi64>\n"
-        r
+        emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
     elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
         let r = freshSsa st
         emitIndent out st indent
@@ -734,13 +775,7 @@ let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent:
     emitMlirType sym out st at
     emitStr out st "\n"
     if at = (int PrimType.StrArr) then
-        let ub = freshSsa st
-        emitIndent out st indent
-        emitSsa out st ub
-        emitStr out st " = func.call @__phg_unbox_ref("
-        emitSsa out st ld
-        emitStr out st ") : (i64) -> memref<?xi8>\n"
-        ub
+        emitInlineUnbox "h" "memref<?xi8>" out st indent ld
     elif at = (int PrimType.Str) then
         let ch = freshSsa st
         emitIndent out st indent
@@ -10412,20 +10447,22 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     emitStr out st "  }\n"
     st.[(stSlotIdx StateSlot.StkTop)] <- pBase
 
-let emitBoxUnboxHelperPair (emitDefs: bool) (fnHdr: string) (symBase: string) (chunkBase: string) (memTy: string) (out: int array) (st: int array) : unit =
+let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (symBase: string) (chunkBase: string) (memTy: string) (out: int array) (st: int array) : unit =
     if not emitDefs then
+        // Multi-CGU consumer: import chunk table directly for inline portable MLIR unbox (`emitInlineUnbox`)
+        // and declare `@__phg_box_*`.
+        emitStr out st "  memref.global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
         emitStr out st "  func.func private @__phg_box_"
         emitStr out st symBase
         emitStr out st "("
         emitStr out st memTy
         emitStr out st ") -> i64\n"
-        emitStr out st "  func.func private @__phg_unbox_"
-        emitStr out st symBase
-        emitStr out st "(i64) -> "
-        emitStr out st memTy
-        emitStr out st "\n"
     else
-        emitStr out st "  memref.global \"private\" @__phg_"
+        emitStr out st (if isPublic then "  memref.global @__phg_" else "  memref.global \"private\" @__phg_")
         emitStr out st chunkBase
         emitStr out st "chunks : memref<16384xmemref<4096x"
         emitStr out st memTy
@@ -10519,13 +10556,13 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__clef_empty_list : memref<3xi64> = dense<[0, 0, 0]>\n"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "view" "v" "memref<?xi64, strided<[1], offset: ?>>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "view" "v" "memref<?xi64, strided<[1], offset: ?>>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "v32" "v32" "memref<?xi32, strided<[1], offset: ?>>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v32" "v32" "memref<?xi32, strided<[1], offset: ?>>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "v16" "v16" "memref<?xi16, strided<[1], offset: ?>>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v16" "v16" "memref<?xi16, strided<[1], offset: ?>>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "oview" "ov" "memref<?xi8, strided<[1], offset: ?>>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "oview" "ov" "memref<?xi8, strided<[1], offset: ?>>" out st
     if st.[(stSlotIdx StateSlot.UseStdout)] <> 0 || st.[(stSlotIdx StateSlot.UseStderr)] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__phg_nl : memref<1xi8> = dense<[10]>\n"
     if st.[(stSlotIdx StateSlot.UseStdout)] <> 0 then
@@ -10537,13 +10574,13 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
     if st.[(stSlotIdx StateSlot.UseCStr)] <> 0 then
         emitStr out st "  func.func private @__phg_cstr_try_zero_copy(memref<?xi8>) -> index\n"
     if st.[(stSlotIdx StateSlot.UseBoxRef)] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "ref" "h" "memref<?xi8>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "ref" "h" "memref<?xi8>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "i16ref" "i16" "memref<?xi16>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i16ref" "i16" "memref<?xi16>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "i32ref" "i32" "memref<?xi32>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i32ref" "i32" "memref<?xi32>" out st
     if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then
-        emitBoxUnboxHelperPair emitDefs fnHdr "i64ref" "i64" "memref<?xi64>" out st
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i64ref" "i64" "memref<?xi64>" out st
     if st.[(stSlotIdx StateSlot.UseFmtInt)] <> 0 then
         if not emitDefs then
             emitStr out st "  func.func private @__phg_format_int(i64) -> memref<?xi8>\n"
