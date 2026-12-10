@@ -1,6 +1,10 @@
 module Alex.MlirEmitter
-open Fidelity.PHG.PhgIrContract
-open Fidelity.PHG.PhgStore
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
 
 // =========================================================================
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
@@ -11877,17 +11881,27 @@ let rec mlFindNodeTok (ast: AstSoA) (ex: int array) (nid: int) (depth: int) : in
             mlFindNodeTok ast ex ast.F3.[o].Idx (depth + 1)
         | _ -> -1
 
-let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (fnCgu: int array) : unit =
-    require (fileCnt >= 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length)
+let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (fileSpans: FileSpanSoA) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCntOut: int array) : unit =
+    require (fileCnt >= 0 && fileCnt <= fileSpans.Start.Length && fileCnt <= fileSpans.End.Length && cguOwnedCnt.Length > fileCnt && cguHead.Length = cguOwnedCnt.Length && externCntOut.Length >= 2)
+    let maxCgus = cguOwnedCnt.Length
+    let mutable gi = 0
+    while gi < maxCgus do
+        invariant (0 <= gi && gi <= maxCgus)
+        decreases (maxCgus - gi)
+        cguOwnedCnt.[gi] <- 0
+        cguHead.[gi] <- -1
+        gi <- gi + 1
     let _sFn = sym.Core.Fn
     let rawFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let cap0 = if fnCgu.Length <= cguNext.Length then fnCgu.Length else cguNext.Length
     let fnCnt =
         if rawFnCnt < 0 then 0
-        elif rawFnCnt <= fnCgu.Length then rawFnCnt
-        else fnCgu.Length
+        elif rawFnCnt <= cap0 then rawFnCnt
+        else cap0
+    let mutable extCnt = 0
     let mutable fi = 0
     while fi < fnCnt do
-        invariant (0 <= fi && fi <= fnCnt)
+        invariant (0 <= fi && fi <= fnCnt && 0 <= extCnt && extCnt <= fi)
         decreases (fnCnt - fi)
         let mutable off = -1
         if fi < _sFn.NameLen.Length && _sFn.NameLen.[fi] > 0 then
@@ -11911,7 +11925,111 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
                     chosen <- f
                 f <- f + 1
         fnCgu.[fi] <- chosen
+        cguNext.[fi] <- off
+        if fi < _sFn.Flags.Length then
+            let fl = _sFn.Flags.[fi]
+            if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && extCnt < externFns.Length then
+                externFns.[extCnt] <- fi
+                extCnt <- extCnt + 1
+            if chosen >= 0 && chosen <= fileCnt && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
+                cguOwnedCnt.[chosen] <- cguOwnedCnt.[chosen] + 1
         fi <- fi + 1
+    let fileBaseCgu : int array = Array.zeroCreate (fileCnt + 1)
+    let fileShards : int array = Array.zeroCreate (fileCnt + 1)
+    let mutable mi = 0
+    while mi <= fileCnt do
+        invariant (0 <= mi && mi <= fileCnt + 1)
+        decreases (fileCnt + 1 - mi)
+        fileBaseCgu.[mi] <- mi
+        fileShards.[mi] <- 1
+        mi <- mi + 1
+    let mutable rtCgu = fileCnt
+    if fileCnt > 12 then
+        let extraBudget0 = if maxCgus - 1 - fileCnt > 0 then maxCgus - 1 - fileCnt else 0
+        let mutable extraBudget = extraBudget0
+        let mutable nextCgu = 0
+        let mutable curBucket = -1
+        let mutable curBytes = 0
+        let mutable curFns = 0
+        let mutable bi = 0
+        while bi < fileCnt do
+            invariant (0 <= bi && bi <= fileCnt)
+            decreases (fileCnt - bi)
+            let fStart = fileSpans.Start.[bi].Pos
+            let fEnd = fileSpans.End.[bi].Pos
+            let fBytes = if fEnd > fStart then fEnd - fStart else 0
+            let fFns = cguOwnedCnt.[bi]
+            if fFns = 0 then
+                fileShards.[bi] <- 0
+            elif fBytes > 240000 && extraBudget > 0 && nextCgu + 2 < maxCgus then
+                let remBudget = maxCgus - 1 - nextCgu
+                let capE = if extraBudget <= remBudget then extraBudget else remBudget
+                let maxAllowed = if capE + 1 <= 6 then capE + 1 else 6
+                let wantS0 = (fBytes + 219999) / 220000
+                let s0 = if wantS0 < 2 then 2 elif wantS0 <= maxAllowed then wantS0 else maxAllowed
+                let s = if s0 >= 2 && s0 <= capE + 1 then s0 else 2
+                curBucket <- -1
+                curBytes <- 0
+                curFns <- 0
+                fileBaseCgu.[bi] <- nextCgu
+                fileShards.[bi] <- s
+                nextCgu <- nextCgu + s
+                let usedExtra = s - 1
+                extraBudget <- if usedExtra >= 0 && usedExtra <= extraBudget then extraBudget - usedExtra else 0
+            elif curBucket >= 0 && curBytes + fBytes <= 100000 && curFns + fFns <= 180 then
+                fileBaseCgu.[bi] <- curBucket
+                fileShards.[bi] <- 1
+                curBytes <- curBytes + fBytes
+                curFns <- curFns + fFns
+            else
+                fileBaseCgu.[bi] <- nextCgu
+                fileShards.[bi] <- 1
+                curBucket <- if fBytes < 100000 then nextCgu else -1
+                curBytes <- fBytes
+                curFns <- fFns
+                nextCgu <- nextCgu + 1
+            bi <- bi + 1
+        rtCgu <- if nextCgu >= 0 && nextCgu < maxCgus then nextCgu else maxCgus - 1
+    fileBaseCgu.[fileCnt] <- rtCgu
+    externCntOut.[0] <- extCnt
+    externCntOut.[1] <- rtCgu
+    let mutable gi2 = 0
+    while gi2 < maxCgus do
+        invariant (0 <= gi2 && gi2 <= maxCgus)
+        decreases (maxCgus - gi2)
+        cguOwnedCnt.[gi2] <- 0
+        gi2 <- gi2 + 1
+    let mutable rfi = fnCnt - 1
+    while rfi >= 0 do
+        invariant (-1 <= rfi && rfi < fnCnt)
+        decreases (rfi + 1)
+        let rawF = fnCgu.[rfi]
+        let off = cguNext.[rfi]
+        let g =
+            if rawF >= 0 && rawF < fileCnt then
+                let shCnt = fileShards.[rawF]
+                if shCnt <= 0 then rtCgu
+                elif shCnt = 1 then
+                    let b = fileBaseCgu.[rawF]
+                    if b >= 0 && b <= rtCgu then b else rtCgu
+                else
+                    let fStart = fileSpans.Start.[rawF].Pos
+                    let fEnd = fileSpans.End.[rawF].Pos
+                    let span = if fEnd > fStart then fEnd - fStart else 1
+                    let rawS = if off >= fStart && off < fEnd then ((off - fStart) * shCnt) / span else 0
+                    let sh = if rawS < 0 then 0 elif rawS >= shCnt then shCnt - 1 else rawS
+                    let cand = fileBaseCgu.[rawF] + sh
+                    if cand >= 0 && cand <= rtCgu then cand else rtCgu
+            else rtCgu
+        fnCgu.[rfi] <- g
+        cguNext.[rfi] <- -1
+        if rfi < _sFn.Flags.Length && g >= 0 && g <= rtCgu && g < cguOwnedCnt.Length && g < cguHead.Length then
+            let fl = _sFn.Flags.[rfi]
+            if not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
+                cguOwnedCnt.[g] <- cguOwnedCnt.[g] + 1
+                cguNext.[rfi] <- cguHead.[g]
+                cguHead.[g] <- rfi
+        rfi <- rfi - 1
 
 let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNodesSoA) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (overflowFlag: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 96 && overflowFlag.Length >= 1)
@@ -12045,8 +12163,8 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
 /// Emit one deterministic Code Generation Unit (`cguIdx` in `0 .. fileCnt - 1` for source file CGUs,
 /// or `cguIdx = fileCnt` for the single Runtime/Entry CGU hosting `@__phg_*`, `@__clef_apply_*`, and `@main`).
 /// Returns count of emitted items (`0` means empty file CGU -> caller skips compiling/linking).
-let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
-    require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt)
+let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+    require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sFnSig = sym.Core.FnSig
@@ -12054,15 +12172,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array)
     let _sMatchPlan = sym.Ext.MatchPlan
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let isRtCgu = cguIdx = fileCnt
-    // Count reachable, non-erased, non-generic functions owned by this CGU
-    let mutable ownedCnt = 0
-    let mutable c0 = 0
-    while c0 < fnCnt && c0 < fnCgu.Length do
-        if fnCgu.[c0] = cguIdx then
-            let fl = _sFn.Flags.[c0]
-            if not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
-                ownedCnt <- ownedCnt + 1
-        c0 <- c0 + 1
+    let ownedCnt = cguOwnedCnt.[cguIdx]
     if not isRtCgu && ownedCnt = 0 then
         st.[(stSlotIdx StateSlot.OutLen)] <- 0
         0
@@ -12085,32 +12195,37 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array)
         emitRuntimeHelpersMode isRtCgu isRtCgu sym st out
         // Extern C declarations: Runtime/Entry CGU declares ALL reachable externs (so platform stubs emit once);
         // File CGUs declare only externs whose wrappers live in this CGU.
-        let mutable fi = 0
-        while fi < fnCnt && fi < fnCgu.Length do
-            let flags = _sFn.Flags.[fi]
-            if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && (isRtCgu || fnCgu.[fi] = cguIdx) then
-                emitExternCDecl fi src tok ast ex sym st out
-            fi <- fi + 1
+        if isRtCgu then
+            let mutable ei = 0
+            while ei < externCnt && ei < externFns.Length do
+                let efi = externFns.[ei]
+                if efi >= 0 && efi < fnCnt then
+                    emitExternCDecl efi src tok ast ex sym st out
+                ei <- ei + 1
+        else
+            let mutable curE = cguHead.[cguIdx]
+            while curE >= 0 && curE < cguNext.Length do
+                if curE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[curE] FnFlag.Extern then
+                    emitExternCDecl curE src tok ast ex sym st out
+                let nxtE = cguNext.[curE]
+                curE <- if nxtE > curE then nxtE else -1
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
         let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
         let mpCnt = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
         let sigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
-        let usedStr : int array = Array.zeroCreate (if strCnt > 0 then strCnt else 1)
-        let usedLut : int array = Array.zeroCreate (if mpCnt > 0 && mpCnt <= SYM_MATCH_PLAN_CAP then mpCnt elif mpCnt > SYM_MATCH_PLAN_CAP then SYM_MATCH_PLAN_CAP else 1)
-        let usedFn : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
-        let usedSig : int array = Array.zeroCreate (if sigCnt > 0 then sigCnt else 1)
         let overflowFlag : int array = Array.zeroCreate 1
-        let mutable mfi = 0
-        while mfi < fnCnt && mfi < fnCgu.Length do
-            if fnCgu.[mfi] = cguIdx then
-                let mfl = _sFn.Flags.[mfi]
-                if not (hasFnFlag mfl FnFlag.Unreachable) && not (hasFnFlag mfl FnFlag.Extern) && not (hasFnFlag mfl FnFlag.Erased) && not (hasFnFlag mfl FnFlag.GenericTmpl) then
-                    let dn = _sFn.DeclNode.[mfi]
+        let mutable curM = cguHead.[cguIdx]
+        while curM >= 0 && curM < cguNext.Length do
+            if curM < _sFn.Flags.Length then
+                let mfl = _sFn.Flags.[curM]
+                if not (hasFnFlag mfl FnFlag.Extern) then
+                    let dn = _sFn.DeclNode.[curM]
                     if dn >= 0 && dn < ast.Kind.Length then
                         let isLam = (mfl >>> 3) &&& 1
                         let bodyN = if isLam <> 0 then ast.F3.[dn].Idx else ast.F5.[dn]
                         mlMarkCguRefs bodyN ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag 0
-            mfi <- mfi + 1
+            let nxtM = cguNext.[curM]
+            curM <- if nxtM > curM then nxtM else -1
         if isRtCgu then
             // Runtime/Entry CGU calls eager globals, entry function, and all closure targets in `@__clef_apply_*`
             let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
@@ -12156,15 +12271,17 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array)
             while xfi < fnCnt && xfi < usedFn.Length do usedFn.[xfi] <- 1; xfi <- xfi + 1
             let mutable xsi = 0
             while xsi < sigCnt && xsi < usedSig.Length do usedSig.[xsi] <- 1; xsi <- xsi + 1
-        // Emit external declarations for referenced non-local functions
+        // Emit external declarations for referenced non-local functions (reset usedFn inline for reuse across CGUs)
         let mutable dfi = 0
         while dfi < fnCnt && dfi < fnCgu.Length && dfi < usedFn.Length do
-            if usedFn.[dfi] <> 0 && fnCgu.[dfi] <> cguIdx then
-                let dfl = _sFn.Flags.[dfi]
-                if not (hasFnFlag dfl FnFlag.Unreachable) && not (hasFnFlag dfl FnFlag.Erased) && not (hasFnFlag dfl FnFlag.GenericTmpl) then
-                    emitFnDecl dfi src ast ex sym st out
+            if usedFn.[dfi] <> 0 then
+                if fnCgu.[dfi] <> cguIdx then
+                    let dfl = _sFn.Flags.[dfi]
+                    if not (hasFnFlag dfl FnFlag.Unreachable) && not (hasFnFlag dfl FnFlag.Erased) && not (hasFnFlag dfl FnFlag.GenericTmpl) then
+                        emitFnDecl dfi src ast ex sym st out
+                usedFn.[dfi] <- 0
             dfi <- dfi + 1
-        // Emit only string globals referenced by this CGU
+        // Emit only string globals referenced by this CGU (reset usedStr inline)
         let mutable si = 0
         while si < strCnt && si < usedStr.Length do
             if usedStr.[si] <> 0 then
@@ -12181,8 +12298,9 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array)
                     emitStr out st ", "
                     bi <- bi + 1
                 emitStr out st "0]>\n"
+                usedStr.[si] <- 0
             si <- si + 1
-        // Emit only MatchDispatch LUT globals referenced by this CGU
+        // Emit only MatchDispatch LUT globals referenced by this CGU (reset usedLut inline)
         let mutable mpi = 0
         while mpi < mpCnt && mpi < SYM_MATCH_PLAN_CAP && mpi < usedLut.Length do
             if usedLut.[mpi] <> 0 then
@@ -12203,47 +12321,53 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (src: int array)
                             emitInt out st sym.Raw.[(symSlot SymRegion.MatchLutBase) + lutOff + li]
                             li <- li + 1
                         emitStr out st "]>\n"
+                usedLut.[mpi] <- 0
             mpi <- mpi + 1
         // Emit constant flash array globals for functions owned by this CGU (each lambda handled in its own CGU)
-        let mutable cfi = 0
-        while cfi < fnCnt && cfi < fnCgu.Length do
-            if fnCgu.[cfi] = cguIdx then
-                let cflags = _sFn.Flags.[cfi]
-                if not (hasFnFlag cflags FnFlag.Unreachable) && not (hasFnFlag cflags FnFlag.Extern) && not (hasFnFlag cflags FnFlag.Erased) && not (hasFnFlag cflags FnFlag.GenericTmpl) then
-                    let cdn = _sFn.DeclNode.[cfi]
+        let mutable curC = cguHead.[cguIdx]
+        while curC >= 0 && curC < cguNext.Length do
+            if curC < _sFn.Flags.Length then
+                let cflags = _sFn.Flags.[curC]
+                if not (hasFnFlag cflags FnFlag.Extern) then
+                    let cdn = _sFn.DeclNode.[curC]
                     if cdn >= 0 then
                         let isLam = (cflags >>> 3) &&& 1
                         let bodyN = if isLam <> 0 then ast.F3.[cdn].Idx else ast.F5.[cdn]
                         emitConstFlashArrGlobalsMode bodyN true src tok ast ex sym st out 0
-            cfi <- cfi + 1
+            let nxtC = cguNext.[curC]
+            curC <- if nxtC > curC then nxtC else -1
         // Emit memoization globals for functions owned by this CGU
-        let mutable mgi = 0
-        while mgi < fnCnt && mgi < fnCgu.Length do
-            if fnCgu.[mgi] = cguIdx && fnNeedsGlobalMemo mgi ast sym st then
+        let mutable curG = cguHead.[cguIdx]
+        while curG >= 0 && curG < cguNext.Length do
+            if fnNeedsGlobalMemo curG ast sym st then
                 emitStr out st "  memref.global \"private\" @__clef_memo_state_"
-                emitInt out st mgi
+                emitInt out st curG
                 emitStr out st " : memref<1xi8> = dense<0>\n"
                 emitStr out st "  memref.global \"private\" @__clef_memo_val_"
-                emitInt out st mgi
+                emitInt out st curG
                 emitStr out st " : memref<1xi64> = dense<0>\n"
-            mgi <- mgi + 1
+            let nxtG = cguNext.[curG]
+            curG <- if nxtG > curG then nxtG else -1
         // Emit all reachable, non-erased, non-generic function definitions owned by this CGU
-        let mutable fi2 = 0
-        while fi2 < fnCnt && fi2 < fnCgu.Length do
-            if fnCgu.[fi2] = cguIdx then
-                let flags = _sFn.Flags.[fi2]
-                if hasFnFlag flags FnFlag.Unreachable || hasFnFlag flags FnFlag.Erased || hasFnFlag flags FnFlag.GenericTmpl then
-                    ()
-                elif hasFnFlag flags FnFlag.Extern then
-                    emitExternWrapper fi2 src tok ast ex stk sym st out
+        let mutable curF = cguHead.[cguIdx]
+        while curF >= 0 && curF < cguNext.Length do
+            if curF < _sFn.Flags.Length then
+                let flags = _sFn.Flags.[curF]
+                if hasFnFlag flags FnFlag.Extern then
+                    emitExternWrapper curF src tok ast ex stk sym st out
                 else
-                    emitOneFnDef fi2 src tok ast ex stk sym strBuf st phgNodes out
-            fi2 <- fi2 + 1
+                    emitOneFnDef curF src tok ast ex stk sym strBuf st phgNodes out
+            let nxtF = cguNext.[curF]
+            curF <- if nxtF > curF then nxtF else -1
         // Runtime/Entry CGU defines public `@__clef_apply_*` dispatchers + `@main`; File CGUs emit private declarations only
         if isRtCgu then
             emitIndirectDispatchersMode true true usedSig false src ast ex stk sym st out
             emitMainWrapper src ast ex sym st out
         else
             emitIndirectDispatchersMode false false usedSig true src ast ex stk sym st out
+        let mutable csi = 0
+        while csi < sigCnt && csi < usedSig.Length do
+            usedSig.[csi] <- 0
+            csi <- csi + 1
         emitStr out st "}\n"
         if isRtCgu then ownedCnt + 1 else ownedCnt
