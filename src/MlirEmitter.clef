@@ -2018,7 +2018,7 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 | _ -> false
             | _ -> false
 
-let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (budget: int) : int =
+let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (budget: int) (inlineDepth: int) (curFi: int) : int =
     if nid < 0 || budget <= 0 then -1
     else
         let o = nid
@@ -2032,19 +2032,19 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
                 if vty = (int PrimType.Int) || vty = (int PrimType.Bool) || vty = (int PrimType.Char) then 1 else -1
             | _ -> 1
         | NodeKind.Unary ->
-            let c = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1)
+            let c = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
             if c < 0 then -1 else 1 + c
         | NodeKind.EnumCast ->
-            let c = leafBodyCost ast.F3.[o].Idx ast ex sym (budget - 1)
+            let c = leafBodyCost ast.F3.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
             if c < 0 then -1 else 1 + c
         | NodeKind.ArrLength ->
-            let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
+            let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
             if c < 0 then -1 else 1 + c
         | NodeKind.Field ->
             let fk = toFieldKind ast.F4.[o].Idx
             if fk = FieldKind.EnumMember then 1
             elif fk = FieldKind.RecordField then
-                let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
+                let c = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
                 if c < 0 then -1 else 1 + c
             else -1
         | NodeKind.Record ->
@@ -2061,7 +2061,7 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
                     let mutable ok = true
                     let mutable i = 0
                     while i < fCnt && ok do
-                        let c = leafBodyCost ex.[fStart + i * 2 + 1] ast ex sym (budget - tot)
+                        let c = leafBodyCost ex.[fStart + i * 2 + 1] ast ex sym (budget - tot) inlineDepth curFi
                         if c < 0 then ok <- false
                         else tot <- tot + c
                         i <- i + 1
@@ -2075,45 +2075,79 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
                 let mutable ok = true
                 let mutable i = 0
                 while i < aCnt && ok do
-                    let c = leafBodyCost ex.[aStart + i] ast ex sym (budget - tot)
+                    let c = leafBodyCost ex.[aStart + i] ast ex sym (budget - tot) inlineDepth curFi
                     if c < 0 then ok <- false
                     else tot <- tot + c
                     i <- i + 1
                 if ok && tot <= budget then tot else -1
+            elif ck = CallKind.User && inlineDepth < 1 then
+                let cfi = ast.F5.[o]
+                let _sFn = sym.Core.Fn
+                let aStart = ast.F2.[o].Idx
+                let aCnt = ast.F3.[o].Idx
+                if cfi >= 0 && cfi <> curFi && cfi < _sFn.Flags.Length then
+                    let cFlags = _sFn.Flags.[cfi]
+                    let cpCnt = _sFn.ParamCnt.[cfi]
+                    let cdn = _sFn.DeclNode.[cfi]
+                    if not (hasFnFlag cFlags FnFlag.Extern) && not (hasFnFlag cFlags FnFlag.Entry) && not (hasFnFlag cFlags FnFlag.Rec) && not (hasFnFlag cFlags FnFlag.Lambda) && cpCnt >= 1 && cpCnt <= 4 && aCnt = cpCnt && cdn >= 0 then
+                        let subBudget = if budget - 1 < 12 then budget - 1 else 12
+                        let cc = leafBodyCost ast.F5.[cdn] ast ex sym subBudget (inlineDepth + 1) cfi
+                        if cc < 0 then -1
+                        else
+                            let mutable tot = 1 + cc
+                            let mutable ok = tot <= budget
+                            let mutable i = 0
+                            while i < aCnt && ok do
+                                let ac = leafBodyCost ex.[aStart + i] ast ex sym (budget - tot) inlineDepth curFi
+                                if ac < 0 then ok <- false
+                                else tot <- tot + ac
+                                i <- i + 1
+                            if ok && tot <= budget then tot else -1
+                    else -1
+                else -1
             else -1
         | NodeKind.Binop ->
             let lhsN = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
             if ast.Ty.[lhsN].Idx = (int PrimType.Str) then -1
             else
-                let c1 = leafBodyCost lhsN ast ex sym (budget - 1)
+                let c1 = leafBodyCost lhsN ast ex sym (budget - 1) inlineDepth curFi
                 if c1 < 0 then -1
                 else
-                    let c2 = leafBodyCost rhsN ast ex sym (budget - 1 - c1)
+                    let c2 = leafBodyCost rhsN ast ex sym (budget - 1 - c1) inlineDepth curFi
                     if c2 < 0 then -1 else 1 + c1 + c2
         | NodeKind.Index ->
-            let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
+            let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
             if c1 < 0 then -1
             else
-                let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1)
+                let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1) inlineDepth curFi
                 if c2 < 0 then -1 else 1 + c1 + c2
+        | NodeKind.AssignIdx ->
+            let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
+            if c1 < 0 then -1
+            else
+                let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1) inlineDepth curFi
+                if c2 < 0 then -1
+                else
+                    let c3 = leafBodyCost ast.F3.[o].Idx ast ex sym (budget - 1 - c1 - c2) inlineDepth curFi
+                    if c3 < 0 then -1 else 1 + c1 + c2 + c3
         | NodeKind.If ->
             let elseN = ast.F3.[o].Idx
-            if elseN < 0 then -1
+            let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1) inlineDepth curFi
+            if c1 < 0 then -1
             else
-                let c1 = leafBodyCost ast.F1.[o].Idx ast ex sym (budget - 1)
-                if c1 < 0 then -1
+                let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1) inlineDepth curFi
+                if c2 < 0 then -1
+                elif elseN < 0 then 1 + c1 + c2
                 else
-                    let c2 = leafBodyCost ast.F2.[o].Idx ast ex sym (budget - 1 - c1)
-                    if c2 < 0 then -1
-                    else
-                        let c3 = leafBodyCost elseN ast ex sym (budget - 1 - c1 - c2)
-                        if c3 < 0 then -1 else 1 + c1 + c2 + c3
+                    let c3 = leafBodyCost elseN ast ex sym (budget - 1 - c1 - c2) inlineDepth curFi
+                    if c3 < 0 then -1 else 1 + c1 + c2 + c3
         | NodeKind.Block ->
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
             let mutable tot = 0
             let mutable letCnt = 0
+            let mutable stmtCnt = 0
             let mutable exprCnt = 0
             let mutable ok = true
             let mutable i = 0
@@ -2122,14 +2156,20 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
                 let sk = toNodeKind ((int ast.Kind.[sn]))
                 if sk = NodeKind.Require || sk = NodeKind.Ensure || sk = NodeKind.Prove || sk = NodeKind.Invariant || sk = NodeKind.Decreases || sk = NodeKind.ProveLet || sk = NodeKind.RequireLet || sk = NodeKind.ProveLetTup || sk = NodeKind.RequireLetTup then
                     ()
-                elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 && i + 1 < bCnt && letCnt < 2 then
-                    let c = leafBodyCost ast.F4.[sn].Idx ast ex sym (budget - tot - 1)
+                elif sk = NodeKind.Let && ast.F2.[sn].Idx = 0 && i + 1 < bCnt && letCnt < 3 then
+                    let c = leafBodyCost ast.F4.[sn].Idx ast ex sym (budget - tot - 1) inlineDepth curFi
                     if c < 0 then ok <- false
                     else
                         tot <- tot + c + 1
                         letCnt <- letCnt + 1
+                elif (sk = NodeKind.AssignIdx || (sk = NodeKind.If && ast.F3.[sn].Idx < 0)) && i + 1 < bCnt && stmtCnt < 2 then
+                    let c = leafBodyCost sn ast ex sym (budget - tot) inlineDepth curFi
+                    if c < 0 then ok <- false
+                    else
+                        tot <- tot + c
+                        stmtCnt <- stmtCnt + 1
                 elif i + 1 = bCnt then
-                    let c = leafBodyCost sn ast ex sym (budget - tot)
+                    let c = leafBodyCost sn ast ex sym (budget - tot) inlineDepth curFi
                     if c < 0 then ok <- false
                     else
                         tot <- tot + c
@@ -2147,13 +2187,13 @@ let isInlineableLeaf (fi: int) (argCnt: int) (ast: AstSoA) (ex: int array) (sym:
         let fo = fi
         let fnFlags = _sFn.Flags.[fo]
         let pCnt = _sFn.ParamCnt.[fo]
-        if hasFnFlag fnFlags FnFlag.Extern || hasFnFlag fnFlags FnFlag.Entry || hasFnFlag fnFlags FnFlag.Rec || hasFnFlag fnFlags FnFlag.Lambda || pCnt < 1 || pCnt > 4 || argCnt <> pCnt then false
+        if hasFnFlag fnFlags FnFlag.Extern || hasFnFlag fnFlags FnFlag.Entry || hasFnFlag fnFlags FnFlag.Rec || hasFnFlag fnFlags FnFlag.Lambda || pCnt < 1 || pCnt > 5 || argCnt <> pCnt then false
         else
             let dn = _sFn.DeclNode.[fo]
             if dn < 0 then false
             else
                 let bodyN = ast.F5.[dn]
-                leafBodyCost bodyN ast ex sym 20 > 0
+                leafBodyCost bodyN ast ex sym 24 0 fi > 0
 
 // Live Clef proof guards for pure total boolean lowering & left algebraic identities (zero runtime MLIR ops).
 prove pure_bool_and_or_exact =
@@ -2180,6 +2220,10 @@ let rec isPureTotalBoolExpr (nid: int) (ast: AstSoA) (depth: int) : bool =
             vk <> VarKind.OptionNone && vk <> VarKind.NullaryDu && vk <> VarKind.ZeroArgFn
         | NodeKind.Unary ->
             isPureTotalBoolExpr ast.F2.[o].Idx ast (depth + 1)
+        | NodeKind.EnumCast ->
+            isPureTotalBoolExpr ast.F3.[o].Idx ast (depth + 1)
+        | NodeKind.Field ->
+            toFieldKind ast.F4.[o].Idx = FieldKind.EnumMember
         | NodeKind.ArrLength ->
             isPureTotalBoolExpr ast.F1.[o].Idx ast (depth + 1)
         | NodeKind.Binop ->
@@ -4277,7 +4321,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let bodyN = ast.F5.[dn]
                     let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                     let savedFloor = st.[(stSlotIdx StateSlot.LocFloor)]
+                    let savedCurFn = st.[(stSlotIdx StateSlot.CurFn)]
                     st.[(stSlotIdx StateSlot.LocFloor)] <- savedLoc
+                    st.[(stSlotIdx StateSlot.CurFn)] <- fi
                     let mutable pi = 0
                     while pi < pCnt && pi < argCnt do
                         let pn = ex.[pStart + pi]
@@ -4289,6 +4335,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let rawRes = emitExpr bodyN indent src tok ast ex stk sym strBuf st phgNodes out
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                     st.[(stSlotIdx StateSlot.LocFloor)] <- savedFloor
+                    st.[(stSlotIdx StateSlot.CurFn)] <- savedCurFn
                     res <- emitCoerce sym out st indent rawRes ast.Ty.[bodyN].Idx retTy
                 else
                     let isLamCall = (fnFlags &&& (int FnFlag.Lambda)) <> 0
