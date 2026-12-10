@@ -1439,33 +1439,62 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             | CallKind.Id ->
                 res <- stk.[baseTop]
             | CallKind.Abs ->
-                // Pure bitwise sign-mask constant-time `abs`: mask = x >>> 63; (x ^^^ mask) - mask (0 arith.select, 0 branches!)
-                let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
-                let c63 = emitConstI64 out st indent 63
-                let maskS = freshSsa st
-                emitIndent out st indent
-                emitSsa out st maskS
-                emitStr out st " = arith.shrsi "
-                emitSsa out st xS
-                emitStr out st ", "
-                emitSsa out st c63
-                emitStr out st " : i64\n"
-                let xorS = freshSsa st
-                emitIndent out st indent
-                emitSsa out st xorS
-                emitStr out st " = arith.xori "
-                emitSsa out st xS
-                emitStr out st ", "
-                emitSsa out st maskS
-                emitStr out st " : i64\n"
-                res <- freshSsa st
-                emitIndent out st indent
-                emitSsa out st res
-                emitStr out st " = arith.subi "
-                emitSsa out st xorS
-                emitStr out st ", "
-                emitSsa out st maskS
-                emitStr out st " : i64\n"
+                let aTy = ast.Ty.[ex.[argStart]].Idx
+                if isFloatTy (mlirRepTy sym aTy) then
+                    // IEEE-754 branchless `fabs`: clear bit 63 via pure `arith` (zero branches, handles -0.0 -> +0.0, zero LLVM dialect dep).
+                    let fS = emitCoerce sym out st indent stk.[baseTop] aTy (int PrimType.Float)
+                    let bitsS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st bitsS
+                    emitStr out st " = arith.bitcast "
+                    emitSsa out st fS
+                    emitStr out st " : f64 to i64\n"
+                    let maskS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st maskS
+                    emitStr out st " = arith.constant 9223372036854775807 : i64\n"
+                    let clearedS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st clearedS
+                    emitStr out st " = arith.andi "
+                    emitSsa out st bitsS
+                    emitStr out st ", "
+                    emitSsa out st maskS
+                    emitStr out st " : i64\n"
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.bitcast "
+                    emitSsa out st clearedS
+                    emitStr out st " : i64 to f64\n"
+                else
+                    // Pure bitwise sign-mask constant-time `abs`: mask = x >>> 63; (x ^^^ mask) - mask (0 arith.select, 0 branches!)
+                    let xS = emitCoerce sym out st indent stk.[baseTop] aTy (int PrimType.Int)
+                    let c63 = emitConstI64 out st indent 63
+                    let maskS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st maskS
+                    emitStr out st " = arith.shrsi "
+                    emitSsa out st xS
+                    emitStr out st ", "
+                    emitSsa out st c63
+                    emitStr out st " : i64\n"
+                    let xorS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st xorS
+                    emitStr out st " = arith.xori "
+                    emitSsa out st xS
+                    emitStr out st ", "
+                    emitSsa out st maskS
+                    emitStr out st " : i64\n"
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.subi "
+                    emitSsa out st xorS
+                    emitStr out st ", "
+                    emitSsa out st maskS
+                    emitStr out st " : i64\n"
             | CallKind.ProofEquals | CallKind.ProofAtmost ->
                 res <- stk.[baseTop]
             | CallKind.TraceOf | CallKind.TraceSameBranches | CallKind.TraceSameMem | CallKind.TraceSameResult | CallKind.TraceAlignLoops | CallKind.DistOf | CallKind.DistDivergence | CallKind.DistCompose | CallKind.DistRenyi ->
@@ -3471,12 +3500,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st ") : (f64) -> f64\n"
             | CallKind.Min | CallKind.Max ->
                 let aTy = ast.Ty.[ex.[argStart]].Idx
+                let rTy = mlirRepTy sym aTy
                 let aS = stk.[baseTop]
-                let bS = stk.[baseTop + 1]
+                let bS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx aTy
                 let cmpS = freshSsa st
                 emitIndent out st indent
                 emitSsa out st cmpS
-                if isFloatTy aTy then
+                if isFloatTy rTy then
                     if ck = (int CallKind.Min) then emitStr out st " = arith.cmpf olt, "
                     else emitStr out st " = arith.cmpf ogt, "
                 else
@@ -3501,26 +3531,45 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitMlirType sym out st aTy
                 emitStr out st "\n"
             | CallKind.Sign ->
-                let v64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
+                let aTy = ast.Ty.[ex.[argStart]].Idx
                 let c0 = emitConstI64 out st indent 0
                 let c1 = emitConstI64 out st indent 1
                 let cm1 = emitConstI64 out st indent (-1)
                 let isPos = freshSsa st
-                emitIndent out st indent
-                emitSsa out st isPos
-                emitStr out st " = arith.cmpi sgt, "
-                emitSsa out st v64
-                emitStr out st ", "
-                emitSsa out st c0
-                emitStr out st " : i64\n"
                 let isNeg = freshSsa st
-                emitIndent out st indent
-                emitSsa out st isNeg
-                emitStr out st " = arith.cmpi slt, "
-                emitSsa out st v64
-                emitStr out st ", "
-                emitSsa out st c0
-                emitStr out st " : i64\n"
+                if isFloatTy (mlirRepTy sym aTy) then
+                    let fS = emitCoerce sym out st indent stk.[baseTop] aTy (int PrimType.Float)
+                    let f0 = emitZero sym out st indent (int PrimType.Float)
+                    emitIndent out st indent
+                    emitSsa out st isPos
+                    emitStr out st " = arith.cmpf ogt, "
+                    emitSsa out st fS
+                    emitStr out st ", "
+                    emitSsa out st f0
+                    emitStr out st " : f64\n"
+                    emitIndent out st indent
+                    emitSsa out st isNeg
+                    emitStr out st " = arith.cmpf olt, "
+                    emitSsa out st fS
+                    emitStr out st ", "
+                    emitSsa out st f0
+                    emitStr out st " : f64\n"
+                else
+                    let v64 = emitCoerce sym out st indent stk.[baseTop] aTy (int PrimType.Int)
+                    emitIndent out st indent
+                    emitSsa out st isPos
+                    emitStr out st " = arith.cmpi sgt, "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : i64\n"
+                    emitIndent out st indent
+                    emitSsa out st isNeg
+                    emitStr out st " = arith.cmpi slt, "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : i64\n"
                 let p1 = freshSsa st
                 emitIndent out st indent
                 emitSsa out st p1
@@ -3542,17 +3591,22 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st p1
                 emitStr out st " : i64\n"
             | CallKind.Clamp ->
+                let aTy = ast.Ty.[ex.[argStart]].Idx
+                let isFlt = isFloatTy (mlirRepTy sym aTy)
                 let loS = stk.[baseTop]
-                let hiS = stk.[baseTop + 1]
-                let xS = stk.[baseTop + 2]
+                let hiS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx aTy
+                let xS = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx aTy
                 let isLt = freshSsa st
                 emitIndent out st indent
                 emitSsa out st isLt
-                emitStr out st " = arith.cmpi slt, "
+                if isFlt then emitStr out st " = arith.cmpf olt, "
+                else emitStr out st " = arith.cmpi slt, "
                 emitSsa out st xS
                 emitStr out st ", "
                 emitSsa out st loS
-                emitStr out st " : i64\n"
+                emitStr out st " : "
+                emitMlirType sym out st aTy
+                emitStr out st "\n"
                 let c1 = freshSsa st
                 emitIndent out st indent
                 emitSsa out st c1
@@ -3562,15 +3616,20 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st loS
                 emitStr out st ", "
                 emitSsa out st xS
-                emitStr out st " : i64\n"
+                emitStr out st " : "
+                emitMlirType sym out st aTy
+                emitStr out st "\n"
                 let isGt = freshSsa st
                 emitIndent out st indent
                 emitSsa out st isGt
-                emitStr out st " = arith.cmpi sgt, "
+                if isFlt then emitStr out st " = arith.cmpf ogt, "
+                else emitStr out st " = arith.cmpi sgt, "
                 emitSsa out st c1
                 emitStr out st ", "
                 emitSsa out st hiS
-                emitStr out st " : i64\n"
+                emitStr out st " : "
+                emitMlirType sym out st aTy
+                emitStr out st "\n"
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
@@ -3580,7 +3639,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st hiS
                 emitStr out st ", "
                 emitSsa out st c1
-                emitStr out st " : i64\n"
+                emitStr out st " : "
+                emitMlirType sym out st aTy
+                emitStr out st "\n"
             | CallKind.StrTobytes ->
                 let sBuf = stk.[baseTop]
                 let c0 = emitConstIdx out st indent 0
