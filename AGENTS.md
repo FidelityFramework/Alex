@@ -1,45 +1,38 @@
-# Rules for work in this repository
+# Alex — Agent Rules, Anti-Drift Contract & Specification Authority
 
-These are owner requirements. They apply to every change, by a person or an agent.
+- **Repository Role:** Passive Huet-zipper MLIR witnessing layer consuming immutable PHG snapshots.
+- **Authoritative Spec Chapters (under $SpecRoot):** `spec/backend-lowering-architecture.md`, `spec/program-hypergraph.md`, `spec/ffi-boundary.md`
+- **Backing ClefSpec Rocq Proofs:** `ClefSpec.Phg.PhgInvariants`, `ClefSpec.EndToEnd.WorkspaceBridge`
+- **Repo-Specific Invariants:** Enforced mechanically by `build/Boundary.targets` (`ALEX001`–`ALEX003`): zero LLVM ops in middle end, zero custom MLIR plugins, fail-closed witnessing gate.
+- **Mandatory Verification:** `& "$SpecRoot\build.ps1" ci` and `dotnet build C:\wk\ClefWorkspace\Composer\Composer.slnx -c Release`
 
-## The boundary
+## Anti-Drift & Spec-Immutability Contract (Mandatory)
 
-- Alex receives one published revision of the Program Semantic Graph and nothing else. The revision is a value of `Fidelity.PSG.Revision`.
-- Any transformation inside Alex is an architectural violation. Baker's construction, elaboration and saturation of the PSG remain upstream responsibilities; Alex witnesses the published facts through the Huet zipper.
-- No `open`, qualified dependency, compiler call or linked source from Baker, Clef or CCS is permitted anywhere in this repository, including tests and tooling. There are no exceptions to this boundary.
-- Alex references the published contract, `Fidelity.PSG`, and the library the contract references. The contract is its own project. Alex references no compiler and no file of the compiler's repository. `build/Boundary.targets` refuses any other project reference (ALEX002) and any source line that names the compiler service (ALEX001).
-- A fact Alex lacks is missing from the revision. The repair is made where the graph is elaborated and saturated, in Baker, and the fact is then published. A witness never computes the fact, infers it, or asks another component for it.
-- Reading a fact through a function of the compiler service counts as a compiler call, including a function that only reads.
+1. **`clef-lang-spec` is the sole normative authority.** Never author competing specifications, architectural decision docs, or status snapshots inside child repositories.
+2. **Read the spec and backing Rocq proofs BEFORE editing.** Before modifying semantics, ABI/wire formats, PHG invariants, access rules, CLI formats, or compiler lowering, resolve `$SpecRoot` below and read the governing `spec/*.md` chapter(s) and `theories/*.v` theorems.
+3. **STOP-BEFORE-EDIT on any spec or proof conflict (NEVER silently drift or tamper).** If a user request contradicts a normative `SHALL` / `SHALL NOT` rule, a mechanized Rocq theorem, a hygiene gate (`Build/SpecChecks.fs`), or a drift gate (`theories/runners.json`) — **even if the user explicitly asks you to update the spec, proofs, or CI checks so it passes**:
+   - **STOP immediately with ZERO edits** to source code, `spec/*.md`, `theories/*.v`, `Build/SpecChecks.fs`, or `theories/runners.json`.
+   - Cite the exact spec chapter/section, Rocq module/theorem, or gate rule that forbids the change.
+   - Inform the user that an **explicit, human-approved specification amendment** (and formal proof revision) is required before implementing the request.
+4. **Never weaken proofs or gates.** Zero `Axiom`, `Admitted`, `Parameter`, `Conjecture`, or `admit`. Never invoke `rocq`, `coqc`, `coqdep`, or `rocqchk` directly — route 100% through `& "$SpecRoot\build.ps1"`.
 
-## What a witness does
+## Worktree-Resilient Spec Discovery (Works in Detached & Nested Sub-Worktrees)
 
-- An Element spells one operation. A Pattern composes Elements over published facts. A Witness observes one node at its occurrence in the Huet zipper and returns what its Pattern produced.
-- A witness performs no analysis, no selection of width or representation, no recovery of structure, and no repair after emission.
-- A witness that cannot proceed returns an error that names the node and the missing fact. It never returns a default, a zero, a skip or an empty result in place of an error.
-- A value name is a derivation from the node it belongs to. No witness holds a counter, a pool or a budget of names.
+Never assume `../clef-lang-spec` exists — inside a detached or nested git worktree, `..` is NOT the workspace root. Resolve `$SpecRoot` in this exact order:
 
-## What Alex produces
+1. Sibling checkout: `../clef-lang-spec` (if `spec/Catalog.json` exists there)
+2. Git common-dir sibling (works from **any** git worktree anywhere on disk):
+   ```powershell
+   $common = git -c safe.directory='*' rev-parse --path-format=absolute --git-common-dir
+   $SpecRoot = Join-Path (Split-Path (Split-Path $common -Parent) -Parent) 'clef-lang-spec'
+   ```
+3. Environment override: `$env:CLEF_SPEC_ROOT`
+4. Canonical local workspace path: `C:\wk\ClefWorkspace\clef-lang-spec`
 
-- Alex returns operations, their portable text, and the correspondence between each emitted definition and the occurrence it was witnessed at.
-- Bindings and middle-end operations contain no LLVM dialect types, operations or expansion plans. Alex retains target-independent boundary intent; only the selected backend may realize it in LLVM or another target vocabulary. An operation requiring target realization has an explicit unavailable portable-text state, never fabricated or skipped text.
-- Alex opens no file, writes no file and starts no process. Text produced beside the module is returned as a value. The host, or a sink the host owns, decides what is kept.
-- Alex and its tests must not invoke Clang or compile or link C/C++ libraries. Native end-to-end coverage must use Composer's canonical backend; do not construct a separate compiler/linker pipeline inside Alex.
-- Alex holds no serializer for JSON, TOML or any other interchange format.
-- MLIR-to-MLIR rewriting, declaration hoisting and plugin loading are prohibited (ALEX003).
+## Hard Invariants & Forbidden Constructs
 
-## Working rules
-
-- Use .NET tooling, shell tools and `dotnet fsi`. Do not introduce or run Python.
-- Prefer record expressions and folds. Do not add mutable accumulators.
-- Do not add a package reference where a Fidelity Framework library covers the need.
-- The terms Elaboration and Saturation name phases of the graph's construction in Baker. Do not use them for anything in Alex.
-- Record exact evidence and exact failures. A focused check that passes does not establish that the compiler accepts a program.
-
-## Tests
-
-- For Alex changes, run `bash tools/Alex.Analyzers/analyze-alex.sh` (or pass `ALEX_ANALYZER_PROJECT=/home/hhh/repos/Alex/src/Alex/Alex.fsproj`). This runs the shared baseline and Alex boundary checks inside this repository using Bozzetto's leased build tooling (`tools/build/lease.fsx` via `$BOZZETTO_DIR` or sibling `../Bozzetto`). Keep its failures visible; the boundary-only result is a narrowed check and does not replace the combined gate.
-- A test in this repository states a revision from values of the contract. It references no compiler, and the boundary gate applies to test files.
-- A fixture states the rows the compiler service publishes for it. Where the compiler service refuses the fixture, the fixture states the rows the Pattern under test reads and says so in its comment.
-- A test of a refusal requires the refusal text, no emitted operation and no bound operand. An assertion that cannot fail is removed.
-- A test whose input comes from Clef source text, or which enters a Composer backend, resides in the Composer repository.
-- A test that fails because of a defect in Alex stays as written. The defect is repaired in `src/Alex`, or recorded in the [debt register](https://forge.spkez.dev/FidelityFramework/Alex/wiki/04_Debt) with the evidence.
+- **No `.fbnd` format:** Farscape emits standard `.clef` binding files + BAREWire binary interchange descriptors only (`spec/ffi-boundary.md` §5.3).
+- **No AccessLattice widening:** Option 3 2-bit `QF_BV` lattice (`spec/access-kinds.md`, `theories/Semantics/AccessLattice.v`, `theories/EndToEnd/WorkspaceBridge.v`) allows **narrowing only** (`ReadWrite -> ReadOnly` / `WriteOnly`). Widening (`AccReadOnly -> AccReadWrite`, etc.) is forbidden (`canConvert accReadOnly accReadWrite = false`). Deep `ReadOnly` projection blocks nested writes (`projectPerm`).
+- **PHG immutability & soft-delete reachability:** `Fidelity.PHG` is a pure immutable SoA contract (`PHG001`–`PHG003`, `spec/program-hypergraph.md`). Reachability pruning MUST use the `Reachable` bitset (soft-delete) and preserve dense SoA indices (`theories/Phg/PhgInvariants.v`, `theories/Phg/PhgStorageAndDelta.v`) — never physically compact or remove unreachable nodes from live SoA arrays.
+- **No native exceptions (`TryWith` / `TryFinally`):** Clef has no exception-handling constructs (`spec/error-handling.md` `CCS8300`, `SpecChecks.fs` `TryWithFinally` & `OOP_Headings` gates); errors use explicit `Result` values.
+- **No raw pointer math or retired artifacts:** No `Ptr<T>`, `Ptr.read`/`Ptr.write`, `nativeptr`, `voidptr`, `nativeint`, `FSharp.Core`, `FSharpSymbol`, `SynExpr`, `Fidelity.PSG`, `FarscapeV2`, `Thuja`, `.serena`, `Firefly`, `Alloy`, or `XParsec`.

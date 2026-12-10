@@ -1,0 +1,1673 @@
+module Alex.MlirPatterns
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Alex.MlirByteWriter
+open MlirByteWriterImpl
+
+let emitPatIsSimple (pid: int) (ast: AstSoA) : bool =
+    pid < 0 || (int ast.Kind.[pid]) = (int NodeKind.PatWild) || ((int ast.Kind.[pid]) = (int NodeKind.PatVar) && ast.F4.[pid].Idx = 0)
+
+let emitPackToElemWidth (sym: SymStore) (out: int array) (st: int array) (indent: int) (at: int) (valS0: int) (valTy: int) : int =
+    if at = (int PrimType.StrArr) then
+        let bx = freshSsa st
+        emitIndent out st indent
+        emitSsa out st bx
+        emitStr out st " = func.call @__phg_box_ref("
+        emitSsa out st valS0
+        emitStr out st ") : (memref<?xi8>) -> i64\n"
+        bx
+    else
+        let cb = containerStorageBits sym at
+        let et = contiguousElemTy sym at
+        let ret = mlirRepTy sym et
+        if cb = 64 then
+            if isGenericArrTy at || isAnyViewTy at then
+                let cS = emitCoerce sym out st indent valS0 valTy et
+                emitPackToI64 sym out st indent cS et
+            else
+                emitCoerce sym out st indent valS0 valTy (int PrimType.Int)
+        elif ret = (int PrimType.Bool) then
+            let bS = emitCoerce sym out st indent valS0 valTy (int PrimType.Bool)
+            let v8 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st v8
+            emitStr out st " = arith.extui "
+            emitSsa out st bS
+            emitStr out st " : i1 to i8\n"
+            v8
+        elif ret = (int PrimType.Char) || ret = (int PrimType.Unit) || isBitPackedTy sym ret then
+            emitCoerce sym out st indent valS0 valTy ret
+        else
+            let v64 = emitCoerce sym out st indent valS0 valTy (int PrimType.Int)
+            let vn = freshSsa st
+            emitIndent out st indent
+            emitSsa out st vn
+            emitStr out st " = arith.trunci "
+            emitSsa out st v64
+            emitStr out st " : i64 to "
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st "\n"
+            vn
+
+let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) : int =
+    let ld = freshSsa st
+    emitIndent out st indent
+    emitSsa out st ld
+    emitStr out st " = memref.load "
+    emitSsa out st arrS
+    emitStr out st "["
+    emitSsa out st idxI
+    emitStr out st "] : "
+    emitMlirType sym out st at
+    emitStr out st "\n"
+    if at = (int PrimType.StrArr) then
+        emitInlineUnbox "h" "memref<?xi8>" out st indent ld
+    elif at = (int PrimType.Str) then
+        let ch = freshSsa st
+        emitIndent out st indent
+        emitSsa out st ch
+        emitStr out st " = arith.extui "
+        emitSsa out st ld
+        emitStr out st " : i8 to i32\n"
+        ch
+    else
+        let cb = containerStorageBits sym at
+        let et = contiguousElemTy sym at
+        let ret = mlirRepTy sym et
+        if cb = 64 then
+            if isGenericArrTy at || isAnyViewTy at then
+                emitUnpackFromI64 sym out st indent ld et
+            else ld
+        elif ret = (int PrimType.Bool) then
+            let b1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st b1
+            emitStr out st " = arith.trunci "
+            emitSsa out st ld
+            emitStr out st " : i8 to i1\n"
+            b1
+        elif ret = (int PrimType.Char) || ret = (int PrimType.Unit) || isBitPackedTy sym ret then
+            ld
+        else
+            let extS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st extS
+            if containerStorageSigned sym at then emitStr out st " = arith.extsi "
+            else emitStr out st " = arith.extui "
+            emitSsa out st ld
+            emitStr out st " : "
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st " to i64\n"
+            extS
+
+let emitStoreContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) (valS0: int) (valTy: int) : unit =
+    let valS = emitPackToElemWidth sym out st indent at valS0 valTy
+    emitIndent out st indent
+    emitStr out st "memref.store "
+    emitSsa out st valS
+    emitStr out st ", "
+    emitSsa out st arrS
+    emitStr out st "["
+    emitSsa out st idxI
+    emitStr out st "] : "
+    emitMlirType sym out st at
+    emitStr out st "\n"
+
+let emitClampedBounds (sym: SymStore) (out: int array) (st: int array) (indent: int) (srcS: int) (srcTy: int) (loSOpt: int) (loTy: int) (hiSOpt: int) (hiTy: int) (outPair: int array) : unit =
+    let c0Idx = emitConstIdx out st indent 0
+    let lenIdx = freshSsa st
+    emitIndent out st indent
+    emitSsa out st lenIdx
+    emitStr out st " = memref.dim "
+    emitSsa out st srcS
+    emitStr out st ", "
+    emitSsa out st c0Idx
+    emitStr out st " : "
+    emitMlirType sym out st srcTy
+    emitStr out st "\n"
+    let len64 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st len64
+    emitStr out st " = arith.index_cast "
+    emitSsa out st lenIdx
+    emitStr out st " : index to i64\n"
+    let z64 = emitConstI64 out st indent 0
+    let c1_64 = emitConstI64 out st indent 1
+    let safeLo64 =
+        if loSOpt < 0 then z64
+        else
+            let loRaw = emitCoerce sym out st indent loSOpt loTy (int PrimType.Int)
+            let m0 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st m0
+            emitStr out st " = arith.maxsi "
+            emitSsa out st loRaw
+            emitStr out st ", "
+            emitSsa out st z64
+            emitStr out st " : i64\n"
+            let m1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st m1
+            emitStr out st " = arith.minsi "
+            emitSsa out st m0
+            emitStr out st ", "
+            emitSsa out st len64
+            emitStr out st " : i64\n"
+            m1
+    let safeHiExcl64 =
+        if hiSOpt < 0 then len64
+        else
+            let hiRaw = emitCoerce sym out st indent hiSOpt hiTy (int PrimType.Int)
+            let hiP1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st hiP1
+            emitStr out st " = arith.addi "
+            emitSsa out st hiRaw
+            emitStr out st ", "
+            emitSsa out st c1_64
+            emitStr out st " : i64\n"
+            let h1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st h1
+            emitStr out st " = arith.minsi "
+            emitSsa out st hiP1
+            emitStr out st ", "
+            emitSsa out st len64
+            emitStr out st " : i64\n"
+            let h2 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st h2
+            emitStr out st " = arith.maxsi "
+            emitSsa out st h1
+            emitStr out st ", "
+            emitSsa out st safeLo64
+            emitStr out st " : i64\n"
+            h2
+    let cnt64 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st cnt64
+    emitStr out st " = arith.subi "
+    emitSsa out st safeHiExcl64
+    emitStr out st ", "
+    emitSsa out st safeLo64
+    emitStr out st " : i64\n"
+    let loIdx = freshSsa st
+    emitIndent out st indent
+    emitSsa out st loIdx
+    emitStr out st " = arith.index_cast "
+    emitSsa out st safeLo64
+    emitStr out st " : i64 to index\n"
+    let cntIdx = freshSsa st
+    emitIndent out st indent
+    emitSsa out st cntIdx
+    emitStr out st " = arith.index_cast "
+    emitSsa out st cnt64
+    emitStr out st " : i64 to index\n"
+    outPair.[0] <- loIdx
+    outPair.[1] <- cntIdx
+
+let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int) (bufSlot: int) (cntSlot: int) (capSlot: int) (arrTy: int) (valS0: int) (valTy: int) : unit =
+    let c0 = emitConstIdx out st indent 0
+    let c1 = emitConstIdx out st indent 1
+    let c2 = emitConstIdx out st indent 2
+    let curCnt = freshSsa st
+    emitIndent out st indent
+    emitSsa out st curCnt
+    emitStr out st " = memref.load "
+    emitSsa out st cntSlot
+    emitStr out st "[] : memref<index>\n"
+    let curCap = freshSsa st
+    emitIndent out st indent
+    emitSsa out st curCap
+    emitStr out st " = memref.load "
+    emitSsa out st capSlot
+    emitStr out st "[] : memref<index>\n"
+    let needGrow = freshSsa st
+    emitIndent out st indent
+    emitSsa out st needGrow
+    emitStr out st " = arith.cmpi uge, "
+    emitSsa out st curCnt
+    emitStr out st ", "
+    emitSsa out st curCap
+    emitStr out st " : index\n"
+    emitIndent out st indent
+    emitStr out st "scf.if "
+    emitSsa out st needGrow
+    emitStr out st " {\n"
+    let newCap = freshSsa st
+    emitIndent out st (indent + 1)
+    emitSsa out st newCap
+    emitStr out st " = arith.muli "
+    emitSsa out st curCap
+    emitStr out st ", "
+    emitSsa out st c2
+    emitStr out st " : index\n"
+    let newBuf = freshSsa st
+    emitIndent out st (indent + 1)
+    emitSsa out st newBuf
+    emitStr out st " = memref.alloc("
+    emitSsa out st newCap
+    emitStr out st ") : "
+    emitMlirType sym out st arrTy
+    emitStr out st "\n"
+    let oldBuf = freshSsa st
+    emitIndent out st (indent + 1)
+    emitSsa out st oldBuf
+    emitStr out st " = memref.load "
+    emitSsa out st bufSlot
+    emitStr out st "["
+    emitSsa out st c0
+    emitStr out st "] : memref<1x"
+    emitMlirType sym out st arrTy
+    emitStr out st ">\n"
+    let ivG = freshSsa st
+    emitIndent out st (indent + 1)
+    emitStr out st "scf.for "
+    emitSsa out st ivG
+    emitStr out st " = "
+    emitSsa out st c0
+    emitStr out st " to "
+    emitSsa out st curCnt
+    emitStr out st " step "
+    emitSsa out st c1
+    emitStr out st " {\n"
+    let ov = freshSsa st
+    emitIndent out st (indent + 2)
+    emitSsa out st ov
+    emitStr out st " = memref.load "
+    emitSsa out st oldBuf
+    emitStr out st "["
+    emitSsa out st ivG
+    emitStr out st "] : "
+    emitMlirType sym out st arrTy
+    emitStr out st "\n"
+    emitIndent out st (indent + 2)
+    emitStr out st "memref.store "
+    emitSsa out st ov
+    emitStr out st ", "
+    emitSsa out st newBuf
+    emitStr out st "["
+    emitSsa out st ivG
+    emitStr out st "] : "
+    emitMlirType sym out st arrTy
+    emitStr out st "\n"
+    emitIndent out st (indent + 1)
+    emitStr out st "}\n"
+    emitIndent out st (indent + 1)
+    emitStr out st "memref.store "
+    emitSsa out st newBuf
+    emitStr out st ", "
+    emitSsa out st bufSlot
+    emitStr out st "["
+    emitSsa out st c0
+    emitStr out st "] : memref<1x"
+    emitMlirType sym out st arrTy
+    emitStr out st ">\n"
+    emitIndent out st (indent + 1)
+    emitStr out st "memref.store "
+    emitSsa out st newCap
+    emitStr out st ", "
+    emitSsa out st capSlot
+    emitStr out st "[] : memref<index>\n"
+    emitIndent out st indent
+    emitStr out st "}\n"
+    let dstBuf = freshSsa st
+    emitIndent out st indent
+    emitSsa out st dstBuf
+    emitStr out st " = memref.load "
+    emitSsa out st bufSlot
+    emitStr out st "["
+    emitSsa out st c0
+    emitStr out st "] : memref<1x"
+    emitMlirType sym out st arrTy
+    emitStr out st ">\n"
+    emitStoreContigElem sym out st indent dstBuf arrTy curCnt valS0 valTy
+    let nxtCnt = freshSsa st
+    emitIndent out st indent
+    emitSsa out st nxtCnt
+    emitStr out st " = arith.addi "
+    emitSsa out st curCnt
+    emitStr out st ", "
+    emitSsa out st c1
+    emitStr out st " : index\n"
+    emitIndent out st indent
+    emitStr out st "memref.store "
+    emitSsa out st nxtCnt
+    emitStr out st ", "
+    emitSsa out st cntSlot
+    emitStr out st "[] : memref<index>\n"
+
+let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+    let _sMatchPlan = sym.Ext.MatchPlan
+    let o = pid
+    match toNodeKind ((int ast.Kind.[o])) with
+    | NodeKind.PatWild ->
+        emitConstBool out st indent true
+    | NodeKind.PatVar ->
+        match toPatVarKind ast.F4.[o].Idx with
+        | PatVarKind.OptionNone | PatVarKind.NullaryDuOrEmpty ->
+            let wantTag = ast.F5.[o]
+            let tagS =
+                if isTagOnlyDuTy sym scrutTy then scrutS
+                else emitLoadI64Slot out st indent scrutS 0
+            let wt = emitConstI64 out st indent wantTag
+            let cmp = freshSsa st
+            emitIndent out st indent
+            emitSsa out st cmp
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tagS
+            emitStr out st ", "
+            emitSsa out st wt
+            emitStr out st " : i64\n"
+            cmp
+        | PatVarKind.ConstLit ->
+            let v = ast.F5.[o]
+            if scrutTy = (int PrimType.Bool) then
+                let c = emitConstBool out st indent (v <> 0)
+                let cmp = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmp
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st scrutS
+                emitStr out st ", "
+                emitSsa out st c
+                emitStr out st " : i1\n"
+                cmp
+            else
+                let c =
+                    if scrutTy = (int PrimType.Int) then emitConstI64 out st indent v
+                    else
+                        let s = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st s
+                        emitStr out st " = arith.constant "
+                        emitInt out st v
+                        emitStr out st " : "
+                        emitMlirType sym out st scrutTy
+                        emitStr out st "\n"
+                        s
+                let cmp = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmp
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st scrutS
+                emitStr out st ", "
+                emitSsa out st c
+                emitStr out st " : "
+                emitMlirType sym out st scrutTy
+                emitStr out st "\n"
+                cmp
+        | _ ->
+            emitConstBool out st indent true
+    | NodeKind.PatInt ->
+        let rawV = parseIntVal src tok ast.F1.[o].Idx
+        let v = if ast.F2.[o].Idx <> 0 then -rawV else rawV
+        let c =
+            if scrutTy = (int PrimType.Int) then emitConstI64 out st indent v
+            else
+                let s = freshSsa st
+                emitIndent out st indent
+                emitSsa out st s
+                emitStr out st " = arith.constant "
+                emitInt out st v
+                emitStr out st " : "
+                emitMlirType sym out st scrutTy
+                emitStr out st "\n"
+                s
+        let cmp = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cmp
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st c
+        emitStr out st " : "
+        emitMlirType sym out st scrutTy
+        emitStr out st "\n"
+        cmp
+    | NodeKind.PatQual ->
+        let v = ast.F5.[o]
+        let c = emitConstI64 out st indent v
+        let cmp = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cmp
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st c
+        emitStr out st " : i64\n"
+        cmp
+    | NodeKind.PatBool ->
+        let c = emitConstBool out st indent (ast.F1.[o].Idx <> 0)
+        let cmp = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cmp
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st c
+        emitStr out st " : i1\n"
+        cmp
+    | NodeKind.PatStr ->
+        let sid = ast.Aux.[o]
+        let litS = emitStrGlobalRef sid indent sym st out
+        let cmp = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cmp
+        emitStr out st " = func.call @__phg_str_eq("
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st litS
+        emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> i1\n"
+        cmp
+    | NodeKind.PatTup ->
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let toff = scrutTy - (int TypeRange.TupBase)
+        let mutable acc = freshSsa st
+        emitIndent out st indent
+        emitSsa out st acc
+        emitStr out st " = arith.constant true\n"
+        let mutable i = 0
+        while i < pCnt do
+            let eTy = phgTupElemTy sym toff i
+            let raw = emitLoadI64Slot out st indent scrutS i
+            let elemS = emitUnpackFromI64 sym out st indent raw eTy
+            let subOk = emitPatternTest ex.[pStart + i] elemS eTy indent src tok ast ex sym st phgNodes out
+            let nxt = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nxt
+            emitStr out st " = arith.andi "
+            emitSsa out st acc
+            emitStr out st ", "
+            emitSsa out st subOk
+            emitStr out st " : i1\n"
+            acc <- nxt
+            i <- i + 1
+        acc
+    | NodeKind.PatCtor ->
+        let sStart = ast.F2.[o].Idx
+        let sCnt = ast.F3.[o].Idx
+        let wantTag = ast.F5.[o]
+        let tagS = emitLoadI64Slot out st indent scrutS 0
+        let wt = freshSsa st
+        emitIndent out st indent
+        emitSsa out st wt
+        emitStr out st " = arith.constant "
+        emitInt out st wantTag
+        emitStr out st " : i64\n"
+        let tagOk = freshSsa st
+        emitIndent out st indent
+        emitSsa out st tagOk
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st tagS
+        emitStr out st ", "
+        emitSsa out st wt
+        emitStr out st " : i64\n"
+        if sCnt = 0 then
+            tagOk
+        else
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st tagOk
+            emitStr out st " -> (i1) {\n"
+            let mutable acc = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st acc
+            emitStr out st " = arith.constant true\n"
+            let mutable i = 0
+            while i < sCnt do
+                let subP = ex.[sStart + i]
+                let subTy = ast.Ty.[subP].Idx
+                let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
+                let elemS = emitUnpackFromI64 sym out st (indent + 1) raw subTy
+                let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st phgNodes out
+                let nxt = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st nxt
+                emitStr out st " = arith.andi "
+                emitSsa out st acc
+                emitStr out st ", "
+                emitSsa out st subOk
+                emitStr out st " : i1\n"
+                acc <- nxt
+                i <- i + 1
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st acc
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            let fS = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st fS
+            emitStr out st " = arith.constant false\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st fS
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+    | NodeKind.PatOr ->
+        let dp = phgGetDispatchPlan phgNodes (pid + 1)
+        let pSlot = phgGetPlanSlot phgNodes (pid + 1)
+        if dp = (int DispatchPlanKind.BitmaskO1) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+            // T4-safe O(1) 0-branch 0-select bitmask pattern test (proved shift-safe via `arith.andi %off, 63`)
+            let po = pSlot
+            let minT = _sMatchPlan.MinTag.[po]
+            let mask = _sMatchPlan.Mask.[po]
+            let dom = _sMatchPlan.Aux.[po] &&& 3
+            let tagS =
+                if dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
+            let cMin = emitConstI64 out st indent minT
+            let off = freshSsa st
+            emitIndent out st indent
+            emitSsa out st off
+            emitStr out st " = arith.subi "
+            emitSsa out st tagS
+            emitStr out st ", "
+            emitSsa out st cMin
+            emitStr out st " : i64\n"
+            let c64 = emitConstI64 out st indent 64
+            let inR = freshSsa st
+            emitIndent out st indent
+            emitSsa out st inR
+            emitStr out st " = arith.cmpi ult, "
+            emitSsa out st off
+            emitStr out st ", "
+            emitSsa out st c64
+            emitStr out st " : i64\n"
+            let c63 = emitConstI64 out st indent 63
+            let safeOff = freshSsa st
+            emitIndent out st indent
+            emitSsa out st safeOff
+            emitStr out st " = arith.andi "
+            emitSsa out st off
+            emitStr out st ", "
+            emitSsa out st c63
+            emitStr out st " : i64\n"
+            let cMask = emitConstI64 out st indent mask
+            let sh = freshSsa st
+            emitIndent out st indent
+            emitSsa out st sh
+            emitStr out st " = arith.shrui "
+            emitSsa out st cMask
+            emitStr out st ", "
+            emitSsa out st safeOff
+            emitStr out st " : i64\n"
+            let c1 = emitConstI64 out st indent 1
+            let bit = freshSsa st
+            emitIndent out st indent
+            emitSsa out st bit
+            emitStr out st " = arith.andi "
+            emitSsa out st sh
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let c0 = emitConstI64 out st indent 0
+            let nz = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nz
+            emitStr out st " = arith.cmpi ne, "
+            emitSsa out st bit
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            let ok = freshSsa st
+            emitIndent out st indent
+            emitSsa out st ok
+            emitStr out st " = arith.andi "
+            emitSsa out st inR
+            emitStr out st ", "
+            emitSsa out st nz
+            emitStr out st " : i1\n"
+            ok
+        elif dp = (int DispatchPlanKind.Simd4Eq) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+            // 4-wide SIMD parallel vector<4xi64> compare (0 scf.if, 0 arith.select, idempotent lane padding!)
+            let po = pSlot
+            let lutOff = _sMatchPlan.Mask.[po]
+            let aux = _sMatchPlan.Aux.[po]
+            let leafCnt = aux >>> 2
+            let dom = aux &&& 3
+            let tagS =
+                if dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
+            let vS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st vS
+            emitStr out st " = vector.broadcast "
+            emitSsa out st tagS
+            emitStr out st " : i64 to vector<4xi64>\n"
+            let zI4 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st zI4
+            emitStr out st " = arith.constant 0 : i4\n"
+            let chunks = (leafCnt + 3) / 4
+            let mutable accOk = -1
+            let mutable ci = 0
+            while ci < chunks do
+                let baseI = (symSlot SymRegion.MatchLutBase) + lutOff + ci * 4
+                let kS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st kS
+                emitStr out st " = arith.constant dense<["
+                emitInt out st sym.Raw.[baseI]
+                emitStr out st ", "
+                emitInt out st sym.Raw.[baseI + 1]
+                emitStr out st ", "
+                emitInt out st sym.Raw.[baseI + 2]
+                emitStr out st ", "
+                emitInt out st sym.Raw.[baseI + 3]
+                emitStr out st "]> : vector<4xi64>\n"
+                let cmpS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmpS
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st vS
+                emitStr out st ", "
+                emitSsa out st kS
+                emitStr out st " : vector<4xi64>\n"
+                let bcS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st bcS
+                emitStr out st " = vector.bitcast "
+                emitSsa out st cmpS
+                emitStr out st " : vector<4xi1> to vector<1xi4>\n"
+                let mS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st mS
+                emitStr out st " = vector.extract "
+                emitSsa out st bcS
+                emitStr out st "[0] : i4 from vector<1xi4>\n"
+                let okC = freshSsa st
+                emitIndent out st indent
+                emitSsa out st okC
+                emitStr out st " = arith.cmpi ne, "
+                emitSsa out st mS
+                emitStr out st ", "
+                emitSsa out st zI4
+                emitStr out st " : i4\n"
+                if accOk < 0 then
+                    accOk <- okC
+                else
+                    let comb = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st comb
+                    emitStr out st " = arith.ori "
+                    emitSsa out st accOk
+                    emitStr out st ", "
+                    emitSsa out st okC
+                    emitStr out st " : i1\n"
+                    accOk <- comb
+                ci <- ci + 1
+            if accOk >= 0 then accOk else emitConstBool out st indent false
+        else
+            let lOk = emitPatternTest ast.F1.[o].Idx scrutS scrutTy indent src tok ast ex sym st phgNodes out
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st lOk
+            emitStr out st " -> (i1) {\n"
+            let tS = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st tS
+            emitStr out st " = arith.constant true\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st tS
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            let rOk = emitPatternTest ast.F2.[o].Idx scrutS scrutTy (indent + 1) src tok ast ex sym st phgNodes out
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st rOk
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+    | NodeKind.PatAnd ->
+        let lOk = emitPatternTest ast.F1.[o].Idx scrutS scrutTy indent src tok ast ex sym st phgNodes out
+        let res = freshSsa st
+        emitIndent out st indent
+        emitSsa out st res
+        emitStr out st " = scf.if "
+        emitSsa out st lOk
+        emitStr out st " -> (i1) {\n"
+        let rOk = emitPatternTest ast.F2.[o].Idx scrutS scrutTy (indent + 1) src tok ast ex sym st phgNodes out
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st rOk
+        emitStr out st " : i1\n"
+        emitIndent out st indent
+        emitStr out st "} else {\n"
+        let fS = freshSsa st
+        emitIndent out st (indent + 1)
+        emitSsa out st fS
+        emitStr out st " = arith.constant false\n"
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st fS
+        emitStr out st " : i1\n"
+        emitIndent out st indent
+        emitStr out st "}\n"
+        res
+    | NodeKind.PatArr ->
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let c0 = emitConstIdx out st indent 0
+        let lenS = freshSsa st
+        emitIndent out st indent
+        emitSsa out st lenS
+        emitStr out st " = memref.dim "
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st c0
+        emitStr out st " : "
+        emitMlirType sym out st scrutTy
+        emitStr out st "\n"
+        let cCnt = emitConstIdx out st indent pCnt
+        let lenOk = freshSsa st
+        emitIndent out st indent
+        emitSsa out st lenOk
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st lenS
+        emitStr out st ", "
+        emitSsa out st cCnt
+        emitStr out st " : index\n"
+        let mutable needSub = false
+        let mutable ci = 0
+        while ci < pCnt && not needSub do
+            if not (emitPatIsSimple ex.[pStart + ci] ast) then needSub <- true
+            ci <- ci + 1
+        if not needSub then lenOk
+        else
+            let elTy = contiguousElemTy sym scrutTy
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st lenOk
+            emitStr out st " -> (i1) {\n"
+            let mutable accOk = emitConstBool out st (indent + 1) true
+            let mutable i = 0
+            while i < pCnt do
+                let sp = ex.[pStart + i]
+                if not (emitPatIsSimple sp ast) then
+                    let ciIdx = emitConstIdx out st (indent + 1) i
+                    let elS = emitLoadContigElem sym out st (indent + 1) scrutS scrutTy ciIdx
+                    let pOk = emitPatternTest sp elS elTy (indent + 1) src tok ast ex sym st phgNodes out
+                    let nAcc = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st nAcc
+                    emitStr out st " = arith.andi "
+                    emitSsa out st accOk
+                    emitStr out st ", "
+                    emitSsa out st pOk
+                    emitStr out st " : i1\n"
+                    accOk <- nAcc
+                i <- i + 1
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st accOk
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            let fS = emitConstBool out st (indent + 1) false
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st fS
+            emitStr out st " : i1\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+    | NodeKind.PatCons ->
+        let hPat = ast.F1.[o].Idx
+        let tPat = ast.F2.[o].Idx
+        let consKind = toPatConsKind ast.F4.[o].Idx
+        let tailTy = ast.Aux.[o]
+        if consKind = PatConsKind.BuiltinList then
+            let tagS = emitLoadI64Slot out st indent scrutS 0
+            let c1 = emitConstI64 out st indent 1
+            let isCons = freshSsa st
+            emitIndent out st indent
+            emitSsa out st isCons
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tagS
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            if emitPatIsSimple hPat ast && emitPatIsSimple tPat ast then isCons
+            else
+                let elTy = builtinListElemTy sym scrutTy
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = scf.if "
+                emitSsa out st isCons
+                emitStr out st " -> (i1) {\n"
+                let hOk =
+                    if emitPatIsSimple hPat ast then emitConstBool out st (indent + 1) true
+                    else
+                        let rawH = emitLoadI64Slot out st (indent + 1) scrutS 1
+                        let hS = emitUnpackFromI64 sym out st (indent + 1) rawH elTy
+                        emitPatternTest hPat hS elTy (indent + 1) src tok ast ex sym st phgNodes out
+                let bothOk =
+                    if emitPatIsSimple tPat ast then hOk
+                    else
+                        let r2 = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st r2
+                        emitStr out st " = scf.if "
+                        emitSsa out st hOk
+                        emitStr out st " -> (i1) {\n"
+                        let rawT = emitLoadI64Slot out st (indent + 2) scrutS 2
+                        let tS = emitUnpackFromI64 sym out st (indent + 2) rawT scrutTy
+                        let tOk = emitPatternTest tPat tS scrutTy (indent + 2) src tok ast ex sym st phgNodes out
+                        emitIndent out st (indent + 2)
+                        emitStr out st "scf.yield "
+                        emitSsa out st tOk
+                        emitStr out st " : i1\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "} else {\n"
+                        let f2 = emitConstBool out st (indent + 2) false
+                        emitIndent out st (indent + 2)
+                        emitStr out st "scf.yield "
+                        emitSsa out st f2
+                        emitStr out st " : i1\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "}\n"
+                        r2
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st bothOk
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let fS = emitConstBool out st (indent + 1) false
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st fS
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res
+        else
+            let c0 = emitConstIdx out st indent 0
+            let c1 = emitConstIdx out st indent 1
+            let lenS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st lenS
+            emitStr out st " = memref.dim "
+            emitSsa out st scrutS
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : "
+            emitMlirType sym out st scrutTy
+            emitStr out st "\n"
+            let nonEmpty = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nonEmpty
+            emitStr out st " = arith.cmpi uge, "
+            emitSsa out st lenS
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : index\n"
+            if emitPatIsSimple hPat ast && emitPatIsSimple tPat ast then nonEmpty
+            else
+                let elTy = contiguousElemTy sym scrutTy
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = scf.if "
+                emitSsa out st nonEmpty
+                emitStr out st " -> (i1) {\n"
+                let hOk =
+                    if emitPatIsSimple hPat ast then emitConstBool out st (indent + 1) true
+                    else
+                        let hS = emitLoadContigElem sym out st (indent + 1) scrutS scrutTy c0
+                        emitPatternTest hPat hS elTy (indent + 1) src tok ast ex sym st phgNodes out
+                let bothOk =
+                    if emitPatIsSimple tPat ast then hOk
+                    else
+                        let r2 = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st r2
+                        emitStr out st " = scf.if "
+                        emitSsa out st hOk
+                        emitStr out st " -> (i1) {\n"
+                        let lenM1 = freshSsa st
+                        emitIndent out st (indent + 2)
+                        emitSsa out st lenM1
+                        emitStr out st " = arith.subi "
+                        emitSsa out st lenS
+                        emitStr out st ", "
+                        emitSsa out st c1
+                        emitStr out st " : index\n"
+                        let tS = freshSsa st
+                        emitIndent out st (indent + 2)
+                        emitSsa out st tS
+                        emitStr out st " = memref.subview "
+                        emitSsa out st scrutS
+                        emitStr out st "["
+                        emitSsa out st c1
+                        emitStr out st "]["
+                        emitSsa out st lenM1
+                        emitStr out st "][1] : "
+                        emitMlirType sym out st scrutTy
+                        emitStr out st " to "
+                        emitMlirType sym out st tailTy
+                        emitStr out st "\n"
+                        let tOk = emitPatternTest tPat tS tailTy (indent + 2) src tok ast ex sym st phgNodes out
+                        emitIndent out st (indent + 2)
+                        emitStr out st "scf.yield "
+                        emitSsa out st tOk
+                        emitStr out st " : i1\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "} else {\n"
+                        let f2 = emitConstBool out st (indent + 2) false
+                        emitIndent out st (indent + 2)
+                        emitStr out st "scf.yield "
+                        emitSsa out st f2
+                        emitStr out st " : i1\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "}\n"
+                        r2
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st bothOk
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let fS = emitConstBool out st (indent + 1) false
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st fS
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res
+    | _ ->
+        let s = freshSsa st
+        emitIndent out st indent
+        emitSsa out st s
+        emitStr out st " = arith.constant true\n"
+        s
+
+let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let o = pid
+    let k = (int ast.Kind.[o])
+    if k = (int NodeKind.PatVar) then
+        if toPatVarKind ast.F4.[o].Idx = PatVarKind.Bind then
+            let nt = ast.F1.[o].Idx
+            pushLocal sym st (tokStart tok nt) (tokLen tok nt) scrutTy scrutS
+    elif k = (int NodeKind.PatTup) then
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let toff = scrutTy - (int TypeRange.TupBase)
+        let mutable i = 0
+        while i < pCnt do
+            let eTy = phgTupElemTy sym toff i
+            let raw = emitLoadI64Slot out st indent scrutS i
+            let elemS = emitUnpackFromI64 sym out st indent raw eTy
+            emitPatternBind ex.[pStart + i] elemS eTy indent src tok ast ex sym st out
+            i <- i + 1
+    elif k = (int NodeKind.PatAnd) then
+        emitPatternBind ast.F1.[o].Idx scrutS scrutTy indent src tok ast ex sym st out
+        emitPatternBind ast.F2.[o].Idx scrutS scrutTy indent src tok ast ex sym st out
+    elif k = (int NodeKind.PatCtor) then
+        let sStart = ast.F2.[o].Idx
+        let sCnt = ast.F3.[o].Idx
+        let mutable i = 0
+        while i < sCnt do
+            let subP = ex.[sStart + i]
+            let subTy = ast.Ty.[subP].Idx
+            let raw = emitLoadI64Slot out st indent scrutS (i + 1)
+            let elemS = emitUnpackFromI64 sym out st indent raw subTy
+            emitPatternBind subP elemS subTy indent src tok ast ex sym st out
+            i <- i + 1
+    elif k = (int NodeKind.PatArr) then
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let elTy = contiguousElemTy sym scrutTy
+        let mutable i = 0
+        while i < pCnt do
+            let subP = ex.[pStart + i]
+            if subP >= 0 && (int ast.Kind.[subP]) <> (int NodeKind.PatWild) then
+                let ciIdx = emitConstIdx out st indent i
+                let elemS = emitLoadContigElem sym out st indent scrutS scrutTy ciIdx
+                emitPatternBind subP elemS elTy indent src tok ast ex sym st out
+            i <- i + 1
+    elif k = (int NodeKind.PatCons) then
+        let hPat = ast.F1.[o].Idx
+        let tPat = ast.F2.[o].Idx
+        let consKind = toPatConsKind ast.F4.[o].Idx
+        let tailTy = ast.Aux.[o]
+        if consKind = PatConsKind.BuiltinList then
+            let elTy = builtinListElemTy sym scrutTy
+            if hPat >= 0 && (int ast.Kind.[hPat]) <> (int NodeKind.PatWild) then
+                let rawH = emitLoadI64Slot out st indent scrutS 1
+                let hS = emitUnpackFromI64 sym out st indent rawH elTy
+                emitPatternBind hPat hS elTy indent src tok ast ex sym st out
+            if tPat >= 0 && (int ast.Kind.[tPat]) <> (int NodeKind.PatWild) then
+                let rawT = emitLoadI64Slot out st indent scrutS 2
+                let tS = emitUnpackFromI64 sym out st indent rawT scrutTy
+                emitPatternBind tPat tS scrutTy indent src tok ast ex sym st out
+        else
+            let elTy = contiguousElemTy sym scrutTy
+            if hPat >= 0 && (int ast.Kind.[hPat]) <> (int NodeKind.PatWild) then
+                let c0 = emitConstIdx out st indent 0
+                let hS = emitLoadContigElem sym out st indent scrutS scrutTy c0
+                emitPatternBind hPat hS elTy indent src tok ast ex sym st out
+            if tPat >= 0 && (int ast.Kind.[tPat]) <> (int NodeKind.PatWild) then
+                let c0 = emitConstIdx out st indent 0
+                let c1 = emitConstIdx out st indent 1
+                let lenS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st lenS
+                emitStr out st " = memref.dim "
+                emitSsa out st scrutS
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : "
+                emitMlirType sym out st scrutTy
+                emitStr out st "\n"
+                let lenM1 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st lenM1
+                emitStr out st " = arith.subi "
+                emitSsa out st lenS
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : index\n"
+                let tS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st tS
+                emitStr out st " = memref.subview "
+                emitSsa out st scrutS
+                emitStr out st "["
+                emitSsa out st c1
+                emitStr out st "]["
+                emitSsa out st lenM1
+                emitStr out st "][1] : "
+                emitMlirType sym out st scrutTy
+                emitStr out st " to "
+                emitMlirType sym out st tailTy
+                emitStr out st "\n"
+                emitPatternBind tPat tS tailTy indent src tok ast ex sym st out
+
+let emitLoadArrElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) : int =
+    require (indent >= 0)
+    emitLoadContigElem sym out st indent arrS arrTy idxS
+
+let emitStoreArrElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) (valS: int) (valTy: int) : unit =
+    require (indent >= 0)
+    emitStoreContigElem sym out st indent arrS arrTy idxS valS valTy
+
+let emitScanLoadI64Slot (out: int array) (st: int array) (indent: int) (slot: int) (isBoxCell: int) : int =
+    if isBoxCell <> 0 then
+        emitLoadI64Slot out st indent slot 0
+    else
+        let ld = freshSsa st
+        emitIndent out st indent
+        emitSsa out st ld
+        emitStr out st " = memref.load "
+        emitSsa out st slot
+        emitStr out st "[] : memref<i64>\n"
+        ld
+
+let emitScanStoreI64Slot (out: int array) (st: int array) (indent: int) (slot: int) (isBoxCell: int) (valS: int) : unit =
+    if isBoxCell <> 0 then
+        emitStoreI64Slot out st indent slot 0 valS
+    else
+        emitIndent out st indent
+        emitStr out st "memref.store "
+        emitSsa out st valS
+        emitStr out st ", "
+        emitSsa out st slot
+        emitStr out st "[] : memref<i64>\n"
+
+let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+    let _sConst = sym.Core.Const
+    let _sLoc = sym.Core.Loc
+    let o = nid
+    if (int ast.Kind.[o]) = (int NodeKind.Int) then
+        emitConstI64 out st indent (parseIntVal src tok ast.F1.[o].Idx)
+    else
+        let ti = ast.F1.[o].Idx
+        let ns = tokStart tok ti
+        let nl = tokLen tok ti
+        let li = findLocal src sym st ns nl
+        if li >= 0 then
+            let lo = li
+            let slotInfo = _sLoc.SlotInfo.[lo]
+            let ssa = slotInfo &&& 268435455
+            let isMut = (slotInfo >>> 28) &&& 1
+            let isBoxCell = (slotInfo >>> 30) &&& 1
+            let isSsaMut = (slotInfo >>> 31) &&& 1
+            if isMut = 0 || isSsaMut <> 0 then ssa
+            else emitScanLoadI64Slot out st indent ssa isBoxCell
+        elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit then
+            emitConstI64 out st indent ast.Aux.[o]
+        else
+            let ci = findConst src sym st ns nl
+            if ci >= 0 then emitConstI64 out st indent _sConst.Val.[ci]
+            else emitConstI64 out st indent (-1)
+
+/// Emit runtime `0 <= v && v <= 255` guards for every variable RHS in an auto-vectorized octet scan predicate.
+let rec emitScanVarGuards (nid: int) (ltN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (c0: int) (c255: int) (curOk: int) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid = ltN || nid < 0 || depth >= 16 then curOk
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
+            emitScanVarGuards ast.F2.[o].Idx ltN indent src tok ast sym st out c0 c255 curOk (depth + 1)
+        elif k = (int NodeKind.Binop) then
+            let op = ast.F1.[o].Idx
+            let lN = ast.F2.[o].Idx
+            let rN = ast.F3.[o].Idx
+            if op = (int TokenKind.And) || op = (int TokenKind.Or) then
+                let ok1 = emitScanVarGuards lN ltN indent src tok ast sym st out c0 c255 curOk (depth + 1)
+                emitScanVarGuards rN ltN indent src tok ast sym st out c0 c255 ok1 (depth + 1)
+            else
+                let varN =
+                    if lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Index) then rN
+                    else lN
+                if varN >= 0 && (int ast.Kind.[varN]) = (int NodeKind.Var) then
+                    let v64 = emitScanScalarI64 varN indent src tok ast sym st out
+                    let ge0 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st ge0
+                    emitStr out st " = arith.cmpi sge, "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : i64\n"
+                    let le255 = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st le255
+                    emitStr out st " = arith.cmpi sle, "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st c255
+                    emitStr out st " : i64\n"
+                    let inB = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st inB
+                    emitStr out st " = arith.andi "
+                    emitSsa out st ge0
+                    emitStr out st ", "
+                    emitSsa out st le255
+                    emitStr out st " : i1\n"
+                    let comb = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st comb
+                    emitStr out st " = arith.andi "
+                    emitSsa out st curOk
+                    emitStr out st ", "
+                    emitSsa out st inB
+                    emitStr out st " : i1\n"
+                    comb
+                else curOk
+        else curOk
+
+let scanCmpPredStr (op: int) (flipped: bool) : string =
+    if not flipped then
+        if op = (int TokenKind.Eq) then "eq"
+        elif op = (int TokenKind.Neq) then "ne"
+        elif op = (int TokenKind.Lt) then "ult"
+        elif op = (int TokenKind.Le) then "ule"
+        elif op = (int TokenKind.Gt) then "ugt"
+        else "uge"
+    else
+        if op = (int TokenKind.Eq) then "eq"
+        elif op = (int TokenKind.Neq) then "ne"
+        elif op = (int TokenKind.Lt) then "ugt"
+        elif op = (int TokenKind.Le) then "uge"
+        elif op = (int TokenKind.Gt) then "ult"
+        else "ule"
+
+/// Emit vectorized `vector<Nxi1>` continue-predicate mask for an auto-inferred byte-scan loop.
+let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneStr: string) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    if nid = ltN || nid < 0 || depth >= 16 then allOnes
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        if k = (int NodeKind.Unary) && ast.F1.[o].Idx = (int TokenKind.Not) then
+            let subV = emitScanVecPred ast.F2.[o].Idx ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+            let invV = freshSsa st
+            emitIndent out st indent
+            emitSsa out st invV
+            emitStr out st " = arith.xori "
+            emitSsa out st subV
+            emitStr out st ", "
+            emitSsa out st allOnes
+            emitStr out st " : vector<"
+            emitStr out st laneStr
+            emitStr out st "xi1>\n"
+            invV
+        elif k = (int NodeKind.Binop) then
+            let op = ast.F1.[o].Idx
+            let lN = ast.F2.[o].Idx
+            let rN = ast.F3.[o].Idx
+            if op = (int TokenKind.And) then
+                if lN = ltN then emitScanVecPred rN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                elif rN = ltN then emitScanVecPred lN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                else
+                    let lv = emitScanVecPred lN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                    let rv = emitScanVecPred rN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                    let res = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.andi "
+                    emitSsa out st lv
+                    emitStr out st ", "
+                    emitSsa out st rv
+                    emitStr out st " : vector<"
+                    emitStr out st laneStr
+                    emitStr out st "xi1>\n"
+                    res
+            elif op = (int TokenKind.Or) then
+                let lv = emitScanVecPred lN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                let rv = emitScanVecPred rN ltN vecS allOnes laneStr indent src tok ast sym st out (depth + 1)
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.ori "
+                emitSsa out st lv
+                emitStr out st ", "
+                emitSsa out st rv
+                emitStr out st " : vector<"
+                emitStr out st laneStr
+                emitStr out st "xi1>\n"
+                res
+            else
+                let flipped = not (lN >= 0 && (int ast.Kind.[lN]) = (int NodeKind.Index))
+                let rhsN = if flipped then lN else rN
+                let b8 =
+                    if rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Int) then
+                        let c8 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st c8
+                        emitStr out st " = arith.constant "
+                        emitInt out st (parseIntVal src tok ast.F1.[rhsN].Idx)
+                        emitStr out st " : i8\n"
+                        c8
+                    else
+                        let v64 = emitScanScalarI64 rhsN indent src tok ast sym st out
+                        let t8 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st t8
+                        emitStr out st " = arith.trunci "
+                        emitSsa out st v64
+                        emitStr out st " : i64 to i8\n"
+                        t8
+                let splat = freshSsa st
+                emitIndent out st indent
+                emitSsa out st splat
+                emitStr out st " = vector.broadcast "
+                emitSsa out st b8
+                emitStr out st " : i8 to vector<"
+                emitStr out st laneStr
+                emitStr out st "xi8>\n"
+                let cmp = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cmp
+                emitStr out st " = arith.cmpi "
+                emitStr out st (scanCmpPredStr op flipped)
+                emitStr out st ", "
+                emitSsa out st vecS
+                emitStr out st ", "
+                emitSsa out st splat
+                emitStr out st " : vector<"
+                emitStr out st laneStr
+                emitStr out st "xi8>\n"
+                cmp
+        else allOnes
+
+/// Emit 32-wide + 16-wide packed-byte SIMD prelude for an auto-classified `DP_LOOP_SIMD4` byte-scan `while` loop.
+let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int) (ltN: int) (condN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let c0 = emitConstI64 out st indent 0
+    let c255 = emitConstI64 out st indent 255
+    let c0Idx = emitConstIdx out st indent 0
+    let p0 = emitScanLoadI64Slot out st indent pSlot isBoxCell
+    let ge0 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st ge0
+    emitStr out st " = arith.cmpi sge, "
+    emitSsa out st p0
+    emitStr out st ", "
+    emitSsa out st c0
+    emitStr out st " : i64\n"
+    let ltEnd = freshSsa st
+    emitIndent out st indent
+    emitSsa out st ltEnd
+    emitStr out st " = arith.cmpi slt, "
+    emitSsa out st p0
+    emitStr out st ", "
+    emitSsa out st endS
+    emitStr out st " : i64\n"
+    let bufDim = freshSsa st
+    emitIndent out st indent
+    emitSsa out st bufDim
+    emitStr out st " = memref.dim "
+    emitSsa out st bufS
+    emitStr out st ", "
+    emitSsa out st c0Idx
+    emitStr out st " : memref<?xi8>\n"
+    let bufLen = freshSsa st
+    emitIndent out st indent
+    emitSsa out st bufLen
+    emitStr out st " = arith.index_cast "
+    emitSsa out st bufDim
+    emitStr out st " : index to i64\n"
+    let endOk = freshSsa st
+    emitIndent out st indent
+    emitSsa out st endOk
+    emitStr out st " = arith.cmpi sle, "
+    emitSsa out st endS
+    emitStr out st ", "
+    emitSsa out st bufLen
+    emitStr out st " : i64\n"
+    let can0 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st can0
+    emitStr out st " = arith.andi "
+    emitSsa out st ge0
+    emitStr out st ", "
+    emitSsa out st ltEnd
+    emitStr out st " : i1\n"
+    let can1 = freshSsa st
+    emitIndent out st indent
+    emitSsa out st can1
+    emitStr out st " = arith.andi "
+    emitSsa out st can0
+    emitStr out st ", "
+    emitSsa out st endOk
+    emitStr out st " : i1\n"
+    let canVec = emitScanVarGuards condN ltN indent src tok ast sym st out c0 c255 can1 0
+    emitIndent out st indent
+    emitStr out st "scf.if "
+    emitSsa out st canVec
+    emitStr out st " {\n"
+    let ind1 = indent + 1
+    let c32 = emitConstI64 out st ind1 32
+    let c16 = emitConstI64 out st ind1 16
+    let tBool = emitConstBool out st ind1 true
+    let allOnes32 = freshSsa st
+    emitIndent out st ind1
+    emitSsa out st allOnes32
+    emitStr out st " = vector.broadcast "
+    emitSsa out st tBool
+    emitStr out st " : i1 to vector<32xi1>\n"
+    // 32-wide packed-byte SIMD loop
+    let keepGoing = freshSsa st
+    let runArg = freshSsa st
+    let doArg = freshSsa st
+    emitIndent out st ind1
+    emitSsa out st keepGoing
+    emitStr out st " = scf.while ("
+    emitSsa out st runArg
+    emitStr out st " = "
+    emitSsa out st tBool
+    emitStr out st ") : (i1) -> (i1) {\n"
+    let ind2 = indent + 2
+    let pC32 = emitScanLoadI64Slot out st ind2 pSlot isBoxCell
+    let rem32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st rem32
+    emitStr out st " = arith.subi "
+    emitSsa out st endS
+    emitStr out st ", "
+    emitSsa out st pC32
+    emitStr out st " : i64\n"
+    let has32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st has32
+    emitStr out st " = arith.cmpi sge, "
+    emitSsa out st rem32
+    emitStr out st ", "
+    emitSsa out st c32
+    emitStr out st " : i64\n"
+    let go32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st go32
+    emitStr out st " = arith.andi "
+    emitSsa out st runArg
+    emitStr out st ", "
+    emitSsa out st has32
+    emitStr out st " : i1\n"
+    emitIndent out st ind2
+    emitStr out st "scf.condition("
+    emitSsa out st go32
+    emitStr out st ") "
+    emitSsa out st runArg
+    emitStr out st " : i1\n"
+    emitIndent out st ind1
+    emitStr out st "} do {\n"
+    emitIndent out st ind1
+    emitStr out st "^bb0("
+    emitSsa out st doArg
+    emitStr out st ": i1):\n"
+    let pB32 = emitScanLoadI64Slot out st ind2 pSlot isBoxCell
+    let idx32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st idx32
+    emitStr out st " = arith.index_cast "
+    emitSsa out st pB32
+    emitStr out st " : i64 to index\n"
+    let v32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st v32
+    emitStr out st " = vector.load "
+    emitSsa out st bufS
+    emitStr out st "["
+    emitSsa out st idx32
+    emitStr out st "] : memref<?xi8>, vector<32xi8>\n"
+    let cont32 = emitScanVecPred condN ltN v32 allOnes32 "32" ind2 src tok ast sym st out 0
+    let stop32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st stop32
+    emitStr out st " = arith.xori "
+    emitSsa out st cont32
+    emitStr out st ", "
+    emitSsa out st allOnes32
+    emitStr out st " : vector<32xi1>\n"
+    let mvec32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st mvec32
+    emitStr out st " = vector.bitcast "
+    emitSsa out st stop32
+    emitStr out st " : vector<32xi1> to vector<1xi32>\n"
+    let m32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st m32
+    emitStr out st " = vector.extract "
+    emitSsa out st mvec32
+    emitStr out st "[0] : i32 from vector<1xi32>\n"
+    let m64_32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st m64_32
+    emitStr out st " = arith.extui "
+    emitSsa out st m32
+    emitStr out st " : i32 to i64\n"
+    let isZero32 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st isZero32
+    emitStr out st " = arith.cmpi eq, "
+    emitSsa out st m64_32
+    emitStr out st ", "
+    emitSsa out st c0
+    emitStr out st " : i64\n"
+    emitIndent out st ind2
+    emitStr out st "scf.if "
+    emitSsa out st isZero32
+    emitStr out st " {\n"
+    let np32 = freshSsa st
+    emitIndent out st (ind2 + 1)
+    emitSsa out st np32
+    emitStr out st " = arith.addi "
+    emitSsa out st pB32
+    emitStr out st ", "
+    emitSsa out st c32
+    emitStr out st " : i64\n"
+    emitScanStoreI64Slot out st (ind2 + 1) pSlot isBoxCell np32
+    emitIndent out st ind2
+    emitStr out st "} else {\n"
+    let tz32 = freshSsa st
+    emitIndent out st (ind2 + 1)
+    emitSsa out st tz32
+    emitStr out st " = \"llvm.intr.cttz\"("
+    emitSsa out st m64_32
+    emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+    let hitP32 = freshSsa st
+    emitIndent out st (ind2 + 1)
+    emitSsa out st hitP32
+    emitStr out st " = arith.addi "
+    emitSsa out st pB32
+    emitStr out st ", "
+    emitSsa out st tz32
+    emitStr out st " : i64\n"
+    emitScanStoreI64Slot out st (ind2 + 1) pSlot isBoxCell hitP32
+    emitIndent out st ind2
+    emitStr out st "}\n"
+    emitIndent out st ind2
+    emitStr out st "scf.yield "
+    emitSsa out st isZero32
+    emitStr out st " : i1\n"
+    emitIndent out st ind1
+    emitStr out st "}\n"
+    // Single 16-wide packed-byte SIMD step for 16..31 trailing bytes (only if 32-wide didn't hit)
+    emitIndent out st ind1
+    emitStr out st "scf.if "
+    emitSsa out st keepGoing
+    emitStr out st " {\n"
+    let p16 = emitScanLoadI64Slot out st ind2 pSlot isBoxCell
+    let rem16 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st rem16
+    emitStr out st " = arith.subi "
+    emitSsa out st endS
+    emitStr out st ", "
+    emitSsa out st p16
+    emitStr out st " : i64\n"
+    let has16 = freshSsa st
+    emitIndent out st ind2
+    emitSsa out st has16
+    emitStr out st " = arith.cmpi sge, "
+    emitSsa out st rem16
+    emitStr out st ", "
+    emitSsa out st c16
+    emitStr out st " : i64\n"
+    emitIndent out st ind2
+    emitStr out st "scf.if "
+    emitSsa out st has16
+    emitStr out st " {\n"
+    let ind3 = ind2 + 1
+    let allOnes16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st allOnes16
+    emitStr out st " = vector.broadcast "
+    emitSsa out st tBool
+    emitStr out st " : i1 to vector<16xi1>\n"
+    let idx16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st idx16
+    emitStr out st " = arith.index_cast "
+    emitSsa out st p16
+    emitStr out st " : i64 to index\n"
+    let v16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st v16
+    emitStr out st " = vector.load "
+    emitSsa out st bufS
+    emitStr out st "["
+    emitSsa out st idx16
+    emitStr out st "] : memref<?xi8>, vector<16xi8>\n"
+    let cont16 = emitScanVecPred condN ltN v16 allOnes16 "16" ind3 src tok ast sym st out 0
+    let stop16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st stop16
+    emitStr out st " = arith.xori "
+    emitSsa out st cont16
+    emitStr out st ", "
+    emitSsa out st allOnes16
+    emitStr out st " : vector<16xi1>\n"
+    let mvec16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st mvec16
+    emitStr out st " = vector.bitcast "
+    emitSsa out st stop16
+    emitStr out st " : vector<16xi1> to vector<1xi16>\n"
+    let m16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st m16
+    emitStr out st " = vector.extract "
+    emitSsa out st mvec16
+    emitStr out st "[0] : i16 from vector<1xi16>\n"
+    let m64_16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st m64_16
+    emitStr out st " = arith.extui "
+    emitSsa out st m16
+    emitStr out st " : i16 to i64\n"
+    let isZero16 = freshSsa st
+    emitIndent out st ind3
+    emitSsa out st isZero16
+    emitStr out st " = arith.cmpi eq, "
+    emitSsa out st m64_16
+    emitStr out st ", "
+    emitSsa out st c0
+    emitStr out st " : i64\n"
+    emitIndent out st ind3
+    emitStr out st "scf.if "
+    emitSsa out st isZero16
+    emitStr out st " {\n"
+    let np16 = freshSsa st
+    emitIndent out st (ind3 + 1)
+    emitSsa out st np16
+    emitStr out st " = arith.addi "
+    emitSsa out st p16
+    emitStr out st ", "
+    emitSsa out st c16
+    emitStr out st " : i64\n"
+    emitScanStoreI64Slot out st (ind3 + 1) pSlot isBoxCell np16
+    emitIndent out st ind3
+    emitStr out st "} else {\n"
+    let tz16 = freshSsa st
+    emitIndent out st (ind3 + 1)
+    emitSsa out st tz16
+    emitStr out st " = \"llvm.intr.cttz\"("
+    emitSsa out st m64_16
+    emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+    let hitP16 = freshSsa st
+    emitIndent out st (ind3 + 1)
+    emitSsa out st hitP16
+    emitStr out st " = arith.addi "
+    emitSsa out st p16
+    emitStr out st ", "
+    emitSsa out st tz16
+    emitStr out st " : i64\n"
+    emitScanStoreI64Slot out st (ind3 + 1) pSlot isBoxCell hitP16
+    emitIndent out st ind3
+    emitStr out st "}\n"
+    emitIndent out st ind2
+    emitStr out st "}\n"
+    emitIndent out st ind1
+    emitStr out st "}\n"
+    emitIndent out st indent
+    emitStr out st "}\n"
+

@@ -1,0 +1,1327 @@
+module Alex.MlirRuntimeHelpers
+open Fidelity.PHG.PhgTypes
+open Fidelity.PHG.PhgCompilerSlots
+open Fidelity.PHG.PhgSoaLayout
+open Fidelity.PHG.PhgByteHelpers
+open Fidelity.PHG.PhgPhysicalStores
+open Fidelity.PHG.PhgCsrGraph
+open Alex.MlirByteWriter
+open MlirByteWriterImpl
+
+let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
+    if (attrFlags &&& 3) <> 0 then
+        emitStr out st "index"
+    else
+        let abiTag = (attrFlags >>> 4) &&& 15
+        if abiTag = 1 || abiTag = 2 then emitStr out st "i32"
+        elif abiTag = 3 || abiTag = 4 then emitStr out st "i64"
+        elif abiTag = 5 || abiTag = 6 then emitStr out st "i8"
+        else emitMlirType sym out st pty
+
+let emitAbiRetSuffix (out: int array) (st: int array) (retAbi: int) : unit =
+    if retAbi = (int AbiRetKind.Void) then emitStr out st ")\n"
+    elif retAbi = (int AbiRetKind.U8) || retAbi = (int AbiRetKind.I8) then emitStr out st ") -> i8\n"
+    elif retAbi = (int AbiRetKind.U16) || retAbi = (int AbiRetKind.I16) then emitStr out st ") -> i16\n"
+    elif retAbi = (int AbiRetKind.U32) || retAbi = (int AbiRetKind.I32) then emitStr out st ") -> i32\n"
+    else emitStr out st ") -> i64\n"
+
+let externCSymEq (fiA: int) (fiB: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    if fiA < 0 || fiB < 0 || fiA >= _sFn.Aux.Length || fiB >= _sFn.Aux.Length then false
+    else
+        let tA = _sFn.Aux.[fiA]
+        let tB = _sFn.Aux.[fiB]
+        if tA < 0 || tB < 0 then false
+        else
+            let offA = tokStart tok tA + 1
+            let lenA = tokLen tok tA - 2
+            let offB = tokStart tok tB + 1
+            let lenB = tokLen tok tB - 2
+            lenA >= 0 && lenA = lenB && bytesEq src offA lenA src offB lenB
+
+let findCanonicalExternFi (fi: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : int =
+    require (fi >= 0)
+    ensure fun r -> r >= 0 && r <= fi
+    let _sFn = sym.Core.Fn
+    let mutable found = fi
+    let mutable j = 0
+    while j < fi && j < _sFn.Flags.Length && found = fi do
+        invariant (j >= 0 && j <= fi && found >= 0 && found <= fi)
+        decreases (fi - j)
+        let fl = _sFn.Flags.[j]
+        if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && externCSymEq j fi src tok sym then
+            found <- j
+        j <- j + 1
+    found
+
+let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (out: int array) : unit =
+    let mutable wi = 0
+    while wi < pCnt do
+        let tmpS = stk.[tBase + wi]
+        if tmpS >= 0 then
+            let pn = ex.[pStart + wi]
+            let aFlags = ast.F3.[pn].Idx
+            let pSsa = stk.[pBase + wi]
+            if not (hasArrFlag aFlags ArrFlag.ConstFlash) then
+                let abiTag = (aFlags >>> 4) &&& 15
+                let c0 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st c0
+                emitStr out st " = arith.constant 0 : index\n"
+                let c1 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st c1
+                emitStr out st " = arith.constant 1 : index\n"
+                let lenI = freshSsa st
+                emitStr out st "    "
+                emitSsa out st lenI
+                emitStr out st " = memref.dim "
+                emitSsa out st pSsa
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi64>\n"
+                let iv = freshSsa st
+                emitStr out st "    scf.for "
+                emitSsa out st iv
+                emitStr out st " = "
+                emitSsa out st c0
+                emitStr out st " to "
+                emitSsa out st lenI
+                emitStr out st " step "
+                emitSsa out st c1
+                emitStr out st " {\n"
+                let tv = freshSsa st
+                emitStr out st "      "
+                emitSsa out st tv
+                emitStr out st " = memref.load "
+                emitSsa out st tmpS
+                emitStr out st "["
+                emitSsa out st iv
+                emitStr out st "] : memref<?xi8>\n"
+                let wv = freshSsa st
+                emitStr out st "      "
+                emitSsa out st wv
+                if abiTag = 6 then emitStr out st " = arith.extsi "
+                else emitStr out st " = arith.extui "
+                emitSsa out st tv
+                emitStr out st " : i8 to i64\n"
+                emitStr out st "      memref.store "
+                emitSsa out st wv
+                emitStr out st ", "
+                emitSsa out st pSsa
+                emitStr out st "["
+                emitSsa out st iv
+                emitStr out st "] : memref<?xi64>\n"
+                emitStr out st "    }\n"
+            emitStr out st "    memref.dealloc "
+            emitSsa out st tmpS
+            emitStr out st " : memref<?xi8>\n"
+        wi <- wi + 1
+
+let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let fo = fi
+    let pStart = _sFn.ParamStart.[fo]
+    let pCnt = _sFn.ParamCnt.[fo]
+    let retTy = _sFn.RetTy.[fo]
+    let flags = _sFn.Flags.[fo]
+    let retAbi = (flags >>> 8) &&& 255
+    let cSymTok = _sFn.Aux.[fo]
+    st.[(stSlotIdx StateSlot.Ssa)] <- 0
+    let pBase = st.[(stSlotIdx StateSlot.StkTop)]
+    emitStr out st "  func.func @clef_"
+    emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+    emitStr out st "("
+    let mutable pi = 0
+    while pi < pCnt do
+        if pi > 0 then emitStr out st ", "
+        let ps = freshSsa st
+        pushStk stk st ps
+        let pn = ex.[pStart + pi]
+        emitSsa out st ps
+        emitStr out st ": "
+        emitMlirType sym out st ast.Ty.[pn].Idx
+        pi <- pi + 1
+    emitStr out st ") -> "
+    emitMlirType sym out st retTy
+    emitStr out st " {\n"
+    // Reserve temporary narrowed-buffer SSA slot per parameter (-1 = none)
+    let tBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let mutable ti = 0
+    while ti < pCnt do
+        pushStk stk st (-1)
+        ti <- ti + 1
+    // Marshal each parameter
+    let mBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let mutable mi = 0
+    while mi < pCnt do
+        let pn = ex.[pStart + mi]
+        let pty = ast.Ty.[pn].Idx
+        let aFlags = ast.F3.[pn].Idx
+        let abiTag = (aFlags >>> 4) &&& 15
+        let pSsa = stk.[pBase + mi]
+        if hasArrFlag aFlags ArrFlag.Mut then
+            // [<NullTerminated>] string -> index via zero-copy or alloca+copy
+            let c0 = freshSsa st
+            emitStr out st "    "
+            emitSsa out st c0
+            emitStr out st " = arith.constant 0 : index\n"
+            let zc = freshSsa st
+            emitStr out st "    "
+            emitSsa out st zc
+            emitStr out st " = func.call @__phg_cstr_try_zero_copy("
+            emitSsa out st pSsa
+            emitStr out st ") : (memref<?xi8>) -> index\n"
+            let needCp = freshSsa st
+            emitStr out st "    "
+            emitSsa out st needCp
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st zc
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : index\n"
+            let resPtr = freshSsa st
+            emitStr out st "    "
+            emitSsa out st resPtr
+            emitStr out st " = scf.if "
+            emitSsa out st needCp
+            emitStr out st " -> (index) {\n"
+            let c1 = freshSsa st
+            emitStr out st "      "
+            emitSsa out st c1
+            emitStr out st " = arith.constant 1 : index\n"
+            let lenI = freshSsa st
+            emitStr out st "      "
+            emitSsa out st lenI
+            emitStr out st " = memref.dim "
+            emitSsa out st pSsa
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : memref<?xi8>\n"
+            let lp1 = freshSsa st
+            emitStr out st "      "
+            emitSsa out st lp1
+            emitStr out st " = arith.addi "
+            emitSsa out st lenI
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : index\n"
+            let zbuf = freshSsa st
+            emitStr out st "      "
+            emitSsa out st zbuf
+            emitStr out st " = memref.alloca("
+            emitSsa out st lp1
+            emitStr out st ") : memref<?xi8>\n"
+            let iv = freshSsa st
+            emitStr out st "      scf.for "
+            emitSsa out st iv
+            emitStr out st " = "
+            emitSsa out st c0
+            emitStr out st " to "
+            emitSsa out st lenI
+            emitStr out st " step "
+            emitSsa out st c1
+            emitStr out st " {\n"
+            let bv = freshSsa st
+            emitStr out st "        "
+            emitSsa out st bv
+            emitStr out st " = memref.load "
+            emitSsa out st pSsa
+            emitStr out st "["
+            emitSsa out st iv
+            emitStr out st "] : memref<?xi8>\n"
+            emitStr out st "        memref.store "
+            emitSsa out st bv
+            emitStr out st ", "
+            emitSsa out st zbuf
+            emitStr out st "["
+            emitSsa out st iv
+            emitStr out st "] : memref<?xi8>\n"
+            emitStr out st "      }\n"
+            let nul8 = freshSsa st
+            emitStr out st "      "
+            emitSsa out st nul8
+            emitStr out st " = arith.constant 0 : i8\n"
+            emitStr out st "      memref.store "
+            emitSsa out st nul8
+            emitStr out st ", "
+            emitSsa out st zbuf
+            emitStr out st "["
+            emitSsa out st lenI
+            emitStr out st "] : memref<?xi8>\n"
+            let pIdx = freshSsa st
+            emitStr out st "      "
+            emitSsa out st pIdx
+            emitStr out st " = memref.extract_aligned_pointer_as_index "
+            emitSsa out st zbuf
+            emitStr out st " : memref<?xi8> -> index\n"
+            emitStr out st "      scf.yield "
+            emitSsa out st pIdx
+            emitStr out st " : index\n"
+            emitStr out st "    } else {\n"
+            emitStr out st "      scf.yield "
+            emitSsa out st zc
+            emitStr out st " : index\n"
+            emitStr out st "    }\n"
+            pushStk stk st resPtr
+        elif hasArrFlag aFlags ArrFlag.Pipe then
+            if pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
+                // Pure NTU [<ByRef(...); Abi(Uint8|Sint8)>] int array -> temporary memref<?xi8>
+                let c0 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st c0
+                emitStr out st " = arith.constant 0 : index\n"
+                let c1 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st c1
+                emitStr out st " = arith.constant 1 : index\n"
+                let lenI = freshSsa st
+                emitStr out st "    "
+                emitSsa out st lenI
+                emitStr out st " = memref.dim "
+                emitSsa out st pSsa
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi64>\n"
+                let tmp = freshSsa st
+                emitStr out st "    "
+                emitSsa out st tmp
+                emitStr out st " = memref.alloc("
+                emitSsa out st lenI
+                emitStr out st ") : memref<?xi8>\n"
+                if not (hasArrFlag aFlags ArrFlag.FlashEmitted) then
+                    let iv = freshSsa st
+                    emitStr out st "    scf.for "
+                    emitSsa out st iv
+                    emitStr out st " = "
+                    emitSsa out st c0
+                    emitStr out st " to "
+                    emitSsa out st lenI
+                    emitStr out st " step "
+                    emitSsa out st c1
+                    emitStr out st " {\n"
+                    let ev = freshSsa st
+                    emitStr out st "      "
+                    emitSsa out st ev
+                    emitStr out st " = memref.load "
+                    emitSsa out st pSsa
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi64>\n"
+                    let nv = freshSsa st
+                    emitStr out st "      "
+                    emitSsa out st nv
+                    emitStr out st " = arith.trunci "
+                    emitSsa out st ev
+                    emitStr out st " : i64 to i8\n"
+                    emitStr out st "      memref.store "
+                    emitSsa out st nv
+                    emitStr out st ", "
+                    emitSsa out st tmp
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
+                    emitStr out st "    }\n"
+                let pIdx = freshSsa st
+                emitStr out st "    "
+                emitSsa out st pIdx
+                emitStr out st " = memref.extract_aligned_pointer_as_index "
+                emitSsa out st tmp
+                emitStr out st " : memref<?xi8> -> index\n"
+                stk.[tBase + mi] <- tmp
+                pushStk stk st pIdx
+            else
+                let pIdx = freshSsa st
+                emitStr out st "    "
+                emitSsa out st pIdx
+                emitStr out st " = memref.extract_aligned_pointer_as_index "
+                emitSsa out st pSsa
+                emitStr out st " : "
+                emitMlirType sym out st pty
+                emitStr out st " -> index\n"
+                pushStk stk st pIdx
+        elif pty = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
+            let m32 = freshSsa st
+            emitStr out st "    "
+            emitSsa out st m32
+            emitStr out st " = arith.trunci "
+            emitSsa out st pSsa
+            emitStr out st " : i64 to i32\n"
+            pushStk stk st m32
+        elif pty = (int PrimType.Int) && (abiTag = 5 || abiTag = 6) then
+            let m8 = freshSsa st
+            emitStr out st "    "
+            emitSsa out st m8
+            emitStr out st " = arith.trunci "
+            emitSsa out st pSsa
+            emitStr out st " : i64 to i8\n"
+            pushStk stk st m8
+        else
+            pushStk stk st pSsa
+        mi <- mi + 1
+    let cNameOff = tokStart tok cSymTok + 1
+    let cNameLen = tokLen tok cSymTok - 2
+    let cArgCnt = if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit) then 0 else pCnt
+    let canonFi = if fi >= 0 then findCanonicalExternFi fi src tok sym else fi
+    let canonPStart = if canonFi >= 0 && canonFi < _sFn.ParamStart.Length then _sFn.ParamStart.[canonFi] else pStart
+    let canonPCnt = if canonFi >= 0 && canonFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[canonFi] else pCnt
+    let canonCArgCnt = if canonPCnt = 1 && ast.Ty.[ex.[canonPStart]].Idx = (int PrimType.Unit) then 0 else canonPCnt
+    let useCanon = canonFi <> fi && canonCArgCnt = cArgCnt
+    if useCanon then
+        let mutable ki = 0
+        while ki < cArgCnt do
+            let myPn = ex.[pStart + ki]
+            let caPn = ex.[canonPStart + ki]
+            let myIsIdx = (ast.F3.[myPn].Idx &&& 3) <> 0
+            let caIsIdx = (ast.F3.[caPn].Idx &&& 3) <> 0
+            if myIsIdx && not caIsIdx then
+                let casted = freshSsa st
+                emitStr out st "    "
+                emitSsa out st casted
+                emitStr out st " = arith.index_cast "
+                emitSsa out st stk.[mBase + ki]
+                emitStr out st " : index to i64\n"
+                stk.[mBase + ki] <- casted
+            elif not myIsIdx && caIsIdx then
+                let casted = freshSsa st
+                emitStr out st "    "
+                emitSsa out st casted
+                emitStr out st " = arith.index_cast "
+                emitSsa out st stk.[mBase + ki]
+                emitStr out st " : i64 to index\n"
+                stk.[mBase + ki] <- casted
+            ki <- ki + 1
+    let sigPStart = if useCanon then canonPStart else pStart
+    let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then (_sFn.Flags.[canonFi] >>> 8) &&& 255 else retAbi
+    if effRetAbi = (int AbiRetKind.Void) then
+        emitStr out st "    func.call @"
+        emitSlice out st src cNameOff cNameLen
+        emitStr out st "("
+        let mutable ci = 0
+        while ci < cArgCnt do
+            if ci > 0 then emitStr out st ", "
+            emitSsa out st stk.[mBase + ci]
+            ci <- ci + 1
+        emitStr out st ") : ("
+        let mutable ci2 = 0
+        while ci2 < cArgCnt do
+            if ci2 > 0 then emitStr out st ", "
+            let pn = ex.[sigPStart + ci2]
+            emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
+            ci2 <- ci2 + 1
+        emitStr out st ") -> ()\n"
+        emitExternWritebacks pStart pCnt pBase tBase ast ex stk st out
+        let z = emitZero sym out st 2 retTy
+        emitStr out st "    func.return "
+        emitSsa out st z
+        emitStr out st " : "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+    else
+        let rawR = freshSsa st
+        emitStr out st "    "
+        emitSsa out st rawR
+        emitStr out st " = func.call @"
+        emitSlice out st src cNameOff cNameLen
+        emitStr out st "("
+        let mutable ci = 0
+        while ci < cArgCnt do
+            if ci > 0 then emitStr out st ", "
+            emitSsa out st stk.[mBase + ci]
+            ci <- ci + 1
+        emitStr out st ") : ("
+        let mutable ci2 = 0
+        while ci2 < cArgCnt do
+            if ci2 > 0 then emitStr out st ", "
+            let pn = ex.[sigPStart + ci2]
+            emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
+            ci2 <- ci2 + 1
+        emitAbiRetSuffix out st effRetAbi
+        emitExternWritebacks pStart pCnt pBase tBase ast ex stk st out
+        let widenedR =
+            if effRetAbi = (int AbiRetKind.U8) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
+                ext
+            elif effRetAbi = (int AbiRetKind.I8) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
+                ext
+            elif effRetAbi = (int AbiRetKind.U16) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
+                ext
+            elif effRetAbi = (int AbiRetKind.I16) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
+                ext
+            elif effRetAbi = (int AbiRetKind.U32) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
+                ext
+            elif effRetAbi = (int AbiRetKind.I32) then
+                let ext = freshSsa st
+                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
+                ext
+            else rawR
+        let finalR = emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
+        emitStr out st "    func.return "
+        emitSsa out st finalR
+        emitStr out st " : "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+    emitStr out st "  }\n"
+    st.[(stSlotIdx StateSlot.StkTop)] <- pBase
+
+let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (symBase: string) (chunkBase: string) (memTy: string) (out: int array) (st: int array) : unit =
+    if not emitDefs then
+        // Multi-CGU consumer: import chunk table directly for inline portable MLIR unbox (`emitInlineUnbox`)
+        // and declare `@__phg_box_*`.
+        emitStr out st "  memref.global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "  func.func private @__phg_box_"
+        emitStr out st symBase
+        emitStr out st "("
+        emitStr out st memTy
+        emitStr out st ") -> i64\n"
+    else
+        emitStr out st (if isPublic then "  memref.global @__phg_" else "  memref.global \"private\" @__phg_")
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">> = uninitialized\n"
+        emitStr out st "  memref.global \"private\" @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "htop : memref<1xi64> = dense<1>\n"
+        emitStr out st fnHdr
+        emitStr out st "__phg_box_"
+        emitStr out st symBase
+        emitStr out st "(%v: "
+        emitStr out st memTy
+        emitStr out st ") -> i64 {\n"
+        emitStr out st "    %c0 = arith.constant 0 : index\n"
+        emitStr out st "    %c1 = arith.constant 1 : i64\n"
+        emitStr out st "    %c12 = arith.constant 12 : i64\n"
+        emitStr out st "    %mask = arith.constant 4095 : i64\n"
+        emitStr out st "    %z64 = arith.constant 0 : i64\n"
+        emitStr out st "    %topRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "htop : memref<1xi64>\n"
+        emitStr out st "    %id = memref.load %topRef[%c0] : memref<1xi64>\n"
+        emitStr out st "    %next = arith.addi %id, %c1 : i64\n"
+        emitStr out st "    memref.store %next, %topRef[%c0] : memref<1xi64>\n"
+        emitStr out st "    %cIdx64 = arith.shrui %id, %c12 : i64\n"
+        emitStr out st "    %sIdx64 = arith.andi %id, %mask : i64\n"
+        emitStr out st "    %cIdx = arith.index_cast %cIdx64 : i64 to index\n"
+        emitStr out st "    %sIdx = arith.index_cast %sIdx64 : i64 to index\n"
+        emitStr out st "    %chunks = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "    %isFirst = arith.cmpi eq, %sIdx64, %z64 : i64\n"
+        emitStr out st "    %isOne = arith.cmpi eq, %id, %c1 : i64\n"
+        emitStr out st "    %needAlloc = arith.ori %isFirst, %isOne : i1\n"
+        emitStr out st "    scf.if %needAlloc {\n"
+        emitStr out st "      %newChunk = memref.alloc() : memref<4096x"
+        emitStr out st memTy
+        emitStr out st ">\n"
+        emitStr out st "      memref.store %newChunk, %chunks[%cIdx] : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "    }\n"
+        emitStr out st "    %chunk = memref.load %chunks[%cIdx] : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "    memref.store %v, %chunk[%sIdx] : memref<4096x"
+        emitStr out st memTy
+        emitStr out st ">\n"
+        emitStr out st "    func.return %id : i64\n"
+        emitStr out st "  }\n"
+        emitStr out st fnHdr
+        emitStr out st "__phg_unbox_"
+        emitStr out st symBase
+        emitStr out st "(%id: i64) -> "
+        emitStr out st memTy
+        emitStr out st " {\n"
+        emitStr out st "    %c12 = arith.constant 12 : i64\n"
+        emitStr out st "    %mask = arith.constant 4095 : i64\n"
+        emitStr out st "    %cIdx64 = arith.shrui %id, %c12 : i64\n"
+        emitStr out st "    %sIdx64 = arith.andi %id, %mask : i64\n"
+        emitStr out st "    %cIdx = arith.index_cast %cIdx64 : i64 to index\n"
+        emitStr out st "    %sIdx = arith.index_cast %sIdx64 : i64 to index\n"
+        emitStr out st "    %chunks = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "    %chunk = memref.load %chunks[%cIdx] : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        emitStr out st "    %v = memref.load %chunk[%sIdx] : memref<4096x"
+        emitStr out st memTy
+        emitStr out st ">\n"
+        emitStr out st "    func.return %v : "
+        emitStr out st memTy
+        emitStr out st "\n"
+        emitStr out st "  }\n"
+
+let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let fnHdr = if isPublic then "  func.func @" else "  func.func private @"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__clef_empty_i64 : memref<1xi64> = dense<[0]>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__clef_empty_i32 : memref<1xi32> = dense<[0]>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__clef_empty_i16 : memref<1xi16> = dense<[0]>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__clef_empty_i8 : memref<1xi8> = dense<[0]>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__clef_empty_list : memref<3xi64> = dense<[0, 0, 0]>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "view" "v" "memref<?xi64, strided<[1], offset: ?>>" out st
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v32" "v32" "memref<?xi32, strided<[1], offset: ?>>" out st
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v16" "v16" "memref<?xi16, strided<[1], offset: ?>>" out st
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "oview" "ov" "memref<?xi8, strided<[1], offset: ?>>" out st
+    if st.[(stSlotIdx StateSlot.UseStdout)] <> 0 || st.[(stSlotIdx StateSlot.UseStderr)] <> 0 then
+        emitStr out st "  memref.global \"private\" constant @__phg_nl : memref<1xi8> = dense<[10]>\n"
+    if st.[(stSlotIdx StateSlot.UseStdout)] <> 0 then
+        emitStr out st "  func.func private @__phg_write_stdout(memref<?xi8>, i64) -> i32\n"
+    if st.[(stSlotIdx StateSlot.UseStderr)] <> 0 then
+        emitStr out st "  func.func private @__phg_write_stderr(memref<?xi8>, i64) -> i32\n"
+    if st.[(stSlotIdx StateSlot.UseArgv)] <> 0 then
+        emitStr out st "  func.func private @__phg_c_argv_at(index, i64) -> memref<?xi8>\n"
+    if st.[(stSlotIdx StateSlot.UseCStr)] <> 0 then
+        emitStr out st "  func.func private @__phg_cstr_try_zero_copy(memref<?xi8>) -> index\n"
+    if st.[(stSlotIdx StateSlot.UseBoxRef)] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "ref" "h" "memref<?xi8>" out st
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i16ref" "i16" "memref<?xi16>" out st
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i32ref" "i32" "memref<?xi32>" out st
+    if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then
+        emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i64ref" "i64" "memref<?xi64>" out st
+    if st.[(stSlotIdx StateSlot.UseFmtInt)] <> 0 then
+        if not emitDefs then
+            emitStr out st "  func.func private @__phg_format_int(i64) -> memref<?xi8>\n"
+        else
+            emitStr out st fnHdr
+            emitStr out st "__phg_format_int(%n: i64) -> memref<?xi8> {\n"
+            emitStr out st "    %tmp = memref.alloca() : memref<24xi8>\n"
+            emitStr out st "    %c0i = arith.constant 0 : index\n"
+            emitStr out st "    %c1i = arith.constant 1 : index\n"
+            emitStr out st "    %z64 = arith.constant 0 : i64\n"
+            emitStr out st "    %ten = arith.constant 10 : i64\n"
+            emitStr out st "    %asc0 = arith.constant 48 : i64\n"
+            emitStr out st "    %dash = arith.constant 45 : i8\n"
+            emitStr out st "    %isNeg = arith.cmpi slt, %n, %z64 : i64\n"
+            emitStr out st "    %negN = arith.subi %z64, %n : i64\n"
+            emitStr out st "    %absN = arith.select %isNeg, %negN, %n : i64\n"
+            emitStr out st "    %cur = memref.alloca() : memref<i64>\n"
+            emitStr out st "    %len = memref.alloca() : memref<index>\n"
+            emitStr out st "    memref.store %absN, %cur[] : memref<i64>\n"
+            emitStr out st "    memref.store %c0i, %len[] : memref<index>\n"
+            emitStr out st "    %isZ = arith.cmpi eq, %absN, %z64 : i64\n"
+            emitStr out st "    scf.if %isZ {\n"
+            emitStr out st "      %ch0 = arith.constant 48 : i8\n"
+            emitStr out st "      memref.store %ch0, %tmp[%c0i] : memref<24xi8>\n"
+            emitStr out st "      memref.store %c1i, %len[] : memref<index>\n"
+            emitStr out st "    } else {\n"
+            emitStr out st "      scf.while : () -> () {\n"
+            emitStr out st "        %v = memref.load %cur[] : memref<i64>\n"
+            emitStr out st "        %gt = arith.cmpi sgt, %v, %z64 : i64\n"
+            emitStr out st "        scf.condition(%gt)\n"
+            emitStr out st "      } do {\n"
+            emitStr out st "        %v = memref.load %cur[] : memref<i64>\n"
+            emitStr out st "        %d = arith.remsi %v, %ten : i64\n"
+            emitStr out st "        %q = arith.divsi %v, %ten : i64\n"
+            emitStr out st "        memref.store %q, %cur[] : memref<i64>\n"
+            emitStr out st "        %c64 = arith.addi %d, %asc0 : i64\n"
+            emitStr out st "        %c8 = arith.trunci %c64 : i64 to i8\n"
+            emitStr out st "        %p = memref.load %len[] : memref<index>\n"
+            emitStr out st "        memref.store %c8, %tmp[%p] : memref<24xi8>\n"
+            emitStr out st "        %np = arith.addi %p, %c1i : index\n"
+            emitStr out st "        memref.store %np, %len[] : memref<index>\n"
+            emitStr out st "        scf.yield\n"
+            emitStr out st "      }\n"
+            emitStr out st "    }\n"
+            emitStr out st "    scf.if %isNeg {\n"
+            emitStr out st "      %p = memref.load %len[] : memref<index>\n"
+            emitStr out st "      memref.store %dash, %tmp[%p] : memref<24xi8>\n"
+            emitStr out st "      %np = arith.addi %p, %c1i : index\n"
+            emitStr out st "      memref.store %np, %len[] : memref<index>\n"
+            emitStr out st "    }\n"
+            emitStr out st "    %tot = memref.load %len[] : memref<index>\n"
+            emitStr out st "    %tot1 = arith.addi %tot, %c1i : index\n"
+            emitStr out st "    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n"
+            emitStr out st "    %last = arith.subi %tot, %c1i : index\n"
+            emitStr out st "    scf.for %i = %c0i to %tot step %c1i {\n"
+            emitStr out st "      %srcI = arith.subi %last, %i : index\n"
+            emitStr out st "      %ch = memref.load %tmp[%srcI] : memref<24xi8>\n"
+            emitStr out st "      memref.store %ch, %outRaw[%i] : memref<?xi8>\n"
+            emitStr out st "    }\n"
+            emitStr out st "    %nul = arith.constant 0 : i8\n"
+            emitStr out st "    memref.store %nul, %outRaw[%tot] : memref<?xi8>\n"
+            emitStr out st "    %out = memref.subview %outRaw[0][%tot][1] : memref<?xi8> to memref<?xi8>\n"
+            emitStr out st "    func.return %out : memref<?xi8>\n"
+            emitStr out st "  }\n"
+    if st.[(stSlotIdx StateSlot.UseFmtFloat)] <> 0 then
+        if not emitDefs then
+            emitStr out st "  func.func private @__phg_format_float(f64) -> memref<?xi8>\n"
+        else
+            emitStr out st fnHdr
+            emitStr out st "__phg_format_float(%x: f64) -> memref<?xi8> {\n"
+            emitStr out st "    %buf = memref.alloca() : memref<64xi8>\n"
+            emitStr out st "    %rev = memref.alloca() : memref<24xi8>\n"
+            emitStr out st "    %fdig = memref.alloca() : memref<8xi8>\n"
+            emitStr out st "    %pos = memref.alloca() : memref<index>\n"
+            emitStr out st "    %c0i = arith.constant 0 : index\n"
+            emitStr out st "    %c1i = arith.constant 1 : index\n"
+            emitStr out st "    %c6i = arith.constant 6 : index\n"
+            emitStr out st "    %z64 = arith.constant 0 : i64\n"
+            emitStr out st "    %one64 = arith.constant 1 : i64\n"
+            emitStr out st "    %ten64 = arith.constant 10 : i64\n"
+            emitStr out st "    %mil64 = arith.constant 1000000 : i64\n"
+            emitStr out st "    %tmil64 = arith.constant 10000000 : i64\n"
+            emitStr out st "    %asc0 = arith.constant 48 : i64\n"
+            emitStr out st "    %ch0 = arith.constant 48 : i8\n"
+            emitStr out st "    %chDash = arith.constant 45 : i8\n"
+            emitStr out st "    %chPlus = arith.constant 43 : i8\n"
+            emitStr out st "    %chDot = arith.constant 46 : i8\n"
+            emitStr out st "    %chE = arith.constant 101 : i8\n"
+            emitStr out st "    %zf = arith.constant 0.0 : f64\n"
+            emitStr out st "    %onef = arith.constant 1.0 : f64\n"
+            emitStr out st "    %halff = arith.constant 0.5 : f64\n"
+            emitStr out st "    %tenf = arith.constant 10.0 : f64\n"
+            emitStr out st "    %pt1f = arith.constant 0.1 : f64\n"
+            emitStr out st "    %milf = arith.constant 1000000.0 : f64\n"
+            emitStr out st "    %bigThr = arith.constant 1.0e15 : f64\n"
+            emitStr out st "    %smlThr = arith.constant 1.0e-4 : f64\n"
+            emitStr out st "    %e16 = arith.constant 1.0e16 : f64\n"
+            emitStr out st "    %em16 = arith.constant 1.0e-16 : f64\n"
+            emitStr out st "    %sixteen64 = arith.constant 16 : i64\n"
+            emitStr out st "    memref.store %c0i, %pos[] : memref<index>\n"
+            emitStr out st "    %isNan = arith.cmpf uno, %x, %x : f64\n"
+            emitStr out st "    scf.if %isNan {\n"
+            emitStr out st "      %cN = arith.constant 78 : i8\n"
+            emitStr out st "      %ca = arith.constant 97 : i8\n"
+            emitStr out st "      %c2i = arith.constant 2 : index\n"
+            emitStr out st "      %c3i = arith.constant 3 : index\n"
+            emitStr out st "      memref.store %cN, %buf[%c0i] : memref<64xi8>\n"
+            emitStr out st "      memref.store %ca, %buf[%c1i] : memref<64xi8>\n"
+            emitStr out st "      memref.store %cN, %buf[%c2i] : memref<64xi8>\n"
+            emitStr out st "      memref.store %c3i, %pos[] : memref<index>\n"
+            emitStr out st "    } else {\n"
+            emitStr out st "      %negX = arith.negf %x : f64\n"
+            emitStr out st "      %isNeg0 = arith.cmpf olt, %x, %zf : f64\n"
+            emitStr out st "      %absX = arith.select %isNeg0, %negX, %x : f64\n"
+            emitStr out st "      %inf = arith.divf %onef, %zf : f64\n"
+            emitStr out st "      %isInf = arith.cmpf oeq, %absX, %inf : f64\n"
+            emitStr out st "      %isZero = arith.cmpf oeq, %absX, %zf : f64\n"
+            emitStr out st "      scf.if %isInf {\n"
+            emitStr out st "        %isNegI = arith.cmpf olt, %x, %zf : f64\n"
+            emitStr out st "        scf.if %isNegI {\n"
+            emitStr out st "          memref.store %chDash, %buf[%c0i] : memref<64xi8>\n"
+            emitStr out st "          memref.store %c1i, %pos[] : memref<index>\n"
+            emitStr out st "        }\n"
+            emitStr out st "        %p0 = memref.load %pos[] : memref<index>\n"
+            emitStr out st "        %cI = arith.constant 73 : i8\n"
+            emitStr out st "        %cn = arith.constant 110 : i8\n"
+            emitStr out st "        %cf = arith.constant 102 : i8\n"
+            emitStr out st "        %ci = arith.constant 105 : i8\n"
+            emitStr out st "        %ct = arith.constant 116 : i8\n"
+            emitStr out st "        %cy = arith.constant 121 : i8\n"
+            emitStr out st "        %o1 = arith.addi %p0, %c1i : index\n"
+            emitStr out st "        %o2 = arith.addi %o1, %c1i : index\n"
+            emitStr out st "        %o3 = arith.addi %o2, %c1i : index\n"
+            emitStr out st "        %o4 = arith.addi %o3, %c1i : index\n"
+            emitStr out st "        %o5 = arith.addi %o4, %c1i : index\n"
+            emitStr out st "        %o6 = arith.addi %o5, %c1i : index\n"
+            emitStr out st "        %o7 = arith.addi %o6, %c1i : index\n"
+            emitStr out st "        %o8 = arith.addi %o7, %c1i : index\n"
+            emitStr out st "        memref.store %cI, %buf[%p0] : memref<64xi8>\n"
+            emitStr out st "        memref.store %cn, %buf[%o1] : memref<64xi8>\n"
+            emitStr out st "        memref.store %cf, %buf[%o2] : memref<64xi8>\n"
+            emitStr out st "        memref.store %ci, %buf[%o3] : memref<64xi8>\n"
+            emitStr out st "        memref.store %cn, %buf[%o4] : memref<64xi8>\n"
+            emitStr out st "        memref.store %ci, %buf[%o5] : memref<64xi8>\n"
+            emitStr out st "        memref.store %ct, %buf[%o6] : memref<64xi8>\n"
+            emitStr out st "        memref.store %cy, %buf[%o7] : memref<64xi8>\n"
+            emitStr out st "        memref.store %o8, %pos[] : memref<index>\n"
+            emitStr out st "      } else {\n"
+            emitStr out st "        scf.if %isZero {\n"
+            emitStr out st "          memref.store %ch0, %buf[%c0i] : memref<64xi8>\n"
+            emitStr out st "          memref.store %c1i, %pos[] : memref<index>\n"
+            emitStr out st "        } else {\n"
+            emitStr out st "          %isNeg = arith.cmpf olt, %x, %zf : f64\n"
+            emitStr out st "          scf.if %isNeg {\n"
+            emitStr out st "            memref.store %chDash, %buf[%c0i] : memref<64xi8>\n"
+            emitStr out st "            memref.store %c1i, %pos[] : memref<index>\n"
+            emitStr out st "          }\n"
+            emitStr out st "          %isBig = arith.cmpf oge, %absX, %bigThr : f64\n"
+            emitStr out st "          %isSml = arith.cmpf olt, %absX, %smlThr : f64\n"
+            emitStr out st "          %useSci = arith.ori %isBig, %isSml : i1\n"
+            emitStr out st "          scf.if %useSci {\n"
+            emitStr out st "            %mCell = memref.alloca() : memref<f64>\n"
+            emitStr out st "            %eCell = memref.alloca() : memref<i64>\n"
+            emitStr out st "            memref.store %absX, %mCell[] : memref<f64>\n"
+            emitStr out st "            memref.store %z64, %eCell[] : memref<i64>\n"
+            emitStr out st "            scf.while : () -> () {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %ge16 = arith.cmpf oge, %mv, %e16 : f64\n"
+            emitStr out st "              scf.condition(%ge16)\n"
+            emitStr out st "            } do {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %nm = arith.divf %mv, %e16 : f64\n"
+            emitStr out st "              memref.store %nm, %mCell[] : memref<f64>\n"
+            emitStr out st "              %ev = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "              %ne = arith.addi %ev, %sixteen64 : i64\n"
+            emitStr out st "              memref.store %ne, %eCell[] : memref<i64>\n"
+            emitStr out st "              scf.yield\n"
+            emitStr out st "            }\n"
+            emitStr out st "            scf.while : () -> () {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %ge10 = arith.cmpf oge, %mv, %tenf : f64\n"
+            emitStr out st "              scf.condition(%ge10)\n"
+            emitStr out st "            } do {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %nm = arith.divf %mv, %tenf : f64\n"
+            emitStr out st "              memref.store %nm, %mCell[] : memref<f64>\n"
+            emitStr out st "              %ev = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "              %ne = arith.addi %ev, %one64 : i64\n"
+            emitStr out st "              memref.store %ne, %eCell[] : memref<i64>\n"
+            emitStr out st "              scf.yield\n"
+            emitStr out st "            }\n"
+            emitStr out st "            scf.while : () -> () {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %ltm16 = arith.cmpf olt, %mv, %em16 : f64\n"
+            emitStr out st "              scf.condition(%ltm16)\n"
+            emitStr out st "            } do {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %nm = arith.mulf %mv, %e16 : f64\n"
+            emitStr out st "              memref.store %nm, %mCell[] : memref<f64>\n"
+            emitStr out st "              %ev = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "              %ne = arith.subi %ev, %sixteen64 : i64\n"
+            emitStr out st "              memref.store %ne, %eCell[] : memref<i64>\n"
+            emitStr out st "              scf.yield\n"
+            emitStr out st "            }\n"
+            emitStr out st "            scf.while : () -> () {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %lt1 = arith.cmpf olt, %mv, %onef : f64\n"
+            emitStr out st "              scf.condition(%lt1)\n"
+            emitStr out st "            } do {\n"
+            emitStr out st "              %mv = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "              %nm = arith.mulf %mv, %tenf : f64\n"
+            emitStr out st "              memref.store %nm, %mCell[] : memref<f64>\n"
+            emitStr out st "              %ev = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "              %ne = arith.subi %ev, %one64 : i64\n"
+            emitStr out st "              memref.store %ne, %eCell[] : memref<i64>\n"
+            emitStr out st "              scf.yield\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %mFin = memref.load %mCell[] : memref<f64>\n"
+            emitStr out st "            %mMul = arith.mulf %mFin, %milf : f64\n"
+            emitStr out st "            %mRnd = arith.addf %mMul, %halff : f64\n"
+            emitStr out st "            %sc0 = arith.fptosi %mRnd : f64 to i64\n"
+            emitStr out st "            %scCell = memref.alloca() : memref<i64>\n"
+            emitStr out st "            memref.store %sc0, %scCell[] : memref<i64>\n"
+            emitStr out st "            %ovfS = arith.cmpi sge, %sc0, %tmil64 : i64\n"
+            emitStr out st "            scf.if %ovfS {\n"
+            emitStr out st "              %sc1 = arith.divsi %sc0, %ten64 : i64\n"
+            emitStr out st "              memref.store %sc1, %scCell[] : memref<i64>\n"
+            emitStr out st "              %ev = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "              %ne = arith.addi %ev, %one64 : i64\n"
+            emitStr out st "              memref.store %ne, %eCell[] : memref<i64>\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %sc = memref.load %scCell[] : memref<i64>\n"
+            emitStr out st "            %leadD = arith.divsi %sc, %mil64 : i64\n"
+            emitStr out st "            %fracS = arith.remsi %sc, %mil64 : i64\n"
+            emitStr out st "            %leadC = arith.addi %leadD, %asc0 : i64\n"
+            emitStr out st "            %lead8 = arith.trunci %leadC : i64 to i8\n"
+            emitStr out st "            %pL = memref.load %pos[] : memref<index>\n"
+            emitStr out st "            memref.store %lead8, %buf[%pL] : memref<64xi8>\n"
+            emitStr out st "            %pL1 = arith.addi %pL, %c1i : index\n"
+            emitStr out st "            memref.store %pL1, %pos[] : memref<index>\n"
+            emitStr out st "            %hasFS = arith.cmpi sgt, %fracS, %z64 : i64\n"
+            emitStr out st "            scf.if %hasFS {\n"
+            emitStr out st "              %pDot = memref.load %pos[] : memref<index>\n"
+            emitStr out st "              memref.store %chDot, %buf[%pDot] : memref<64xi8>\n"
+            emitStr out st "              %pDot1 = arith.addi %pDot, %c1i : index\n"
+            emitStr out st "              memref.store %pDot1, %pos[] : memref<index>\n"
+            emitStr out st "              %fcur = memref.alloca() : memref<i64>\n"
+            emitStr out st "              memref.store %fracS, %fcur[] : memref<i64>\n"
+            emitStr out st "              scf.for %fi = %c0i to %c6i step %c1i {\n"
+            emitStr out st "                %fv = memref.load %fcur[] : memref<i64>\n"
+            emitStr out st "                %fd = arith.remsi %fv, %ten64 : i64\n"
+            emitStr out st "                %fq = arith.divsi %fv, %ten64 : i64\n"
+            emitStr out st "                memref.store %fq, %fcur[] : memref<i64>\n"
+            emitStr out st "                %fc64 = arith.addi %fd, %asc0 : i64\n"
+            emitStr out st "                %fc8 = arith.trunci %fc64 : i64 to i8\n"
+            emitStr out st "                %c5i = arith.constant 5 : index\n"
+            emitStr out st "                %slot = arith.subi %c5i, %fi : index\n"
+            emitStr out st "                memref.store %fc8, %fdig[%slot] : memref<8xi8>\n"
+            emitStr out st "              }\n"
+            emitStr out st "              %flen = memref.alloca() : memref<index>\n"
+            emitStr out st "              memref.store %c6i, %flen[] : memref<index>\n"
+            emitStr out st "              scf.while : () -> () {\n"
+            emitStr out st "                %fl = memref.load %flen[] : memref<index>\n"
+            emitStr out st "                %gt0 = arith.cmpi sgt, %fl, %c0i : index\n"
+            emitStr out st "                %isZ = scf.if %gt0 -> (i1) {\n"
+            emitStr out st "                  %lm1 = arith.subi %fl, %c1i : index\n"
+            emitStr out st "                  %ch = memref.load %fdig[%lm1] : memref<8xi8>\n"
+            emitStr out st "                  %eq0 = arith.cmpi eq, %ch, %ch0 : i8\n"
+            emitStr out st "                  scf.yield %eq0 : i1\n"
+            emitStr out st "                } else {\n"
+            emitStr out st "                  %f0 = arith.constant false\n"
+            emitStr out st "                  scf.yield %f0 : i1\n"
+            emitStr out st "                }\n"
+            emitStr out st "                scf.condition(%isZ)\n"
+            emitStr out st "              } do {\n"
+            emitStr out st "                %fl = memref.load %flen[] : memref<index>\n"
+            emitStr out st "                %fl1 = arith.subi %fl, %c1i : index\n"
+            emitStr out st "                memref.store %fl1, %flen[] : memref<index>\n"
+            emitStr out st "                scf.yield\n"
+            emitStr out st "              }\n"
+            emitStr out st "              %flFin = memref.load %flen[] : memref<index>\n"
+            emitStr out st "              scf.for %fi = %c0i to %flFin step %c1i {\n"
+            emitStr out st "                %ch = memref.load %fdig[%fi] : memref<8xi8>\n"
+            emitStr out st "                %pp = memref.load %pos[] : memref<index>\n"
+            emitStr out st "                memref.store %ch, %buf[%pp] : memref<64xi8>\n"
+            emitStr out st "                %pp1 = arith.addi %pp, %c1i : index\n"
+            emitStr out st "                memref.store %pp1, %pos[] : memref<index>\n"
+            emitStr out st "              }\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %pE = memref.load %pos[] : memref<index>\n"
+            emitStr out st "            memref.store %chE, %buf[%pE] : memref<64xi8>\n"
+            emitStr out st "            %pE1 = arith.addi %pE, %c1i : index\n"
+            emitStr out st "            %eFin = memref.load %eCell[] : memref<i64>\n"
+            emitStr out st "            %eNeg = arith.cmpi slt, %eFin, %z64 : i64\n"
+            emitStr out st "            %eSign = arith.select %eNeg, %chDash, %chPlus : i8\n"
+            emitStr out st "            memref.store %eSign, %buf[%pE1] : memref<64xi8>\n"
+            emitStr out st "            %pE2 = arith.addi %pE1, %c1i : index\n"
+            emitStr out st "            memref.store %pE2, %pos[] : memref<index>\n"
+            emitStr out st "            %negE = arith.subi %z64, %eFin : i64\n"
+            emitStr out st "            %absE = arith.select %eNeg, %negE, %eFin : i64\n"
+            emitStr out st "            %ecur = memref.alloca() : memref<i64>\n"
+            emitStr out st "            %elen = memref.alloca() : memref<index>\n"
+            emitStr out st "            memref.store %absE, %ecur[] : memref<i64>\n"
+            emitStr out st "            memref.store %c0i, %elen[] : memref<index>\n"
+            emitStr out st "            scf.while : () -> () {\n"
+            emitStr out st "              %ev = memref.load %ecur[] : memref<i64>\n"
+            emitStr out st "              %gt = arith.cmpi sgt, %ev, %z64 : i64\n"
+            emitStr out st "              scf.condition(%gt)\n"
+            emitStr out st "            } do {\n"
+            emitStr out st "              %ev = memref.load %ecur[] : memref<i64>\n"
+            emitStr out st "              %ed = arith.remsi %ev, %ten64 : i64\n"
+            emitStr out st "              %eq = arith.divsi %ev, %ten64 : i64\n"
+            emitStr out st "              memref.store %eq, %ecur[] : memref<i64>\n"
+            emitStr out st "              %ec64 = arith.addi %ed, %asc0 : i64\n"
+            emitStr out st "              %ec8 = arith.trunci %ec64 : i64 to i8\n"
+            emitStr out st "              %el = memref.load %elen[] : memref<index>\n"
+            emitStr out st "              memref.store %ec8, %rev[%el] : memref<24xi8>\n"
+            emitStr out st "              %el1 = arith.addi %el, %c1i : index\n"
+            emitStr out st "              memref.store %el1, %elen[] : memref<index>\n"
+            emitStr out st "              scf.yield\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %elTot = memref.load %elen[] : memref<index>\n"
+            emitStr out st "            %elLast = arith.subi %elTot, %c1i : index\n"
+            emitStr out st "            scf.for %ei = %c0i to %elTot step %c1i {\n"
+            emitStr out st "              %si = arith.subi %elLast, %ei : index\n"
+            emitStr out st "              %ch = memref.load %rev[%si] : memref<24xi8>\n"
+            emitStr out st "              %pp = memref.load %pos[] : memref<index>\n"
+            emitStr out st "              memref.store %ch, %buf[%pp] : memref<64xi8>\n"
+            emitStr out st "              %pp1 = arith.addi %pp, %c1i : index\n"
+            emitStr out st "              memref.store %pp1, %pos[] : memref<index>\n"
+            emitStr out st "            }\n"
+            emitStr out st "          } else {\n"
+            emitStr out st "            %ip0 = arith.fptosi %absX : f64 to i64\n"
+            emitStr out st "            %ipF = arith.sitofp %ip0 : i64 to f64\n"
+            emitStr out st "            %remF = arith.subf %absX, %ipF : f64\n"
+            emitStr out st "            %frMul = arith.mulf %remF, %milf : f64\n"
+            emitStr out st "            %frRnd = arith.addf %frMul, %halff : f64\n"
+            emitStr out st "            %fr0 = arith.fptosi %frRnd : f64 to i64\n"
+            emitStr out st "            %ipCell = memref.alloca() : memref<i64>\n"
+            emitStr out st "            %frCell = memref.alloca() : memref<i64>\n"
+            emitStr out st "            memref.store %ip0, %ipCell[] : memref<i64>\n"
+            emitStr out st "            memref.store %fr0, %frCell[] : memref<i64>\n"
+            emitStr out st "            %carry = arith.cmpi sge, %fr0, %mil64 : i64\n"
+            emitStr out st "            scf.if %carry {\n"
+            emitStr out st "              %ip1 = arith.addi %ip0, %one64 : i64\n"
+            emitStr out st "              %fr1 = arith.subi %fr0, %mil64 : i64\n"
+            emitStr out st "              memref.store %ip1, %ipCell[] : memref<i64>\n"
+            emitStr out st "              memref.store %fr1, %frCell[] : memref<i64>\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %ipFin = memref.load %ipCell[] : memref<i64>\n"
+            emitStr out st "            %ipZ = arith.cmpi eq, %ipFin, %z64 : i64\n"
+            emitStr out st "            scf.if %ipZ {\n"
+            emitStr out st "              %pp = memref.load %pos[] : memref<index>\n"
+            emitStr out st "              memref.store %ch0, %buf[%pp] : memref<64xi8>\n"
+            emitStr out st "              %pp1 = arith.addi %pp, %c1i : index\n"
+            emitStr out st "              memref.store %pp1, %pos[] : memref<index>\n"
+            emitStr out st "            } else {\n"
+            emitStr out st "              %icur = memref.alloca() : memref<i64>\n"
+            emitStr out st "              %ilen = memref.alloca() : memref<index>\n"
+            emitStr out st "              memref.store %ipFin, %icur[] : memref<i64>\n"
+            emitStr out st "              memref.store %c0i, %ilen[] : memref<index>\n"
+            emitStr out st "              scf.while : () -> () {\n"
+            emitStr out st "                %iv = memref.load %icur[] : memref<i64>\n"
+            emitStr out st "                %gt = arith.cmpi sgt, %iv, %z64 : i64\n"
+            emitStr out st "                scf.condition(%gt)\n"
+            emitStr out st "              } do {\n"
+            emitStr out st "                %iv = memref.load %icur[] : memref<i64>\n"
+            emitStr out st "                %id = arith.remsi %iv, %ten64 : i64\n"
+            emitStr out st "                %iq = arith.divsi %iv, %ten64 : i64\n"
+            emitStr out st "                memref.store %iq, %icur[] : memref<i64>\n"
+            emitStr out st "                %ic64 = arith.addi %id, %asc0 : i64\n"
+            emitStr out st "                %ic8 = arith.trunci %ic64 : i64 to i8\n"
+            emitStr out st "                %il = memref.load %ilen[] : memref<index>\n"
+            emitStr out st "                memref.store %ic8, %rev[%il] : memref<24xi8>\n"
+            emitStr out st "                %il1 = arith.addi %il, %c1i : index\n"
+            emitStr out st "                memref.store %il1, %ilen[] : memref<index>\n"
+            emitStr out st "                scf.yield\n"
+            emitStr out st "              }\n"
+            emitStr out st "              %ilTot = memref.load %ilen[] : memref<index>\n"
+            emitStr out st "              %ilLast = arith.subi %ilTot, %c1i : index\n"
+            emitStr out st "              scf.for %ii = %c0i to %ilTot step %c1i {\n"
+            emitStr out st "                %si = arith.subi %ilLast, %ii : index\n"
+            emitStr out st "                %ch = memref.load %rev[%si] : memref<24xi8>\n"
+            emitStr out st "                %pp = memref.load %pos[] : memref<index>\n"
+            emitStr out st "                memref.store %ch, %buf[%pp] : memref<64xi8>\n"
+            emitStr out st "                %pp1 = arith.addi %pp, %c1i : index\n"
+            emitStr out st "                memref.store %pp1, %pos[] : memref<index>\n"
+            emitStr out st "              }\n"
+            emitStr out st "            }\n"
+            emitStr out st "            %frFin = memref.load %frCell[] : memref<i64>\n"
+            emitStr out st "            %hasFD = arith.cmpi sgt, %frFin, %z64 : i64\n"
+            emitStr out st "            scf.if %hasFD {\n"
+            emitStr out st "              %pDot = memref.load %pos[] : memref<index>\n"
+            emitStr out st "              memref.store %chDot, %buf[%pDot] : memref<64xi8>\n"
+            emitStr out st "              %pDot1 = arith.addi %pDot, %c1i : index\n"
+            emitStr out st "              memref.store %pDot1, %pos[] : memref<index>\n"
+            emitStr out st "              %fcur = memref.alloca() : memref<i64>\n"
+            emitStr out st "              memref.store %frFin, %fcur[] : memref<i64>\n"
+            emitStr out st "              scf.for %fi = %c0i to %c6i step %c1i {\n"
+            emitStr out st "                %fv = memref.load %fcur[] : memref<i64>\n"
+            emitStr out st "                %fd = arith.remsi %fv, %ten64 : i64\n"
+            emitStr out st "                %fq = arith.divsi %fv, %ten64 : i64\n"
+            emitStr out st "                memref.store %fq, %fcur[] : memref<i64>\n"
+            emitStr out st "                %fc64 = arith.addi %fd, %asc0 : i64\n"
+            emitStr out st "                %fc8 = arith.trunci %fc64 : i64 to i8\n"
+            emitStr out st "                %c5i = arith.constant 5 : index\n"
+            emitStr out st "                %slot = arith.subi %c5i, %fi : index\n"
+            emitStr out st "                memref.store %fc8, %fdig[%slot] : memref<8xi8>\n"
+            emitStr out st "              }\n"
+            emitStr out st "              %flen = memref.alloca() : memref<index>\n"
+            emitStr out st "              memref.store %c6i, %flen[] : memref<index>\n"
+            emitStr out st "              scf.while : () -> () {\n"
+            emitStr out st "                %fl = memref.load %flen[] : memref<index>\n"
+            emitStr out st "                %gt0 = arith.cmpi sgt, %fl, %c0i : index\n"
+            emitStr out st "                %isZ = scf.if %gt0 -> (i1) {\n"
+            emitStr out st "                  %lm1 = arith.subi %fl, %c1i : index\n"
+            emitStr out st "                  %ch = memref.load %fdig[%lm1] : memref<8xi8>\n"
+            emitStr out st "                  %eq0 = arith.cmpi eq, %ch, %ch0 : i8\n"
+            emitStr out st "                  scf.yield %eq0 : i1\n"
+            emitStr out st "                } else {\n"
+            emitStr out st "                  %f0 = arith.constant false\n"
+            emitStr out st "                  scf.yield %f0 : i1\n"
+            emitStr out st "                }\n"
+            emitStr out st "                scf.condition(%isZ)\n"
+            emitStr out st "              } do {\n"
+            emitStr out st "                %fl = memref.load %flen[] : memref<index>\n"
+            emitStr out st "                %fl1 = arith.subi %fl, %c1i : index\n"
+            emitStr out st "                memref.store %fl1, %flen[] : memref<index>\n"
+            emitStr out st "                scf.yield\n"
+            emitStr out st "              }\n"
+            emitStr out st "              %flFin = memref.load %flen[] : memref<index>\n"
+            emitStr out st "              scf.for %fi = %c0i to %flFin step %c1i {\n"
+            emitStr out st "                %ch = memref.load %fdig[%fi] : memref<8xi8>\n"
+            emitStr out st "                %pp = memref.load %pos[] : memref<index>\n"
+            emitStr out st "                memref.store %ch, %buf[%pp] : memref<64xi8>\n"
+            emitStr out st "                %pp1 = arith.addi %pp, %c1i : index\n"
+            emitStr out st "                memref.store %pp1, %pos[] : memref<index>\n"
+            emitStr out st "              }\n"
+            emitStr out st "            }\n"
+            emitStr out st "          }\n"
+            emitStr out st "        }\n"
+            emitStr out st "      }\n"
+            emitStr out st "    }\n"
+            emitStr out st "    %tot = memref.load %pos[] : memref<index>\n"
+            emitStr out st "    %tot1 = arith.addi %tot, %c1i : index\n"
+            emitStr out st "    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n"
+            emitStr out st "    scf.for %ci = %c0i to %tot step %c1i {\n"
+            emitStr out st "      %ch = memref.load %buf[%ci] : memref<64xi8>\n"
+            emitStr out st "      memref.store %ch, %outRaw[%ci] : memref<?xi8>\n"
+            emitStr out st "    }\n"
+            emitStr out st "    %nul = arith.constant 0 : i8\n"
+            emitStr out st "    memref.store %nul, %outRaw[%tot] : memref<?xi8>\n"
+            emitStr out st "    %out = memref.subview %outRaw[0][%tot][1] : memref<?xi8> to memref<?xi8>\n"
+            emitStr out st "    func.return %out : memref<?xi8>\n"
+            emitStr out st "  }\n"
+    if st.[(stSlotIdx StateSlot.UseStrEq)] <> 0 then
+        if not emitDefs then
+            emitStr out st "  func.func private @__phg_str_eq(memref<?xi8>, memref<?xi8>) -> i1\n"
+        else
+            emitStr out st fnHdr
+            emitStr out st "__phg_str_eq(%a: memref<?xi8>, %b: memref<?xi8>) -> i1 {\n"
+            emitStr out st "    %c0 = arith.constant 0 : index\n"
+            emitStr out st "    %c1 = arith.constant 1 : index\n"
+            emitStr out st "    %la = memref.dim %a, %c0 : memref<?xi8>\n"
+            emitStr out st "    %lb = memref.dim %b, %c0 : memref<?xi8>\n"
+            emitStr out st "    %sameLen = arith.cmpi eq, %la, %lb : index\n"
+            emitStr out st "    %res = scf.if %sameLen -> (i1) {\n"
+            emitStr out st "      %okSlot = memref.alloca() : memref<i1>\n"
+            emitStr out st "      %cT = arith.constant true\n"
+            emitStr out st "      memref.store %cT, %okSlot[] : memref<i1>\n"
+            emitStr out st "      scf.for %i = %c0 to %la step %c1 {\n"
+            emitStr out st "        %ca = memref.load %a[%i] : memref<?xi8>\n"
+            emitStr out st "        %cb = memref.load %b[%i] : memref<?xi8>\n"
+            emitStr out st "        %eq = arith.cmpi eq, %ca, %cb : i8\n"
+            emitStr out st "        %cur = memref.load %okSlot[] : memref<i1>\n"
+            emitStr out st "        %nxt = arith.andi %cur, %eq : i1\n"
+            emitStr out st "        memref.store %nxt, %okSlot[] : memref<i1>\n"
+            emitStr out st "      }\n"
+            emitStr out st "      %ok = memref.load %okSlot[] : memref<i1>\n"
+            emitStr out st "      scf.yield %ok : i1\n"
+            emitStr out st "    } else {\n"
+            emitStr out st "      %cF = arith.constant false\n"
+            emitStr out st "      scf.yield %cF : i1\n"
+            emitStr out st "    }\n"
+            emitStr out st "    func.return %res : i1\n"
+            emitStr out st "  }\n"
+    if st.[(stSlotIdx StateSlot.UseStrCat)] <> 0 then
+        if not emitDefs then
+            emitStr out st "  func.func private @__phg_str_concat2(memref<?xi8>, memref<?xi8>) -> memref<?xi8>\n"
+        else
+            emitStr out st fnHdr
+            emitStr out st "__phg_str_concat2(%a: memref<?xi8>, %b: memref<?xi8>) -> memref<?xi8> {\n"
+            emitStr out st "    %c0 = arith.constant 0 : index\n"
+            emitStr out st "    %c1 = arith.constant 1 : index\n"
+            emitStr out st "    %la = memref.dim %a, %c0 : memref<?xi8>\n"
+            emitStr out st "    %lb = memref.dim %b, %c0 : memref<?xi8>\n"
+            emitStr out st "    %tot = arith.addi %la, %lb : index\n"
+            emitStr out st "    %tot1 = arith.addi %tot, %c1 : index\n"
+            emitStr out st "    %outRaw = memref.alloc(%tot1) : memref<?xi8>\n"
+            emitStr out st "    scf.for %i = %c0 to %la step %c1 {\n"
+            emitStr out st "      %ch = memref.load %a[%i] : memref<?xi8>\n"
+            emitStr out st "      memref.store %ch, %outRaw[%i] : memref<?xi8>\n"
+            emitStr out st "    }\n"
+            emitStr out st "    scf.for %j = %c0 to %lb step %c1 {\n"
+            emitStr out st "      %ch = memref.load %b[%j] : memref<?xi8>\n"
+            emitStr out st "      %dst = arith.addi %la, %j : index\n"
+            emitStr out st "      memref.store %ch, %outRaw[%dst] : memref<?xi8>\n"
+            emitStr out st "    }\n"
+            emitStr out st "    %nul = arith.constant 0 : i8\n"
+            emitStr out st "    memref.store %nul, %outRaw[%tot] : memref<?xi8>\n"
+            emitStr out st "    %out = memref.subview %outRaw[0][%tot][1] : memref<?xi8> to memref<?xi8>\n"
+            emitStr out st "    func.return %out : memref<?xi8>\n"
+            emitStr out st "  }\n"
+
+let emitRuntimeHelpers (sym: SymStore) (st: int array) (out: int array) : unit =
+    emitRuntimeHelpersMode true false sym st out
+
+let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    let _sLamMeta = sym.Ext.LamMeta
+    let fo = fi
+    let flags = _sFn.Flags.[fo]
+    if (flags &&& (int FnFlag.Lambda)) <> 0 then
+        let lamId = _sFn.Aux.[fo]
+        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+            let mo = lamId
+            (_sLamMeta.Flags.[mo] &&& (int LamFlag.Direct)) = 0 && _sLamMeta.CapCnt.[mo] > 0
+        else false
+    else false
+
+let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: int) (clsSsa: int) (fidSsa: int) (argBase: int) (pCnt: int) (retTy: int) (indent: int) (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+    let _sFn = sym.Core.Fn
+    if matchCnt = 0 then
+        emitZero sym out st indent retTy
+    elif idx = matchCnt - 1 then
+        let fi = stk.[matchBase + idx]
+        let fo = fi
+        let pStart = _sFn.ParamStart.[fo]
+        let needEnv = fnTakesEnvParam fi sym
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = func.call "
+        emitFnSymName fi src sym out st
+        emitStr out st "("
+        if needEnv then emitSsa out st clsSsa
+        let mutable a = 0
+        while a < pCnt do
+            if needEnv || a > 0 then emitStr out st ", "
+            emitSsa out st stk.[argBase + a]
+            a <- a + 1
+        emitStr out st ") : ("
+        if needEnv then emitStr out st "memref<?xi64>"
+        let mutable a2 = 0
+        while a2 < pCnt do
+            if needEnv || a2 > 0 then emitStr out st ", "
+            emitMlirType sym out st ast.Ty.[ex.[pStart + a2]].Idx
+            a2 <- a2 + 1
+        emitStr out st ") -> "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+        r
+    else
+        let fi = stk.[matchBase + idx]
+        let fo = fi
+        let pStart = _sFn.ParamStart.[fo]
+        let needEnv = fnTakesEnvParam fi sym
+        let cFi = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cFi
+        emitStr out st " = arith.constant "
+        emitInt out st fi
+        emitStr out st " : i64\n"
+        let isMatch = freshSsa st
+        emitIndent out st indent
+        emitSsa out st isMatch
+        emitStr out st " = arith.cmpi eq, "
+        emitSsa out st fidSsa
+        emitStr out st ", "
+        emitSsa out st cFi
+        emitStr out st " : i64\n"
+        let res = freshSsa st
+        emitIndent out st indent
+        emitSsa out st res
+        emitStr out st " = scf.if "
+        emitSsa out st isMatch
+        emitStr out st " -> ("
+        emitMlirType sym out st retTy
+        emitStr out st ") {\n"
+        let rThen = freshSsa st
+        emitIndent out st (indent + 1)
+        emitSsa out st rThen
+        emitStr out st " = func.call "
+        emitFnSymName fi src sym out st
+        emitStr out st "("
+        if needEnv then emitSsa out st clsSsa
+        let mutable a = 0
+        while a < pCnt do
+            if needEnv || a > 0 then emitStr out st ", "
+            emitSsa out st stk.[argBase + a]
+            a <- a + 1
+        emitStr out st ") : ("
+        if needEnv then emitStr out st "memref<?xi64>"
+        let mutable a2 = 0
+        while a2 < pCnt do
+            if needEnv || a2 > 0 then emitStr out st ", "
+            emitMlirType sym out st ast.Ty.[ex.[pStart + a2]].Idx
+            a2 <- a2 + 1
+        emitStr out st ") -> "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st rThen
+        emitStr out st " : "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+        emitIndent out st indent
+        emitStr out st "} else {\n"
+        let rElse = emitApplyChainRec sigId matchBase (idx + 1) matchCnt clsSsa fidSsa argBase pCnt retTy (indent + 1) src ast ex stk sym st out
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st rElse
+        emitStr out st " : "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+        emitIndent out st indent
+        emitStr out st "}\n"
+        res
+
+let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int array) (filterSigs: bool) (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let _sFn = sym.Core.Fn
+    let _sFnSig = sym.Core.FnSig
+    let _sLamMeta = sym.Ext.LamMeta
+    let sigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
+    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable sigId = 0
+    while sigId < sigCnt do
+        let so = sigId
+        let wantSig = _sFnSig.Flags.[so] <> 0 && (not filterSigs || (sigId < usedSig.Length && usedSig.[sigId] <> 0))
+        if wantSig then
+            let pCnt = _sFnSig.ParamCnt.[so]
+            let retTy = _sFnSig.RetTy.[so]
+            if not emitDefs then
+                emitStr out st "  func.func private @__clef_apply_"
+                emitInt out st sigId
+                emitStr out st "(memref<?xi64>"
+                let mutable piD = 0
+                while piD < pCnt do
+                    emitStr out st ", "
+                    let pty = phgFnParamTy sym so piD
+                    emitMlirType sym out st pty
+                    piD <- piD + 1
+                emitStr out st ") -> "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+            else
+                let savedTop = st.[(stSlotIdx StateSlot.StkTop)]
+                // Collect all non-extern, non-erased, non-direct functions matching this exact signature
+                let matchBase = st.[(stSlotIdx StateSlot.StkTop)]
+                let mutable fi = 0
+                while fi < fnCnt do
+                    let fo = fi
+                    let flags = _sFn.Flags.[fo]
+                    let mutable isDirectLam = false
+                    if (flags &&& (int FnFlag.Lambda)) <> 0 then
+                        let lid = _sFn.Aux.[fo]
+                        if lid >= 0 && lid < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
+                            isDirectLam <- true
+                    if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[fo] = pCnt && _sFn.RetTy.[fo] = retTy then
+                        let pStart = _sFn.ParamStart.[fo]
+                        let mutable ok = true
+                        let mutable pi = 0
+                        while pi < pCnt && ok do
+                            let pty = ast.Ty.[ex.[pStart + pi]].Idx
+                            if pty <> phgFnParamTy sym so pi then ok <- false
+                            pi <- pi + 1
+                        if ok then
+                            pushStk stk st fi
+                    fi <- fi + 1
+                let matchCnt = st.[(stSlotIdx StateSlot.StkTop)] - matchBase
+                st.[(stSlotIdx StateSlot.Ssa)] <- 0
+                let clsSsa = freshSsa st
+                let argBase = st.[(stSlotIdx StateSlot.StkTop)]
+                if isPublic then emitStr out st "  func.func @__clef_apply_"
+                else emitStr out st "  func.func private @__clef_apply_"
+                emitInt out st sigId
+                emitStr out st "("
+                emitSsa out st clsSsa
+                emitStr out st ": memref<?xi64>"
+                let mutable pi2 = 0
+                while pi2 < pCnt do
+                    let ps = freshSsa st
+                    pushStk stk st ps
+                    emitStr out st ", "
+                    emitSsa out st ps
+                    emitStr out st ": "
+                    let pty = phgFnParamTy sym so pi2
+                    emitMlirType sym out st pty
+                    pi2 <- pi2 + 1
+                emitStr out st ") -> "
+                emitMlirType sym out st retTy
+                emitStr out st " {\n"
+                let fidSsa = emitLoadI64Slot out st 2 clsSsa 0
+                let resS = emitApplyChainRec sigId matchBase 0 matchCnt clsSsa fidSsa argBase pCnt retTy 2 src ast ex stk sym st out
+                emitStr out st "    func.return "
+                emitSsa out st resS
+                emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+                emitStr out st "  }\n"
+                st.[(stSlotIdx StateSlot.StkTop)] <- savedTop
+        sigId <- sigId + 1
+
+let emitIndirectDispatchers (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    let dummy : int array = Array.zeroCreate 1
+    emitIndirectDispatchersMode true false dummy false src ast ex stk sym st out
+
