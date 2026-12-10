@@ -193,6 +193,34 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let cval = ast.Aux.[o]
                     if cty = (int PrimType.Int) then
                         emitConstI64 out st indent cval
+                    elif cty = (int PrimType.Str) then
+                        emitStrGlobalRef cval indent sym st out
+                    elif cty = (int PrimType.Float) then
+                        let isNegF = cval < 0
+                        let fti = if isNegF then -(cval + 1) else cval
+                        let fs = tokStart tok fti
+                        let fl = tokLen tok fti
+                        let s = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st s
+                        emitStr out st " = arith.constant "
+                        if isNegF then emitStr out st "-"
+                        let mutable hasDot = false
+                        let mutable ePos = -1
+                        let mutable fi2 = 0
+                        while fi2 < fl do
+                            let ch = src.[fs + fi2]
+                            if ch = 46 then hasDot <- true
+                            elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                            fi2 <- fi2 + 1
+                        if not hasDot && ePos >= 0 then
+                            emitSlice out st src fs ePos
+                            emitStr out st ".0"
+                            emitSlice out st src (fs + ePos) (fl - ePos)
+                        else
+                            emitSlice out st src fs fl
+                        emitStr out st " : f64\n"
+                        s
                     else
                         let s = freshSsa st
                         emitIndent out st indent
@@ -208,14 +236,43 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     if ci >= 0 then
                         let co = ci
                         let cty = _sConst.Ty.[co]
+                        let cval = _sConst.Val.[co]
                         if cty = (int PrimType.Int) then
-                            emitConstI64 out st indent _sConst.Val.[co]
+                            emitConstI64 out st indent cval
+                        elif cty = (int PrimType.Str) then
+                            emitStrGlobalRef cval indent sym st out
+                        elif cty = (int PrimType.Float) then
+                            let isNegF = cval < 0
+                            let fti = if isNegF then -(cval + 1) else cval
+                            let fs = tokStart tok fti
+                            let fl = tokLen tok fti
+                            let s = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st s
+                            emitStr out st " = arith.constant "
+                            if isNegF then emitStr out st "-"
+                            let mutable hasDot = false
+                            let mutable ePos = -1
+                            let mutable fi2 = 0
+                            while fi2 < fl do
+                                let ch = src.[fs + fi2]
+                                if ch = 46 then hasDot <- true
+                                elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                                fi2 <- fi2 + 1
+                            if not hasDot && ePos >= 0 then
+                                emitSlice out st src fs ePos
+                                emitStr out st ".0"
+                                emitSlice out st src (fs + ePos) (fl - ePos)
+                            else
+                                emitSlice out st src fs fl
+                            emitStr out st " : f64\n"
+                            s
                         else
                             let s = freshSsa st
                             emitIndent out st indent
                             emitSsa out st s
                             emitStr out st " = arith.constant "
-                            emitInt out st _sConst.Val.[co]
+                            emitInt out st cval
                             emitStr out st " : "
                             emitMlirType sym out st cty
                             emitStr out st "\n"
@@ -1379,6 +1436,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 res <- emitCoerce sym out st indent stk.[baseTop] aTy ty
             | CallKind.Ignore ->
                 res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.Id ->
+                res <- stk.[baseTop]
             | CallKind.Abs ->
                 // Pure bitwise sign-mask constant-time `abs`: mask = x >>> 63; (x ^^^ mask) - mask (0 arith.select, 0 branches!)
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
@@ -3345,18 +3404,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st v64
                 emitStr out st ") : (i64) -> memref<?xi8>\n"
             | CallKind.FmtFloat ->
-                let i64v = freshSsa st
-                emitIndent out st indent
-                emitSsa out st i64v
-                emitStr out st " = arith.fptosi "
-                emitSsa out st stk.[baseTop]
-                emitStr out st " : f64 to i64\n"
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                emitStr out st " = func.call @__phg_format_int("
-                emitSsa out st i64v
-                emitStr out st ") : (i64) -> memref<?xi8>\n"
+                emitStr out st " = func.call @__phg_format_float("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ") : (f64) -> memref<?xi8>\n"
             | CallKind.FmtChar ->
                 let c1 = emitConstIdx out st indent 1
                 let c0 = emitConstIdx out st indent 0
