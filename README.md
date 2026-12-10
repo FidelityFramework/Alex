@@ -11,6 +11,7 @@ Passive portable-MLIR witnessing middle end for the Clef compiler. Alex observes
 ## Build & Verify
 
 ```powershell
-dotnet build src/Alex/Alex.fsproj
-& ..\clef-lang-spec\build.ps1 runners run --name clef-arena-compiler-suite
+clef compile src/Alex/Alex.fidproj --check-only
+& ..\clef-lang-spec\build.ps1 runners run --name alex-boundary-gate
+& ..\clef-lang-spec\build.ps1 runners run --name composer-selfhost-fixedpoint
 ```

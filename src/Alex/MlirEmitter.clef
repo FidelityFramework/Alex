@@ -1,6 +1,6 @@
-module ClefCompiler.MlirEmitter
-open ClefCompiler.PhgIrContract
-open ClefCompiler.PhgStore
+module Alex.MlirEmitter
+open Fidelity.PHG.PhgIrContract
+open Fidelity.PHG.PhgStore
 
 // =========================================================================
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
