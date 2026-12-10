@@ -429,9 +429,7 @@ let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         let pn = ex.[pStart + pi]
         emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
         pi <- pi + 1
-    if retAbi = (int AbiRetKind.I32) then emitStr out st ") -> i32\n"
-    elif retAbi = (int AbiRetKind.I64) then emitStr out st ") -> i64\n"
-    else emitStr out st ")\n"
+    emitAbiRetSuffix out st retAbi
 
 let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
@@ -841,13 +839,14 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     else
         emitStr out st "module {\n"
     emitRuntimeHelpers sym st out
-    // Emit extern C function declarations
+    // Emit deduplicated extern C function declarations (BUG-061)
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable fi = 0
     while fi < fnCnt do
         let flags = _sFn.Flags.[fi]
-        if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) then
-            emitExternCDecl fi src tok ast ex sym st out
+        if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) then
+            if findCanonicalExternFi fi src tok sym = fi then
+                emitExternCDecl fi src tok ast ex sym st out
         fi <- fi + 1
     // Emit deduplicated NUL-terminated string globals
     let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
@@ -918,7 +917,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
         if hasFnFlag flags FnFlag.Unreachable then
             // Soft-delete Reachable bitset dead-function elision (dense SoA indices preserved!)
             ()
-        elif hasFnFlag flags FnFlag.Extern then
+        elif hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Erased) then
             emitExternWrapper fi2 src tok ast ex stk sym st out
         elif hasFnFlag flags FnFlag.Erased || hasFnFlag flags FnFlag.GenericTmpl then
             // RFC 0004: Erased named `require`/`prove` or uninstantiated generic template -> 0 MLIR symbols emitted!
@@ -1016,7 +1015,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
         cguNext.[fi] <- off
         if fi < _sFn.Flags.Length then
             let fl = _sFn.Flags.[fi]
-            if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && extCnt < externFns.Length then
+            if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && extCnt < externFns.Length then
                 externFns.[extCnt] <- fi
                 extCnt <- extCnt + 1
             if chosen >= 0 && chosen <= fileCnt && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
@@ -1288,13 +1287,23 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
             while ei < externCnt && ei < externFns.Length do
                 let efi = externFns.[ei]
                 if efi >= 0 && efi < fnCnt then
-                    emitExternCDecl efi src tok ast ex sym st out
+                    if findCanonicalExternFi efi src tok sym = efi then
+                        emitExternCDecl efi src tok ast ex sym st out
                 ei <- ei + 1
         else
             let mutable curE = cguHead.[cguIdx]
             while curE >= 0 && curE < cguNext.Length do
                 if curE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[curE] FnFlag.Extern then
-                    emitExternCDecl curE src tok ast ex sym st out
+                    let cFi = findCanonicalExternFi curE src tok sym
+                    let mutable dupPrev = false
+                    let mutable scanE = cguHead.[cguIdx]
+                    while scanE >= 0 && scanE < curE && scanE < cguNext.Length && not dupPrev do
+                        if scanE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[scanE] FnFlag.Extern && externCSymEq scanE curE src tok sym then
+                            dupPrev <- true
+                        let nxtS = cguNext.[scanE]
+                        scanE <- if nxtS > scanE then nxtS else -1
+                    if not dupPrev then
+                        emitExternCDecl cFi src tok ast ex sym st out
                 let nxtE = cguNext.[curE]
                 curE <- if nxtE > curE then nxtE else -1
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
