@@ -14,6 +14,5 @@ Fidelity.PHG = { path = "../../Fidelity.PHG/src/Fidelity.PHG.fidproj" }
 [build]
 output_kind = "library"
 sources = [
-    "MlirEmitter.clef",
-    "Targets.clef"
+    "MlirEmitter.clef"
 ]
