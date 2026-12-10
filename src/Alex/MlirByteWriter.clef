@@ -10,82 +10,6 @@ open Fidelity.PHG.PhgCsrGraph
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
 // =========================================================================
 
-let mlirRepTy (sym: SymStore) (ty: int) : int =
-    let _sRec = sym.Core.Rec
-    let mutable cur = ty
-    let mutable steps = 0
-    let mutable keep = true
-    while keep && steps < 16 do
-        invariant (0 <= steps && steps <= 16)
-        decreases (16 - steps)
-        if cur >= (int TypeRange.RecBase) && cur < (int TypeRange.DuBase) then
-            let ro = cur - (int TypeRange.RecBase)
-            if ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2 then
-                cur <- _sRec.OwnerMod.[ro] - 2
-            else keep <- false
-        else keep <- false
-        steps <- steps + 1
-    cur
-
-let emitIntWidthStr (cb: int) : string =
-    if cb = 8 then "i8"
-    elif cb = 16 then "i16"
-    elif cb = 32 then "i32"
-    else "i64"
-
-let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
-    let rty = mlirRepTy sym ty
-    if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty then false
-    elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
-    else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
-
-let isMemRefTy (sym: SymStore) (ty: int) : bool =
-    let rty = mlirRepTy sym ty
-    rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
-
-let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
-    let rty = mlirRepTy sym ty
-    if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
-    elif rty = (int PrimType.Bool) then emitStr out st "i1"
-    elif rty = (int PrimType.Unit) || rty = (int PrimType.Char) then emitStr out st "i32"
-    elif isFloatTy rty then emitStr out st "f64"
-    elif isBitPackedTy sym rty then
-        let cb = recLayoutCarrierBits sym (rty - (int TypeRange.RecBase))
-        emitStr out st (emitIntWidthStr cb)
-    elif isAnyViewTy rty then
-        let cb = containerStorageBits sym rty
-        emitStr out st "memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ", strided<[1], offset: ?>>"
-    elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
-        let cb = containerStorageBits sym rty
-        emitStr out st "memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ">"
-    elif isI64MemRefTy sym rty then emitStr out st "memref<?xi64>"
-    else emitStr out st "i64"
-
-let isUnsignedTy (sym: SymStore) (ty: int) : bool =
-    let _sEnum = sym.Ext.Enum
-    let rty = mlirRepTy sym ty
-    if rty = (int PrimType.Char) || rty = (int PrimType.Bool) || isTagOnlyDuTy sym rty || isBitPackedTy sym rty then true
-    elif isEnumTy rty then
-        let ei = rty - (int TypeRange.EnumBase)
-        ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP && enumMetaIsUnsigned _sEnum.MetaWord.[ei]
-    else false
-
-let mlirBits (ty: int) : int =
-    if ty = (int PrimType.Bool) then 1
-    elif ty = (int PrimType.Unit) || ty = (int PrimType.Char) then 32
-    else 64
-
-let mlirBitsSym (sym: SymStore) (ty: int) : int =
-    let rty = mlirRepTy sym ty
-    if isBitPackedTy sym rty then
-        let cb = recLayoutCarrierBits sym (rty - (int TypeRange.RecBase))
-        if cb > 0 then cb else 64
-    else mlirBits rty
-
 // Demand-driven 23-constant entry-block cache (5-bit packed SSA offsets in st.[ST_C1_I64] & st.[ST_C2_I64], anchored at base = st.[ST_C0_I64] - 1).
 // i64 slots (0..11 in ST_C1_I64): -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32.
 // aux slots (0..10 in ST_C2_I64): 0..7 : index, 8 = 0 : i32, 9 = false, 10 = true.
@@ -95,12 +19,810 @@ type ConstCacheSlot =
     | BoolFalse = 21
     | BoolTrue = 22
 
-let ccCacheSlot (s: ConstCacheSlot) : int =
-    require (int s >= 0 && int s < 23)
-    ensure fun r -> r >= 0 && r < 23 && r = int s
-    int s
 
 let [<Literal>] CC_SLOT_CNT = 23
+
+module MlirByteWriterImpl : signature
+    val mlirRepTy (sym: SymStore) (ty: int) : int
+    val emitIntWidthStr (cb: int) : string
+    val isMemRefTy (sym: SymStore) (ty: int) : bool
+    val emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit
+    val isUnsignedTy (sym: SymStore) (ty: int) : bool
+    val ccCacheSlot (s: ConstCacheSlot) : int
+        require (int s >= 0 && int s < 23)
+        ensure fun r -> r >= 0 && r < 23 && r = int s
+    val ccI64Bucket (v: int) : int
+    val emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int
+    val emitConstIdx (out: int array) (st: int array) (indent: int) (v: int) : int
+    val emitConstBool (out: int array) (st: int array) (indent: int) (b: bool) : int
+    val emitConstZeroElem (out: int array) (st: int array) (indent: int) (cb: int) : int
+    val emitZero (sym: SymStore) (out: int array) (st: int array) (indent: int) (ty: int) : int
+    val emitCoerce (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) (dstTy: int) : int
+    val emitPackToI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int
+    val emitInlineUnbox (chunkBase: string) (memTy: string) (out: int array) (st: int array) (indent: int) (idSsa: int) : int
+    val emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int
+    val emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
+    val emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
+    val emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit
+    val emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int
+    val emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit
+    val emitLoadI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) : int
+    val emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit
+    val emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int
+    val emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int
+    val emitWriteStream (out: int array) (st: int array) (indent: int) (strSsa: int) (addNl: bool) (isErr: bool) : int
+    val emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int
+        require (indent >= 0)
+end =
+    let mlirRepTy (sym: SymStore) (ty: int) : int =
+        let _sRec = sym.Core.Rec
+        let mutable cur = ty
+        let mutable steps = 0
+        let mutable keep = true
+        while keep && steps < 16 do
+            invariant (0 <= steps && steps <= 16)
+            decreases (16 - steps)
+            if cur >= (int TypeRange.RecBase) && cur < (int TypeRange.DuBase) then
+                let ro = cur - (int TypeRange.RecBase)
+                if ro < _sRec.NameOff.Length && _sRec.OwnerMod.[ro] >= 2 then
+                    cur <- _sRec.OwnerMod.[ro] - 2
+                else keep <- false
+            else keep <- false
+            steps <- steps + 1
+        cur
+
+    let emitIntWidthStr (cb: int) : string =
+        if cb = 8 then "i8"
+        elif cb = 16 then "i16"
+        elif cb = 32 then "i32"
+        else "i64"
+
+    let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
+        let rty = mlirRepTy sym ty
+        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty then false
+        elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
+        else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
+
+    let isMemRefTy (sym: SymStore) (ty: int) : bool =
+        let rty = mlirRepTy sym ty
+        rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
+
+    let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
+        let rty = mlirRepTy sym ty
+        if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
+        elif rty = (int PrimType.Bool) then emitStr out st "i1"
+        elif rty = (int PrimType.Unit) || rty = (int PrimType.Char) then emitStr out st "i32"
+        elif isFloatTy rty then emitStr out st "f64"
+        elif isBitPackedTy sym rty then
+            let cb = recLayoutCarrierBits sym (rty - (int TypeRange.RecBase))
+            emitStr out st (emitIntWidthStr cb)
+        elif isAnyViewTy rty then
+            let cb = containerStorageBits sym rty
+            emitStr out st "memref<?x"
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st ", strided<[1], offset: ?>>"
+        elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
+            let cb = containerStorageBits sym rty
+            emitStr out st "memref<?x"
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st ">"
+        elif isI64MemRefTy sym rty then emitStr out st "memref<?xi64>"
+        else emitStr out st "i64"
+
+    let isUnsignedTy (sym: SymStore) (ty: int) : bool =
+        let _sEnum = sym.Ext.Enum
+        let rty = mlirRepTy sym ty
+        if rty = (int PrimType.Char) || rty = (int PrimType.Bool) || isTagOnlyDuTy sym rty || isBitPackedTy sym rty then true
+        elif isEnumTy rty then
+            let ei = rty - (int TypeRange.EnumBase)
+            ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP && enumMetaIsUnsigned _sEnum.MetaWord.[ei]
+        else false
+
+    let mlirBits (ty: int) : int =
+        if ty = (int PrimType.Bool) then 1
+        elif ty = (int PrimType.Unit) || ty = (int PrimType.Char) then 32
+        else 64
+
+    let mlirBitsSym (sym: SymStore) (ty: int) : int =
+        let rty = mlirRepTy sym ty
+        if isBitPackedTy sym rty then
+            let cb = recLayoutCarrierBits sym (rty - (int TypeRange.RecBase))
+            if cb > 0 then cb else 64
+        else mlirBits rty
+
+    let ccCacheSlot (s: ConstCacheSlot) : int =
+        require (int s >= 0 && int s < 23)
+        ensure fun r -> r >= 0 && r < 23 && r = int s
+        int s
+
+    let ccI64Bucket (v: int) : int =
+        if v >= -1 && v <= 8 then v + 1
+        elif v = 16 then 10
+        elif v = 32 then 11
+        else -1
+
+    let ccLookupSlot (st: int array) (bucket: int) : int =
+        let base1 = st.[(stSlotIdx StateSlot.C0I64)]
+        if base1 <= 0 || bucket < 0 || bucket >= CC_SLOT_CNT then -1
+        else
+            let packed = if bucket < 12 then st.[(stSlotIdx StateSlot.C1I64)] else st.[(stSlotIdx StateSlot.C2I64)]
+            let bitPos = (if bucket < 12 then bucket else bucket - 12) * 5
+            let off1 = (packed >>> bitPos) &&& 31
+            if off1 > 0 then (base1 - 1) + (off1 - 1) else -1
+
+    let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
+        let cached = ccLookupSlot st (ccI64Bucket v)
+        if cached >= 0 then cached
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant "
+            emitInt out st v
+            emitStr out st " : i64\n"
+            s
+
+    let emitConstIdx (out: int array) (st: int array) (indent: int) (v: int) : int =
+        let cached = if v >= 0 && v <= 7 then ccLookupSlot st ((ccCacheSlot ConstCacheSlot.IdxBase) + v) else -1
+        if cached >= 0 then cached
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant "
+            emitInt out st v
+            emitStr out st " : index\n"
+            s
+
+    let emitConstBool (out: int array) (st: int array) (indent: int) (b: bool) : int =
+        let cached = ccLookupSlot st (if b then (ccCacheSlot ConstCacheSlot.BoolTrue) else (ccCacheSlot ConstCacheSlot.BoolFalse))
+        if cached >= 0 then cached
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            if b then emitStr out st " = arith.constant true\n"
+            else emitStr out st " = arith.constant false\n"
+            s
+
+    let emitConstZeroElem (out: int array) (st: int array) (indent: int) (cb: int) : int =
+        if cb = 64 then emitConstI64 out st indent 0
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant 0 : "
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st "\n"
+            s
+
+    let emitZero (sym: SymStore) (out: int array) (st: int array) (indent: int) (ty: int) : int =
+        let rty0 = mlirRepTy sym ty
+        if isAnyViewTy rty0 then
+            let c0 = emitConstIdx out st indent 0
+            let cb = containerStorageBits sym rty0
+            let wStr = emitIntWidthStr cb
+            let useGlob =
+                if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <> 0
+                elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <> 0
+                elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <> 0
+                else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0
+            if useGlob then
+                let g = freshSsa st
+                emitIndent out st indent
+                emitSsa out st g
+                emitStr out st " = memref.get_global @__clef_empty_"
+                emitStr out st wStr
+                emitStr out st " : memref<1x"
+                emitStr out st wStr
+                emitStr out st ">\n"
+                let sv = freshSsa st
+                emitIndent out st indent
+                emitSsa out st sv
+                emitStr out st " = memref.subview "
+                emitSsa out st g
+                emitStr out st "["
+                emitSsa out st c0
+                emitStr out st "]["
+                emitSsa out st c0
+                emitStr out st "][1] : memref<1x"
+                emitStr out st wStr
+                emitStr out st "> to memref<?x"
+                emitStr out st wStr
+                emitStr out st ", strided<[1], offset: ?>>\n"
+                sv
+            else
+                let a = freshSsa st
+                emitIndent out st indent
+                emitSsa out st a
+                emitStr out st " = memref.alloc("
+                emitSsa out st c0
+                emitStr out st ") : memref<?x"
+                emitStr out st wStr
+                emitStr out st ">\n"
+                let cs = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cs
+                emitStr out st " = memref.cast "
+                emitSsa out st a
+                emitStr out st " : memref<?x"
+                emitStr out st wStr
+                emitStr out st "> to memref<?x"
+                emitStr out st wStr
+                emitStr out st ", strided<[1], offset: ?>>\n"
+                cs
+        elif isBuiltinListTy rty0 && sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <> 0 then
+            let g = freshSsa st
+            emitIndent out st indent
+            emitSsa out st g
+            emitStr out st " = memref.get_global @__clef_empty_list : memref<3xi64>\n"
+            let cs = freshSsa st
+            emitIndent out st indent
+            emitSsa out st cs
+            emitStr out st " = memref.cast "
+            emitSsa out st g
+            emitStr out st " : memref<3xi64> to memref<?xi64>\n"
+            cs
+        elif isMemRefTy sym rty0 then
+            let c0 = emitConstIdx out st indent 0
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = memref.alloc("
+            emitSsa out st c0
+            emitStr out st ") : "
+            emitMlirType sym out st rty0
+            emitStr out st "\n"
+            s
+        elif ty = (int PrimType.Unit) then
+            let cached = ccLookupSlot st (ccCacheSlot ConstCacheSlot.I32Zero)
+            if cached >= 0 then cached
+            else
+                let s = freshSsa st
+                emitIndent out st indent
+                emitSsa out st s
+                emitStr out st " = arith.constant 0 : i32\n"
+                s
+        elif ty = (int PrimType.Int) then
+            emitConstI64 out st indent 0
+        elif ty = (int PrimType.Bool) then
+            emitConstBool out st indent false
+        else
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            let rty = mlirRepTy sym ty
+            if isFloatTy rty then
+                emitStr out st " = arith.constant 0.0 : f64\n"
+            else
+                emitStr out st " = arith.constant 0 : "
+                emitMlirType sym out st rty
+                emitStr out st "\n"
+            s
+
+    let emitCoerce (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) (dstTy: int) : int =
+        let rSrc = mlirRepTy sym srcTy
+        let rDst = mlirRepTy sym dstTy
+        if rSrc = rDst then ssa
+        elif isFloatTy rSrc && isFloatTy rDst then ssa
+        elif not (isAnyViewTy rSrc) && isAnyViewTy rDst && isAnyArrTyPhg rSrc && containerStorageBits sym rSrc = containerStorageBits sym rDst then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = memref.cast "
+            emitSsa out st ssa
+            emitStr out st " : "
+            emitMlirType sym out st rSrc
+            emitStr out st " to "
+            emitMlirType sym out st rDst
+            emitStr out st "\n"
+            r
+        elif isMemRefTy sym rSrc || isMemRefTy sym rDst then ssa
+        elif isFloatTy rSrc && not (isFloatTy rDst) then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.fptosi "
+            emitSsa out st ssa
+            emitStr out st " : f64 to "
+            emitMlirType sym out st rDst
+            emitStr out st "\n"
+            r
+        elif not (isFloatTy rSrc) && isFloatTy rDst then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.sitofp "
+            emitSsa out st ssa
+            emitStr out st " : "
+            emitMlirType sym out st rSrc
+            emitStr out st " to f64\n"
+            r
+        else
+            let sb = mlirBitsSym sym rSrc
+            let db = mlirBitsSym sym rDst
+            if sb = db then ssa
+            elif sb < db then
+                let r = freshSsa st
+                emitIndent out st indent
+                emitSsa out st r
+                if isUnsignedTy sym rSrc then emitStr out st " = arith.extui "
+                else emitStr out st " = arith.extsi "
+                emitSsa out st ssa
+                emitStr out st " : "
+                emitMlirType sym out st rSrc
+                emitStr out st " to "
+                emitMlirType sym out st rDst
+                emitStr out st "\n"
+                r
+            else
+                let r = freshSsa st
+                emitIndent out st indent
+                emitSsa out st r
+                emitStr out st " = arith.trunci "
+                emitSsa out st ssa
+                emitStr out st " : "
+                emitMlirType sym out st rSrc
+                emitStr out st " to "
+                emitMlirType sym out st rDst
+                emitStr out st "\n"
+                r
+
+    // Proof-first Phase A invariant: pack/unpack width partition matches `emitMlirType` exhaustively (zero invalid `i64 to i64` casts).
+    let emitPackToI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
+        let rty = mlirRepTy sym ty
+        if isFloatTy rty then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.bitcast "
+            emitSsa out st ssa
+            emitStr out st " : f64 to i64\n"
+            r
+        elif isAnyViewTy rty then
+            let cb = containerStorageBits sym rty
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            if cb = 8 then emitStr out st " = func.call @__phg_box_oview("
+            elif cb = 16 then emitStr out st " = func.call @__phg_box_v16("
+            elif cb = 32 then emitStr out st " = func.call @__phg_box_v32("
+            else emitStr out st " = func.call @__phg_box_view("
+            emitSsa out st ssa
+            emitStr out st ") : (memref<?x"
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st ", strided<[1], offset: ?>>) -> i64\n"
+            r
+        elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
+            let cb = containerStorageBits sym rty
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            if cb = 8 then emitStr out st " = func.call @__phg_box_ref("
+            elif cb = 16 then emitStr out st " = func.call @__phg_box_i16ref("
+            elif cb = 32 then emitStr out st " = func.call @__phg_box_i32ref("
+            else emitStr out st " = func.call @__phg_box_i64ref("
+            emitSsa out st ssa
+            emitStr out st ") : (memref<?x"
+            emitStr out st (emitIntWidthStr cb)
+            emitStr out st ">) -> i64\n"
+            r
+        elif isI64MemRefTy sym rty then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = func.call @__phg_box_i64ref("
+            emitSsa out st ssa
+            emitStr out st ") : (memref<?xi64>) -> i64\n"
+            r
+        elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.extui "
+            emitSsa out st ssa
+            emitStr out st " : "
+            emitMlirType sym out st rty
+            emitStr out st " to i64\n"
+            r
+        else
+            ssa
+
+    /// Inline portable MLIR unbox (`id -> chunk/slot load from @__phg_<chunkBase>chunks`),
+    /// eliminating function-call & O0 caller-save spill overhead across every SoA/View/array access.
+    let emitInlineUnbox (chunkBase: string) (memTy: string) (out: int array) (st: int array) (indent: int) (idSsa: int) : int =
+        let c12 = emitConstI64 out st indent 12
+        let mask = emitConstI64 out st indent 4095
+        let cIdx64 = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cIdx64
+        emitStr out st " = arith.shrui "
+        emitSsa out st idSsa
+        emitStr out st ", "
+        emitSsa out st c12
+        emitStr out st " : i64\n"
+        let sIdx64 = freshSsa st
+        emitIndent out st indent
+        emitSsa out st sIdx64
+        emitStr out st " = arith.andi "
+        emitSsa out st idSsa
+        emitStr out st ", "
+        emitSsa out st mask
+        emitStr out st " : i64\n"
+        let cIdx = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cIdx
+        emitStr out st " = arith.index_cast "
+        emitSsa out st cIdx64
+        emitStr out st " : i64 to index\n"
+        let sIdx = freshSsa st
+        emitIndent out st indent
+        emitSsa out st sIdx
+        emitStr out st " = arith.index_cast "
+        emitSsa out st sIdx64
+        emitStr out st " : i64 to index\n"
+        let chunks = freshSsa st
+        emitIndent out st indent
+        emitSsa out st chunks
+        emitStr out st " = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "chunks : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        let chunk = freshSsa st
+        emitIndent out st indent
+        emitSsa out st chunk
+        emitStr out st " = memref.load "
+        emitSsa out st chunks
+        emitStr out st "["
+        emitSsa out st cIdx
+        emitStr out st "] : memref<16384xmemref<4096x"
+        emitStr out st memTy
+        emitStr out st ">>\n"
+        let res = freshSsa st
+        emitIndent out st indent
+        emitSsa out st res
+        emitStr out st " = memref.load "
+        emitSsa out st chunk
+        emitStr out st "["
+        emitSsa out st sIdx
+        emitStr out st "] : memref<4096x"
+        emitStr out st memTy
+        emitStr out st ">\n"
+        res
+
+    let emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
+        let rty = mlirRepTy sym ty
+        if isFloatTy rty then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.bitcast "
+            emitSsa out st ssa
+            emitStr out st " : i64 to f64\n"
+            r
+        elif isAnyViewTy rty then
+            let cb = containerStorageBits sym rty
+            if cb = 8 then emitInlineUnbox "ov" "memref<?xi8, strided<[1], offset: ?>>" out st indent ssa
+            elif cb = 16 then emitInlineUnbox "v16" "memref<?xi16, strided<[1], offset: ?>>" out st indent ssa
+            elif cb = 32 then emitInlineUnbox "v32" "memref<?xi32, strided<[1], offset: ?>>" out st indent ssa
+            else emitInlineUnbox "v" "memref<?xi64, strided<[1], offset: ?>>" out st indent ssa
+        elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
+            let cb = containerStorageBits sym rty
+            if cb = 8 then emitInlineUnbox "h" "memref<?xi8>" out st indent ssa
+            elif cb = 16 then emitInlineUnbox "i16" "memref<?xi16>" out st indent ssa
+            elif cb = 32 then emitInlineUnbox "i32" "memref<?xi32>" out st indent ssa
+            else emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
+        elif isI64MemRefTy sym rty then
+            emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
+        elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = arith.trunci "
+            emitSsa out st ssa
+            emitStr out st " : i64 to "
+            emitMlirType sym out st rty
+            emitStr out st "\n"
+            r
+        else
+            ssa
+
+    let emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
+        let nS = emitConstIdx out st indent cnt
+        let mem = freshSsa st
+        emitIndent out st indent
+        emitSsa out st mem
+        emitStr out st " = memref.alloc("
+        emitSsa out st nS
+        emitStr out st ") : memref<?xi64>\n"
+        mem
+
+    /// Stack-allocated flat buffer (`memref.alloca` -> `memref<?xi64>`) for scope-bounded closures & cells (`spec/closure-representation.md §3.3`).
+    let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
+        let safeCnt = if cnt > 0 then cnt else 1
+        let raw = freshSsa st
+        emitIndent out st indent
+        emitSsa out st raw
+        emitStr out st " = memref.alloca() : memref<"
+        emitInt out st safeCnt
+        emitStr out st "xi64>\n"
+        let mem = freshSsa st
+        emitIndent out st indent
+        emitSsa out st mem
+        emitStr out st " = memref.cast "
+        emitSsa out st raw
+        emitStr out st " : memref<"
+        emitInt out st safeCnt
+        emitStr out st "xi64> to memref<?xi64>\n"
+        mem
+
+    let emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit =
+        if (cFl &&& 1) <> 0 then
+            let letN = (cFl >>> 1) - 1
+            if letN >= 0 && (ast.Aux.[letN] &&& 1) <> 0 then
+                emitStr out st "memref<?xi64>"
+            elif isMemRefTy sym cTy then
+                emitStr out st "memref<1x"
+                emitMlirType sym out st cTy
+                emitStr out st ">"
+            else
+                emitStr out st "memref<"
+                emitMlirType sym out st cTy
+                emitStr out st ">"
+        else
+            emitMlirType sym out st cTy
+
+    let emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+        let _sLoc = sym.Core.Loc
+        let _sCap = sym.Ext.Cap
+        let _sLamMeta = sym.Ext.LamMeta
+        let mutable capStart = 0
+        let mutable capCnt = 0
+        let mutable isEscaping = false
+        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+            let mo = lamId
+            capStart <- _sLamMeta.CapStart.[mo]
+            capCnt <- _sLamMeta.CapCnt.[mo]
+            isEscaping <- (_sLamMeta.Flags.[mo] &&& (int LamFlag.Escapes)) <> 0
+        let totalSlots = 1 + capCnt
+        let env =
+            if isEscaping then emitAllocI64Slots out st indent totalSlots
+            else emitStackAllocI64Slots out st indent totalSlots
+        let fidS = emitConstI64 out st indent fi
+        emitStoreI64Slot out st indent env 0 fidS
+        let mutable ci = 0
+        while ci < capCnt do
+            let co = capStart + ci
+            let cOff = _sCap.Off.[co]
+            let cLen = _sCap.Len.[co]
+            let cTy = _sCap.Ty.[co]
+            let cFl = _sCap.Flags.[co]
+            let li = findLocal src sym st cOff cLen
+            let packS =
+                if li >= 0 then
+                    let lo = li
+                    let slotInfo = _sLoc.SlotInfo.[lo]
+                    let ssa = slotInfo &&& 268435455
+                    let isMut = (slotInfo >>> 28) &&& 1
+                    let isBoxCell = (slotInfo >>> 30) &&& 1
+                    let isSsaMut = (slotInfo >>> 31) &&& 1
+                    if (cFl &&& 1) <> 0 then
+                        // Mutable capture: pack shared memref<?xi64> cell by reference (`@__phg_box_i64ref`)
+                        emitPackToI64 sym out st indent ssa (int PrimType.IntArr)
+                    elif isMut = 0 || isSsaMut <> 0 then
+                        emitPackToI64 sym out st indent ssa cTy
+                    elif isBoxCell <> 0 then
+                        emitLoadI64Slot out st indent ssa 0
+                    elif isMemRefTy sym cTy then
+                        let c0 = emitConstIdx out st indent 0
+                        let ld = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st ld
+                        emitStr out st " = memref.load "
+                        emitSsa out st ssa
+                        emitStr out st "["
+                        emitSsa out st c0
+                        emitStr out st "] : memref<1x"
+                        emitMlirType sym out st cTy
+                        emitStr out st ">\n"
+                        emitPackToI64 sym out st indent ld cTy
+                    else
+                        let ld = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st ld
+                        emitStr out st " = memref.load "
+                        emitSsa out st ssa
+                        emitStr out st "[] : memref<"
+                        emitMlirType sym out st cTy
+                        emitStr out st ">\n"
+                        emitPackToI64 sym out st indent ld cTy
+                else
+                    emitConstI64 out st indent 0
+            emitStoreI64Slot out st indent env (1 + ci) packS
+            ci <- ci + 1
+        env
+
+    let emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit =
+        let idxS = emitConstIdx out st indent slotIdx
+        emitIndent out st indent
+        emitStr out st "memref.store "
+        emitSsa out st valI64
+        emitStr out st ", "
+        emitSsa out st memSsa
+        emitStr out st "["
+        emitSsa out st idxS
+        emitStr out st "] : memref<?xi64>\n"
+
+    let emitLoadI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) : int =
+        let idxS = emitConstIdx out st indent slotIdx
+        let ld = freshSsa st
+        emitIndent out st indent
+        emitSsa out st ld
+        emitStr out st " = memref.load "
+        emitSsa out st memSsa
+        emitStr out st "["
+        emitSsa out st idxS
+        emitStr out st "] : memref<?xi64>\n"
+        ld
+
+    let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
+        let _sFn = sym.Core.Fn
+        let fo = fi
+        let flags = _sFn.Flags.[fo]
+        if hasFnFlag flags FnFlag.Lambda then
+            emitStr out st "@clef___lam_"
+            emitInt out st _sFn.Aux.[fo]
+        elif _sFn.NameLen.[fo] = 0 then
+            emitStr out st "@clef___do_"
+            emitInt out st fi
+        elif bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "_" then
+            emitStr out st "@clef___anon_"
+            emitInt out st fi
+        else
+            let ownerTag = (flags >>> 16) &&& 4095
+            if ownerTag > 0 then
+                emitStr out st "@clef_m"
+                emitInt out st (ownerTag - 1)
+                emitStr out st "_"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            else
+                emitStr out st "@clef_"
+                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+            if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
+                emitStr out st "_m"
+                emitInt out st (_sFn.Aux.[fo] &&& 65535)
+
+    let emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int =
+        let _sStr = sym.Core.Str
+        let slen = _sStr.Len.[sid]
+        let glen = slen + 1
+        let gS = freshSsa st
+        emitIndent out st indent
+        emitSsa out st gS
+        emitStr out st " = memref.get_global @str_"
+        emitInt out st sid
+        emitStr out st " : memref<"
+        emitInt out st glen
+        emitStr out st "xi8>\n"
+        let sv = freshSsa st
+        emitIndent out st indent
+        emitSsa out st sv
+        emitStr out st " = memref.subview "
+        emitSsa out st gS
+        emitStr out st "[0]["
+        emitInt out st slen
+        emitStr out st "][1] : memref<"
+        emitInt out st glen
+        emitStr out st "xi8> to memref<"
+        emitInt out st slen
+        emitStr out st "xi8>\n"
+        let cs = freshSsa st
+        emitIndent out st indent
+        emitSsa out st cs
+        emitStr out st " = memref.cast "
+        emitSsa out st sv
+        emitStr out st " : memref<"
+        emitInt out st slen
+        emitStr out st "xi8> to memref<?xi8>\n"
+        cs
+
+    let emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int =
+        let v64 = emitCoerce sym out st indent ssa srcTy (int PrimType.Int)
+        let idx = freshSsa st
+        emitIndent out st indent
+        emitSsa out st idx
+        emitStr out st " = arith.index_cast "
+        emitSsa out st v64
+        emitStr out st " : i64 to index\n"
+        idx
+
+    let emitWriteStream (out: int array) (st: int array) (indent: int) (strSsa: int) (addNl: bool) (isErr: bool) : int =
+        let c0 = emitConstIdx out st indent 0
+        let dimS = freshSsa st
+        emitIndent out st indent
+        emitSsa out st dimS
+        emitStr out st " = memref.dim "
+        emitSsa out st strSsa
+        emitStr out st ", "
+        emitSsa out st c0
+        emitStr out st " : memref<?xi8>\n"
+        let len64 = freshSsa st
+        emitIndent out st indent
+        emitSsa out st len64
+        emitStr out st " = arith.index_cast "
+        emitSsa out st dimS
+        emitStr out st " : index to i64\n"
+        let rc = freshSsa st
+        emitIndent out st indent
+        emitSsa out st rc
+        if isErr then emitStr out st " = func.call @__phg_write_stderr("
+        else emitStr out st " = func.call @__phg_write_stdout("
+        emitSsa out st strSsa
+        emitStr out st ", "
+        emitSsa out st len64
+        emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
+        if addNl then
+            let nlRaw = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nlRaw
+            emitStr out st " = memref.get_global @__phg_nl : memref<1xi8>\n"
+            let nlCast = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nlCast
+            emitStr out st " = memref.cast "
+            emitSsa out st nlRaw
+            emitStr out st " : memref<1xi8> to memref<?xi8>\n"
+            let c1 = emitConstI64 out st indent 1
+            let rc2 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st rc2
+            if isErr then emitStr out st " = func.call @__phg_write_stderr("
+            else emitStr out st " = func.call @__phg_write_stdout("
+            emitSsa out st nlCast
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
+            rc2
+        else
+            rc
+
+    let emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int =
+        require (indent >= 0)
+        let _sFnSig = sym.Core.FnSig
+        if fnTy < (int TypeRange.FnBase) || fnTy >= (int TypeRange.TvarBase) then emitZero sym out st indent (int PrimType.Int)
+        else
+            let sigId = fnTy - (int TypeRange.FnBase)
+            let so = sigId
+            let p0Ty = _sFnSig.P0.[so]
+            let retTy = _sFnSig.RetTy.[so]
+            let cArg = emitCoerce sym out st indent argS argTy p0Ty
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = func.call @__clef_apply_"
+            emitInt out st sigId
+            emitStr out st "("
+            emitSsa out st fnS
+            emitStr out st ", "
+            emitSsa out st cArg
+            emitStr out st ") : (memref<?xi64>, "
+            emitMlirType sym out st p0Ty
+            emitStr out st ") -> "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
+            r
+
+
+
+    prove mlir_pack_unpack_width_total (ty: int) =
+        if ty = (int PrimType.Bool) then prove (mlirBits ty = 1)
+        elif ty = (int PrimType.Unit) then prove (mlirBits ty = 32)
+        elif ty = (int PrimType.Char) then prove (mlirBits ty = 32)
+        else prove (mlirBits ty = 64)
+
+
+open MlirByteWriterImpl
 
 prove cc_packed_cache_layout_sound =
     ensure (12 * 5 <= 62 && 11 * 5 <= 62 && CC_SLOT_CNT < 32 && (ccCacheSlot ConstCacheSlot.IdxBase) = 12 && (ccCacheSlot ConstCacheSlot.I32Zero) = 20 && (ccCacheSlot ConstCacheSlot.BoolFalse) = 21 && (ccCacheSlot ConstCacheSlot.BoolTrue) = 22 &&
@@ -114,688 +836,3 @@ prove match_alloca_free_chain_exact =
 
 prove self_binop_exact (x: int) =
     ensure (x - x = 0 && (x ^^^ x) = 0 && (x &&& x) = x && (x ||| x) = x && (x = x) && not (x <> x))
-
-let ccI64Bucket (v: int) : int =
-    if v >= -1 && v <= 8 then v + 1
-    elif v = 16 then 10
-    elif v = 32 then 11
-    else -1
-
-let ccLookupSlot (st: int array) (bucket: int) : int =
-    let base1 = st.[(stSlotIdx StateSlot.C0I64)]
-    if base1 <= 0 || bucket < 0 || bucket >= CC_SLOT_CNT then -1
-    else
-        let packed = if bucket < 12 then st.[(stSlotIdx StateSlot.C1I64)] else st.[(stSlotIdx StateSlot.C2I64)]
-        let bitPos = (if bucket < 12 then bucket else bucket - 12) * 5
-        let off1 = (packed >>> bitPos) &&& 31
-        if off1 > 0 then (base1 - 1) + (off1 - 1) else -1
-
-let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
-    let cached = ccLookupSlot st (ccI64Bucket v)
-    if cached >= 0 then cached
-    else
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        emitStr out st " = arith.constant "
-        emitInt out st v
-        emitStr out st " : i64\n"
-        s
-
-let emitConstIdx (out: int array) (st: int array) (indent: int) (v: int) : int =
-    let cached = if v >= 0 && v <= 7 then ccLookupSlot st ((ccCacheSlot ConstCacheSlot.IdxBase) + v) else -1
-    if cached >= 0 then cached
-    else
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        emitStr out st " = arith.constant "
-        emitInt out st v
-        emitStr out st " : index\n"
-        s
-
-let emitConstBool (out: int array) (st: int array) (indent: int) (b: bool) : int =
-    let cached = ccLookupSlot st (if b then (ccCacheSlot ConstCacheSlot.BoolTrue) else (ccCacheSlot ConstCacheSlot.BoolFalse))
-    if cached >= 0 then cached
-    else
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        if b then emitStr out st " = arith.constant true\n"
-        else emitStr out st " = arith.constant false\n"
-        s
-
-let emitConstZeroElem (out: int array) (st: int array) (indent: int) (cb: int) : int =
-    if cb = 64 then emitConstI64 out st indent 0
-    else
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        emitStr out st " = arith.constant 0 : "
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st "\n"
-        s
-
-let emitZero (sym: SymStore) (out: int array) (st: int array) (indent: int) (ty: int) : int =
-    let rty0 = mlirRepTy sym ty
-    if isAnyViewTy rty0 then
-        let c0 = emitConstIdx out st indent 0
-        let cb = containerStorageBits sym rty0
-        let wStr = emitIntWidthStr cb
-        let useGlob =
-            if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <> 0
-            elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <> 0
-            elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <> 0
-            else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0
-        if useGlob then
-            let g = freshSsa st
-            emitIndent out st indent
-            emitSsa out st g
-            emitStr out st " = memref.get_global @__clef_empty_"
-            emitStr out st wStr
-            emitStr out st " : memref<1x"
-            emitStr out st wStr
-            emitStr out st ">\n"
-            let sv = freshSsa st
-            emitIndent out st indent
-            emitSsa out st sv
-            emitStr out st " = memref.subview "
-            emitSsa out st g
-            emitStr out st "["
-            emitSsa out st c0
-            emitStr out st "]["
-            emitSsa out st c0
-            emitStr out st "][1] : memref<1x"
-            emitStr out st wStr
-            emitStr out st "> to memref<?x"
-            emitStr out st wStr
-            emitStr out st ", strided<[1], offset: ?>>\n"
-            sv
-        else
-            let a = freshSsa st
-            emitIndent out st indent
-            emitSsa out st a
-            emitStr out st " = memref.alloc("
-            emitSsa out st c0
-            emitStr out st ") : memref<?x"
-            emitStr out st wStr
-            emitStr out st ">\n"
-            let cs = freshSsa st
-            emitIndent out st indent
-            emitSsa out st cs
-            emitStr out st " = memref.cast "
-            emitSsa out st a
-            emitStr out st " : memref<?x"
-            emitStr out st wStr
-            emitStr out st "> to memref<?x"
-            emitStr out st wStr
-            emitStr out st ", strided<[1], offset: ?>>\n"
-            cs
-    elif isBuiltinListTy rty0 && sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <> 0 then
-        let g = freshSsa st
-        emitIndent out st indent
-        emitSsa out st g
-        emitStr out st " = memref.get_global @__clef_empty_list : memref<3xi64>\n"
-        let cs = freshSsa st
-        emitIndent out st indent
-        emitSsa out st cs
-        emitStr out st " = memref.cast "
-        emitSsa out st g
-        emitStr out st " : memref<3xi64> to memref<?xi64>\n"
-        cs
-    elif isMemRefTy sym rty0 then
-        let c0 = emitConstIdx out st indent 0
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        emitStr out st " = memref.alloc("
-        emitSsa out st c0
-        emitStr out st ") : "
-        emitMlirType sym out st rty0
-        emitStr out st "\n"
-        s
-    elif ty = (int PrimType.Unit) then
-        let cached = ccLookupSlot st (ccCacheSlot ConstCacheSlot.I32Zero)
-        if cached >= 0 then cached
-        else
-            let s = freshSsa st
-            emitIndent out st indent
-            emitSsa out st s
-            emitStr out st " = arith.constant 0 : i32\n"
-            s
-    elif ty = (int PrimType.Int) then
-        emitConstI64 out st indent 0
-    elif ty = (int PrimType.Bool) then
-        emitConstBool out st indent false
-    else
-        let s = freshSsa st
-        emitIndent out st indent
-        emitSsa out st s
-        let rty = mlirRepTy sym ty
-        if isFloatTy rty then
-            emitStr out st " = arith.constant 0.0 : f64\n"
-        else
-            emitStr out st " = arith.constant 0 : "
-            emitMlirType sym out st rty
-            emitStr out st "\n"
-        s
-
-let emitCoerce (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) (dstTy: int) : int =
-    let rSrc = mlirRepTy sym srcTy
-    let rDst = mlirRepTy sym dstTy
-    if rSrc = rDst then ssa
-    elif isFloatTy rSrc && isFloatTy rDst then ssa
-    elif not (isAnyViewTy rSrc) && isAnyViewTy rDst && isAnyArrTyPhg rSrc && containerStorageBits sym rSrc = containerStorageBits sym rDst then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = memref.cast "
-        emitSsa out st ssa
-        emitStr out st " : "
-        emitMlirType sym out st rSrc
-        emitStr out st " to "
-        emitMlirType sym out st rDst
-        emitStr out st "\n"
-        r
-    elif isMemRefTy sym rSrc || isMemRefTy sym rDst then ssa
-    elif isFloatTy rSrc && not (isFloatTy rDst) then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.fptosi "
-        emitSsa out st ssa
-        emitStr out st " : f64 to "
-        emitMlirType sym out st rDst
-        emitStr out st "\n"
-        r
-    elif not (isFloatTy rSrc) && isFloatTy rDst then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.sitofp "
-        emitSsa out st ssa
-        emitStr out st " : "
-        emitMlirType sym out st rSrc
-        emitStr out st " to f64\n"
-        r
-    else
-        let sb = mlirBitsSym sym rSrc
-        let db = mlirBitsSym sym rDst
-        if sb = db then ssa
-        elif sb < db then
-            let r = freshSsa st
-            emitIndent out st indent
-            emitSsa out st r
-            if isUnsignedTy sym rSrc then emitStr out st " = arith.extui "
-            else emitStr out st " = arith.extsi "
-            emitSsa out st ssa
-            emitStr out st " : "
-            emitMlirType sym out st rSrc
-            emitStr out st " to "
-            emitMlirType sym out st rDst
-            emitStr out st "\n"
-            r
-        else
-            let r = freshSsa st
-            emitIndent out st indent
-            emitSsa out st r
-            emitStr out st " = arith.trunci "
-            emitSsa out st ssa
-            emitStr out st " : "
-            emitMlirType sym out st rSrc
-            emitStr out st " to "
-            emitMlirType sym out st rDst
-            emitStr out st "\n"
-            r
-
-// Proof-first Phase A invariant: pack/unpack width partition matches `emitMlirType` exhaustively (zero invalid `i64 to i64` casts).
-prove mlir_pack_unpack_width_total (ty: int) =
-    if ty = (int PrimType.Bool) then prove (mlirBits ty = 1)
-    elif ty = (int PrimType.Unit) then prove (mlirBits ty = 32)
-    elif ty = (int PrimType.Char) then prove (mlirBits ty = 32)
-    else prove (mlirBits ty = 64)
-
-let emitPackToI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
-    let rty = mlirRepTy sym ty
-    if isFloatTy rty then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.bitcast "
-        emitSsa out st ssa
-        emitStr out st " : f64 to i64\n"
-        r
-    elif isAnyViewTy rty then
-        let cb = containerStorageBits sym rty
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        if cb = 8 then emitStr out st " = func.call @__phg_box_oview("
-        elif cb = 16 then emitStr out st " = func.call @__phg_box_v16("
-        elif cb = 32 then emitStr out st " = func.call @__phg_box_v32("
-        else emitStr out st " = func.call @__phg_box_view("
-        emitSsa out st ssa
-        emitStr out st ") : (memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ", strided<[1], offset: ?>>) -> i64\n"
-        r
-    elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
-        let cb = containerStorageBits sym rty
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        if cb = 8 then emitStr out st " = func.call @__phg_box_ref("
-        elif cb = 16 then emitStr out st " = func.call @__phg_box_i16ref("
-        elif cb = 32 then emitStr out st " = func.call @__phg_box_i32ref("
-        else emitStr out st " = func.call @__phg_box_i64ref("
-        emitSsa out st ssa
-        emitStr out st ") : (memref<?x"
-        emitStr out st (emitIntWidthStr cb)
-        emitStr out st ">) -> i64\n"
-        r
-    elif isI64MemRefTy sym rty then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = func.call @__phg_box_i64ref("
-        emitSsa out st ssa
-        emitStr out st ") : (memref<?xi64>) -> i64\n"
-        r
-    elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.extui "
-        emitSsa out st ssa
-        emitStr out st " : "
-        emitMlirType sym out st rty
-        emitStr out st " to i64\n"
-        r
-    else
-        ssa
-
-/// Inline portable MLIR unbox (`id -> chunk/slot load from @__phg_<chunkBase>chunks`),
-/// eliminating function-call & O0 caller-save spill overhead across every SoA/View/array access.
-let emitInlineUnbox (chunkBase: string) (memTy: string) (out: int array) (st: int array) (indent: int) (idSsa: int) : int =
-    let c12 = emitConstI64 out st indent 12
-    let mask = emitConstI64 out st indent 4095
-    let cIdx64 = freshSsa st
-    emitIndent out st indent
-    emitSsa out st cIdx64
-    emitStr out st " = arith.shrui "
-    emitSsa out st idSsa
-    emitStr out st ", "
-    emitSsa out st c12
-    emitStr out st " : i64\n"
-    let sIdx64 = freshSsa st
-    emitIndent out st indent
-    emitSsa out st sIdx64
-    emitStr out st " = arith.andi "
-    emitSsa out st idSsa
-    emitStr out st ", "
-    emitSsa out st mask
-    emitStr out st " : i64\n"
-    let cIdx = freshSsa st
-    emitIndent out st indent
-    emitSsa out st cIdx
-    emitStr out st " = arith.index_cast "
-    emitSsa out st cIdx64
-    emitStr out st " : i64 to index\n"
-    let sIdx = freshSsa st
-    emitIndent out st indent
-    emitSsa out st sIdx
-    emitStr out st " = arith.index_cast "
-    emitSsa out st sIdx64
-    emitStr out st " : i64 to index\n"
-    let chunks = freshSsa st
-    emitIndent out st indent
-    emitSsa out st chunks
-    emitStr out st " = memref.get_global @__phg_"
-    emitStr out st chunkBase
-    emitStr out st "chunks : memref<16384xmemref<4096x"
-    emitStr out st memTy
-    emitStr out st ">>\n"
-    let chunk = freshSsa st
-    emitIndent out st indent
-    emitSsa out st chunk
-    emitStr out st " = memref.load "
-    emitSsa out st chunks
-    emitStr out st "["
-    emitSsa out st cIdx
-    emitStr out st "] : memref<16384xmemref<4096x"
-    emitStr out st memTy
-    emitStr out st ">>\n"
-    let res = freshSsa st
-    emitIndent out st indent
-    emitSsa out st res
-    emitStr out st " = memref.load "
-    emitSsa out st chunk
-    emitStr out st "["
-    emitSsa out st sIdx
-    emitStr out st "] : memref<4096x"
-    emitStr out st memTy
-    emitStr out st ">\n"
-    res
-
-let emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int =
-    let rty = mlirRepTy sym ty
-    if isFloatTy rty then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.bitcast "
-        emitSsa out st ssa
-        emitStr out st " : i64 to f64\n"
-        r
-    elif isAnyViewTy rty then
-        let cb = containerStorageBits sym rty
-        if cb = 8 then emitInlineUnbox "ov" "memref<?xi8, strided<[1], offset: ?>>" out st indent ssa
-        elif cb = 16 then emitInlineUnbox "v16" "memref<?xi16, strided<[1], offset: ?>>" out st indent ssa
-        elif cb = 32 then emitInlineUnbox "v32" "memref<?xi32, strided<[1], offset: ?>>" out st indent ssa
-        else emitInlineUnbox "v" "memref<?xi64, strided<[1], offset: ?>>" out st indent ssa
-    elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
-        let cb = containerStorageBits sym rty
-        if cb = 8 then emitInlineUnbox "h" "memref<?xi8>" out st indent ssa
-        elif cb = 16 then emitInlineUnbox "i16" "memref<?xi16>" out st indent ssa
-        elif cb = 32 then emitInlineUnbox "i32" "memref<?xi32>" out st indent ssa
-        else emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
-    elif isI64MemRefTy sym rty then
-        emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
-    elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = arith.trunci "
-        emitSsa out st ssa
-        emitStr out st " : i64 to "
-        emitMlirType sym out st rty
-        emitStr out st "\n"
-        r
-    else
-        ssa
-
-let emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
-    let nS = emitConstIdx out st indent cnt
-    let mem = freshSsa st
-    emitIndent out st indent
-    emitSsa out st mem
-    emitStr out st " = memref.alloc("
-    emitSsa out st nS
-    emitStr out st ") : memref<?xi64>\n"
-    mem
-
-/// Stack-allocated flat buffer (`memref.alloca` -> `memref<?xi64>`) for scope-bounded closures & cells (`spec/closure-representation.md §3.3`).
-let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
-    let safeCnt = if cnt > 0 then cnt else 1
-    let raw = freshSsa st
-    emitIndent out st indent
-    emitSsa out st raw
-    emitStr out st " = memref.alloca() : memref<"
-    emitInt out st safeCnt
-    emitStr out st "xi64>\n"
-    let mem = freshSsa st
-    emitIndent out st indent
-    emitSsa out st mem
-    emitStr out st " = memref.cast "
-    emitSsa out st raw
-    emitStr out st " : memref<"
-    emitInt out st safeCnt
-    emitStr out st "xi64> to memref<?xi64>\n"
-    mem
-
-let emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit =
-    if (cFl &&& 1) <> 0 then
-        let letN = (cFl >>> 1) - 1
-        if letN >= 0 && (ast.Aux.[letN] &&& 1) <> 0 then
-            emitStr out st "memref<?xi64>"
-        elif isMemRefTy sym cTy then
-            emitStr out st "memref<1x"
-            emitMlirType sym out st cTy
-            emitStr out st ">"
-        else
-            emitStr out st "memref<"
-            emitMlirType sym out st cTy
-            emitStr out st ">"
-    else
-        emitMlirType sym out st cTy
-
-let emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int =
-    let _sLoc = sym.Core.Loc
-    let _sCap = sym.Ext.Cap
-    let _sLamMeta = sym.Ext.LamMeta
-    let mutable capStart = 0
-    let mutable capCnt = 0
-    let mutable isEscaping = false
-    if lamId >= 0 && lamId < SYM_LAM_META_CAP then
-        let mo = lamId
-        capStart <- _sLamMeta.CapStart.[mo]
-        capCnt <- _sLamMeta.CapCnt.[mo]
-        isEscaping <- (_sLamMeta.Flags.[mo] &&& (int LamFlag.Escapes)) <> 0
-    let totalSlots = 1 + capCnt
-    let env =
-        if isEscaping then emitAllocI64Slots out st indent totalSlots
-        else emitStackAllocI64Slots out st indent totalSlots
-    let fidS = emitConstI64 out st indent fi
-    emitStoreI64Slot out st indent env 0 fidS
-    let mutable ci = 0
-    while ci < capCnt do
-        let co = capStart + ci
-        let cOff = _sCap.Off.[co]
-        let cLen = _sCap.Len.[co]
-        let cTy = _sCap.Ty.[co]
-        let cFl = _sCap.Flags.[co]
-        let li = findLocal src sym st cOff cLen
-        let packS =
-            if li >= 0 then
-                let lo = li
-                let slotInfo = _sLoc.SlotInfo.[lo]
-                let ssa = slotInfo &&& 268435455
-                let isMut = (slotInfo >>> 28) &&& 1
-                let isBoxCell = (slotInfo >>> 30) &&& 1
-                let isSsaMut = (slotInfo >>> 31) &&& 1
-                if (cFl &&& 1) <> 0 then
-                    // Mutable capture: pack shared memref<?xi64> cell by reference (`@__phg_box_i64ref`)
-                    emitPackToI64 sym out st indent ssa (int PrimType.IntArr)
-                elif isMut = 0 || isSsaMut <> 0 then
-                    emitPackToI64 sym out st indent ssa cTy
-                elif isBoxCell <> 0 then
-                    emitLoadI64Slot out st indent ssa 0
-                elif isMemRefTy sym cTy then
-                    let c0 = emitConstIdx out st indent 0
-                    let ld = freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st ld
-                    emitStr out st " = memref.load "
-                    emitSsa out st ssa
-                    emitStr out st "["
-                    emitSsa out st c0
-                    emitStr out st "] : memref<1x"
-                    emitMlirType sym out st cTy
-                    emitStr out st ">\n"
-                    emitPackToI64 sym out st indent ld cTy
-                else
-                    let ld = freshSsa st
-                    emitIndent out st indent
-                    emitSsa out st ld
-                    emitStr out st " = memref.load "
-                    emitSsa out st ssa
-                    emitStr out st "[] : memref<"
-                    emitMlirType sym out st cTy
-                    emitStr out st ">\n"
-                    emitPackToI64 sym out st indent ld cTy
-            else
-                emitConstI64 out st indent 0
-        emitStoreI64Slot out st indent env (1 + ci) packS
-        ci <- ci + 1
-    env
-
-let emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit =
-    let idxS = emitConstIdx out st indent slotIdx
-    emitIndent out st indent
-    emitStr out st "memref.store "
-    emitSsa out st valI64
-    emitStr out st ", "
-    emitSsa out st memSsa
-    emitStr out st "["
-    emitSsa out st idxS
-    emitStr out st "] : memref<?xi64>\n"
-
-let emitLoadI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) : int =
-    let idxS = emitConstIdx out st indent slotIdx
-    let ld = freshSsa st
-    emitIndent out st indent
-    emitSsa out st ld
-    emitStr out st " = memref.load "
-    emitSsa out st memSsa
-    emitStr out st "["
-    emitSsa out st idxS
-    emitStr out st "] : memref<?xi64>\n"
-    ld
-
-let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
-    let _sFn = sym.Core.Fn
-    let fo = fi
-    let flags = _sFn.Flags.[fo]
-    if hasFnFlag flags FnFlag.Lambda then
-        emitStr out st "@clef___lam_"
-        emitInt out st _sFn.Aux.[fo]
-    elif _sFn.NameLen.[fo] = 0 then
-        emitStr out st "@clef___do_"
-        emitInt out st fi
-    elif bytesEqLit src _sFn.NameOff.[fo] _sFn.NameLen.[fo] "_" then
-        emitStr out st "@clef___anon_"
-        emitInt out st fi
-    else
-        let ownerTag = (flags >>> 16) &&& 4095
-        if ownerTag > 0 then
-            emitStr out st "@clef_m"
-            emitInt out st (ownerTag - 1)
-            emitStr out st "_"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-        else
-            emitStr out st "@clef_"
-            emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
-        if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
-            emitStr out st "_m"
-            emitInt out st (_sFn.Aux.[fo] &&& 65535)
-
-let emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int =
-    let _sStr = sym.Core.Str
-    let slen = _sStr.Len.[sid]
-    let glen = slen + 1
-    let gS = freshSsa st
-    emitIndent out st indent
-    emitSsa out st gS
-    emitStr out st " = memref.get_global @str_"
-    emitInt out st sid
-    emitStr out st " : memref<"
-    emitInt out st glen
-    emitStr out st "xi8>\n"
-    let sv = freshSsa st
-    emitIndent out st indent
-    emitSsa out st sv
-    emitStr out st " = memref.subview "
-    emitSsa out st gS
-    emitStr out st "[0]["
-    emitInt out st slen
-    emitStr out st "][1] : memref<"
-    emitInt out st glen
-    emitStr out st "xi8> to memref<"
-    emitInt out st slen
-    emitStr out st "xi8>\n"
-    let cs = freshSsa st
-    emitIndent out st indent
-    emitSsa out st cs
-    emitStr out st " = memref.cast "
-    emitSsa out st sv
-    emitStr out st " : memref<"
-    emitInt out st slen
-    emitStr out st "xi8> to memref<?xi8>\n"
-    cs
-
-let emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int =
-    let v64 = emitCoerce sym out st indent ssa srcTy (int PrimType.Int)
-    let idx = freshSsa st
-    emitIndent out st indent
-    emitSsa out st idx
-    emitStr out st " = arith.index_cast "
-    emitSsa out st v64
-    emitStr out st " : i64 to index\n"
-    idx
-
-let emitWriteStream (out: int array) (st: int array) (indent: int) (strSsa: int) (addNl: bool) (isErr: bool) : int =
-    let c0 = emitConstIdx out st indent 0
-    let dimS = freshSsa st
-    emitIndent out st indent
-    emitSsa out st dimS
-    emitStr out st " = memref.dim "
-    emitSsa out st strSsa
-    emitStr out st ", "
-    emitSsa out st c0
-    emitStr out st " : memref<?xi8>\n"
-    let len64 = freshSsa st
-    emitIndent out st indent
-    emitSsa out st len64
-    emitStr out st " = arith.index_cast "
-    emitSsa out st dimS
-    emitStr out st " : index to i64\n"
-    let rc = freshSsa st
-    emitIndent out st indent
-    emitSsa out st rc
-    if isErr then emitStr out st " = func.call @__phg_write_stderr("
-    else emitStr out st " = func.call @__phg_write_stdout("
-    emitSsa out st strSsa
-    emitStr out st ", "
-    emitSsa out st len64
-    emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
-    if addNl then
-        let nlRaw = freshSsa st
-        emitIndent out st indent
-        emitSsa out st nlRaw
-        emitStr out st " = memref.get_global @__phg_nl : memref<1xi8>\n"
-        let nlCast = freshSsa st
-        emitIndent out st indent
-        emitSsa out st nlCast
-        emitStr out st " = memref.cast "
-        emitSsa out st nlRaw
-        emitStr out st " : memref<1xi8> to memref<?xi8>\n"
-        let c1 = emitConstI64 out st indent 1
-        let rc2 = freshSsa st
-        emitIndent out st indent
-        emitSsa out st rc2
-        if isErr then emitStr out st " = func.call @__phg_write_stderr("
-        else emitStr out st " = func.call @__phg_write_stdout("
-        emitSsa out st nlCast
-        emitStr out st ", "
-        emitSsa out st c1
-        emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
-        rc2
-    else
-        rc
-
-let emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int =
-    require (indent >= 0)
-    let _sFnSig = sym.Core.FnSig
-    if fnTy < (int TypeRange.FnBase) || fnTy >= (int TypeRange.TvarBase) then emitZero sym out st indent (int PrimType.Int)
-    else
-        let sigId = fnTy - (int TypeRange.FnBase)
-        let so = sigId
-        let p0Ty = _sFnSig.P0.[so]
-        let retTy = _sFnSig.RetTy.[so]
-        let cArg = emitCoerce sym out st indent argS argTy p0Ty
-        let r = freshSsa st
-        emitIndent out st indent
-        emitSsa out st r
-        emitStr out st " = func.call @__clef_apply_"
-        emitInt out st sigId
-        emitStr out st "("
-        emitSsa out st fnS
-        emitStr out st ", "
-        emitSsa out st cArg
-        emitStr out st ") : (memref<?xi64>, "
-        emitMlirType sym out st p0Ty
-        emitStr out st ") -> "
-        emitMlirType sym out st retTy
-        emitStr out st "\n"
-        r
-

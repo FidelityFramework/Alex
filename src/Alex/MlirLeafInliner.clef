@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
+open MlirByteWriterImpl
 
 let pow2Shift (v: int) : int =
     if v = 2 then 1

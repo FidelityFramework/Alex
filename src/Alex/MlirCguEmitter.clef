@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
+open MlirByteWriterImpl
 open Alex.MlirLeafInliner
 open Alex.MlirPatterns
 open Alex.MlirWitnesses

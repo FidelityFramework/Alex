@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
+open MlirByteWriterImpl
 
 let emitPatIsSimple (pid: int) (ast: AstSoA) : bool =
     pid < 0 || (int ast.Kind.[pid]) = (int NodeKind.PatWild) || ((int ast.Kind.[pid]) = (int NodeKind.PatVar) && ast.F4.[pid].Idx = 0)

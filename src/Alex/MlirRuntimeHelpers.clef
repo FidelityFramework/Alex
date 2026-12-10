@@ -6,6 +6,7 @@ open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
+open MlirByteWriterImpl
 
 let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
     if (attrFlags &&& 3) <> 0 then
