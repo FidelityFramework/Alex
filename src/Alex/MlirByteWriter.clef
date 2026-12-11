@@ -116,9 +116,7 @@ end =
         if isPassingRefTy rty then
             let elem = passingRefElemTy sym rty
             if isMemRefTy sym elem then
-                emitStr out st "memref<1x"
                 emitMlirValueType sym out st elem
-                emitStr out st ">"
             else
                 emitStr out st "memref<"
                 emitMlirValueType sym out st elem

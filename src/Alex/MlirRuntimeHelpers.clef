@@ -156,7 +156,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let mutable mi = 0
     while mi < pCnt do
         let pn = ex.[pStart + mi]
-        let pty = ast.Ty.[pn].Idx
+        let ptyRaw = ast.Ty.[pn].Idx
+        let pty = if isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
         let aFlags = ast.F3.[pn].Idx
         let abiTag = (aFlags >>> 4) &&& 15
         let pSsa = stk.[pBase + mi]

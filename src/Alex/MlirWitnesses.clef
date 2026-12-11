@@ -1181,7 +1181,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let pty = ast.Ty.[pn].Idx
                         if pnt >= 0 then
                             if isPassingRefTy pty then
-                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) (passingRefElemTy sym pty) (stk.[baseTop + pi] ||| (1 <<< 28))
+                                let elem = passingRefElemTy sym pty
+                                let sInfo = if isMemRefTy sym elem then stk.[baseTop + pi] else stk.[baseTop + pi] ||| (1 <<< 28)
+                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) elem sInfo
                             else
                                 pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty stk.[baseTop + pi]
                         pi <- pi + 1
