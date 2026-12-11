@@ -1530,9 +1530,9 @@ let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int
     let tz32 = freshSsa st
     emitIndent out st (ind2 + 1)
     emitSsa out st tz32
-    emitStr out st " = \"llvm.intr.cttz\"("
+    emitStr out st " = math.cttz "
     emitSsa out st m64_32
-    emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+    emitStr out st " : i64\n"
     let hitP32 = freshSsa st
     emitIndent out st (ind2 + 1)
     emitSsa out st hitP32
@@ -1650,9 +1650,9 @@ let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int
     let tz16 = freshSsa st
     emitIndent out st (ind3 + 1)
     emitSsa out st tz16
-    emitStr out st " = \"llvm.intr.cttz\"("
+    emitStr out st " = math.cttz "
     emitSsa out st m64_16
-    emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+    emitStr out st " : i64\n"
     let hitP16 = freshSsa st
     emitIndent out st (ind3 + 1)
     emitSsa out st hitP16

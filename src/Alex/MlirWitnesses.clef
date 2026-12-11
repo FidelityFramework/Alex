@@ -3616,24 +3616,24 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                if ck = (int CallKind.FloatFloor) then emitStr out st " = \"llvm.intr.floor\"("
-                elif ck = (int CallKind.FloatCeil) then emitStr out st " = \"llvm.intr.ceil\"("
-                elif ck = (int CallKind.FloatRound) then emitStr out st " = \"llvm.intr.round\"("
-                else emitStr out st " = \"llvm.intr.trunc\"("
+                if ck = (int CallKind.FloatFloor) then emitStr out st " = math.floor "
+                elif ck = (int CallKind.FloatCeil) then emitStr out st " = math.ceil "
+                elif ck = (int CallKind.FloatRound) then emitStr out st " = math.round "
+                else emitStr out st " = math.trunc "
                 emitSsa out st xS
-                emitStr out st ") : (f64) -> f64\n"
+                emitStr out st " : f64\n"
             | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                if ck = (int CallKind.Sin) then emitStr out st " = \"llvm.intr.sin\"("
-                elif ck = (int CallKind.Cos) then emitStr out st " = \"llvm.intr.cos\"("
-                elif ck = (int CallKind.Exp) then emitStr out st " = \"llvm.intr.exp\"("
-                elif ck = (int CallKind.Log) then emitStr out st " = \"llvm.intr.log\"("
-                else emitStr out st " = \"llvm.intr.sqrt\"("
+                if ck = (int CallKind.Sin) then emitStr out st " = math.sin "
+                elif ck = (int CallKind.Cos) then emitStr out st " = math.cos "
+                elif ck = (int CallKind.Exp) then emitStr out st " = math.exp "
+                elif ck = (int CallKind.Log) then emitStr out st " = math.log "
+                else emitStr out st " = math.sqrt "
                 emitSsa out st xS
-                emitStr out st ") : (f64) -> f64\n"
+                emitStr out st " : f64\n"
             | CallKind.Min | CallKind.Max ->
                 let aTy = ast.Ty.[ex.[argStart]].Idx
                 let rTy = mlirRepTy sym aTy
@@ -3977,17 +3977,17 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                emitStr out st " = \"llvm.intr.cttz\"("
+                emitStr out st " = math.cttz "
                 emitSsa out st x64
-                emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+                emitStr out st " : i64\n"
             | CallKind.BitsPopcount ->
                 let x64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                emitStr out st " = \"llvm.intr.ctpop\"("
+                emitStr out st " = math.ctpop "
                 emitSsa out st x64
-                emitStr out st ") : (i64) -> i64\n"
+                emitStr out st " : i64\n"
             | CallKind.BitsSelect ->
                 // Pure bitwise constant-time select: mask = 0 - (cond &&& 1); (a &&& mask) ||| (b &&& ~~~mask) (0 arith.select!)
                 let cond64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
@@ -4374,9 +4374,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let laneS = freshSsa st
                 emitIndent out st (indent + 2)
                 emitSsa out st laneS
-                emitStr out st " = \"llvm.intr.cttz\"("
+                emitStr out st " = math.cttz "
                 emitSsa out st m64S
-                emitStr out st ") <{is_zero_poison = false}> : (i64) -> i64\n"
+                emitStr out st " : i64\n"
                 let bI64 = freshSsa st
                 emitIndent out st (indent + 2)
                 emitSsa out st bI64
@@ -4543,6 +4543,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st c0I64
                 emitStr out st " : i64\n"
             | _ ->
+                st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 res <- emitZero sym out st indent ty
             st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
             res
@@ -5501,27 +5502,65 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     pj <- pj + 1
                 emitStr out st "):\n"
                 if wrapAlloca then
-                    let spS = freshSsa st
+                    let scS = freshSsa st
                     emitIndent out st (indent + 1)
-                    emitSsa out st spS
-                    emitStr out st " = llvm.intr.stacksave : !llvm.ptr\n"
-                    let _ = emitExpr wBodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                    emitSsa out st scS
+                    if pCnt > 1 then
+                        emitStr out st ":"
+                        emitInt out st pCnt
+                    emitStr out st " = memref.alloca_scope -> ("
+                    pj <- 0
+                    while pj < pCnt do
+                        invariant (0 <= pj && pj <= pCnt)
+                        decreases (pCnt - pj)
+                        if pj > 0 then emitStr out st ", "
+                        emitMlirType sym out st _sLoc.Ty.[pLocs.[pj]]
+                        pj <- pj + 1
+                    emitStr out st ") {\n"
+                    let _ = emitExpr wBodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                    emitIndent out st (indent + 2)
+                    emitStr out st "memref.alloca_scope.return "
+                    pj <- 0
+                    while pj < pCnt do
+                        invariant (0 <= pj && pj <= pCnt)
+                        decreases (pCnt - pj)
+                        if pj > 0 then emitStr out st ", "
+                        emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
+                        pj <- pj + 1
+                    emitStr out st " : "
+                    pj <- 0
+                    while pj < pCnt do
+                        invariant (0 <= pj && pj <= pCnt)
+                        decreases (pCnt - pj)
+                        if pj > 0 then emitStr out st ", "
+                        emitMlirType sym out st _sLoc.Ty.[pLocs.[pj]]
+                        pj <- pj + 1
+                    emitStr out st "\n"
                     emitIndent out st (indent + 1)
-                    emitStr out st "llvm.intr.stackrestore "
-                    emitSsa out st spS
-                    emitStr out st " : !llvm.ptr\n"
+                    emitStr out st "}\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield "
+                    pj <- 0
+                    while pj < pCnt do
+                        invariant (0 <= pj && pj <= pCnt)
+                        decreases (pCnt - pj)
+                        if pj > 0 then emitStr out st ", "
+                        emitSsa out st scS
+                        if pCnt > 1 then
+                            emitStr out st "#"
+                            emitInt out st pj
+                        pj <- pj + 1
                 else
                     let _ = emitExpr wBodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
-                    ()
-                emitIndent out st (indent + 1)
-                emitStr out st "scf.yield "
-                pj <- 0
-                while pj < pCnt do
-                    invariant (0 <= pj && pj <= pCnt)
-                    decreases (pCnt - pj)
-                    if pj > 0 then emitStr out st ", "
-                    emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
-                    pj <- pj + 1
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield "
+                    pj <- 0
+                    while pj < pCnt do
+                        invariant (0 <= pj && pj <= pCnt)
+                        decreases (pCnt - pj)
+                        if pj > 0 then emitStr out st ", "
+                        emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
+                        pj <- pj + 1
                 emitStr out st " : "
                 pj <- 0
                 while pj < pCnt do
@@ -5545,15 +5584,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitIndent out st indent
                 emitStr out st "} do {\n"
                 if wrapAlloca then
-                    let spS = freshSsa st
                     emitIndent out st (indent + 1)
-                    emitSsa out st spS
-                    emitStr out st " = llvm.intr.stacksave : !llvm.ptr\n"
-                    let _ = emitExpr wBodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                    emitStr out st "memref.alloca_scope {\n"
+                    let _ = emitExpr wBodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
                     emitIndent out st (indent + 1)
-                    emitStr out st "llvm.intr.stackrestore "
-                    emitSsa out st spS
-                    emitStr out st " : !llvm.ptr\n"
+                    emitStr out st "}\n"
                 else
                     let _ = emitExpr wBodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     ()
@@ -5645,28 +5680,67 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     if varTok >= 0 then
                         pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) elTy elS
                     if wrapAlloca then
-                        let spS = freshSsa st
+                        let scS = freshSsa st
                         emitIndent out st (indent + 1)
-                        emitSsa out st spS
-                        emitStr out st " = llvm.intr.stacksave : !llvm.ptr\n"
-                        let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                        emitSsa out st scS
+                        if pCnt > 1 then
+                            emitStr out st ":"
+                            emitInt out st pCnt
+                        emitStr out st " = memref.alloca_scope -> ("
+                        pj <- 0
+                        while pj < pCnt do
+                            invariant (0 <= pj && pj <= pCnt)
+                            decreases (pCnt - pj)
+                            if pj > 0 then emitStr out st ", "
+                            emitMlirType sym out st _sLoc.Ty.[pLocs.[pj]]
+                            pj <- pj + 1
+                        emitStr out st ") {\n"
+                        let _ = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                        emitIndent out st (indent + 2)
+                        emitStr out st "memref.alloca_scope.return "
+                        pj <- 0
+                        while pj < pCnt do
+                            invariant (0 <= pj && pj <= pCnt)
+                            decreases (pCnt - pj)
+                            if pj > 0 then emitStr out st ", "
+                            emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
+                            pj <- pj + 1
+                        emitStr out st " : "
+                        pj <- 0
+                        while pj < pCnt do
+                            invariant (0 <= pj && pj <= pCnt)
+                            decreases (pCnt - pj)
+                            if pj > 0 then emitStr out st ", "
+                            emitMlirType sym out st _sLoc.Ty.[pLocs.[pj]]
+                            pj <- pj + 1
+                        emitStr out st "\n"
                         emitIndent out st (indent + 1)
-                        emitStr out st "llvm.intr.stackrestore "
-                        emitSsa out st spS
-                        emitStr out st " : !llvm.ptr\n"
+                        emitStr out st "}\n"
+                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                        emitIndent out st (indent + 1)
+                        emitStr out st "scf.yield "
+                        pj <- 0
+                        while pj < pCnt do
+                            invariant (0 <= pj && pj <= pCnt)
+                            decreases (pCnt - pj)
+                            if pj > 0 then emitStr out st ", "
+                            emitSsa out st scS
+                            if pCnt > 1 then
+                                emitStr out st "#"
+                                emitInt out st pj
+                            pj <- pj + 1
                     else
                         let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
-                        ()
-                    st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
-                    emitIndent out st (indent + 1)
-                    emitStr out st "scf.yield "
-                    pj <- 0
-                    while pj < pCnt do
-                        invariant (0 <= pj && pj <= pCnt)
-                        decreases (pCnt - pj)
-                        if pj > 0 then emitStr out st ", "
-                        emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
-                        pj <- pj + 1
+                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                        emitIndent out st (indent + 1)
+                        emitStr out st "scf.yield "
+                        pj <- 0
+                        while pj < pCnt do
+                            invariant (0 <= pj && pj <= pCnt)
+                            decreases (pCnt - pj)
+                            if pj > 0 then emitStr out st ", "
+                            emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj]] &&& 268435455)
+                            pj <- pj + 1
                     emitStr out st " : "
                     pj <- 0
                     while pj < pCnt do
@@ -5695,15 +5769,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     if varTok >= 0 then
                         pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) elTy elS
                     if wrapAlloca then
-                        let spS = freshSsa st
                         emitIndent out st (indent + 1)
-                        emitSsa out st spS
-                        emitStr out st " = llvm.intr.stacksave : !llvm.ptr\n"
-                        let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                        emitStr out st "memref.alloca_scope {\n"
+                        let _ = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
                         emitIndent out st (indent + 1)
-                        emitStr out st "llvm.intr.stackrestore "
-                        emitSsa out st spS
-                        emitStr out st " : !llvm.ptr\n"
+                        emitStr out st "}\n"
                     else
                         let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                         ()
@@ -6114,16 +6184,51 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 if varTok >= 0 then
                     let ivNn = if fMode = ForLoopMode.RangeUp && isNonNegIntExpr loN src tok ast ex sym st 0 then (1 <<< 29) else 0
                     pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) (int PrimType.Int) (ivVal ||| ivNn)
+                let mutable scRangeS = -1
                 if wrapAlloca then
-                    let spS = freshSsa st
-                    emitIndent out st (indent + 1)
-                    emitSsa out st spS
-                    emitStr out st " = llvm.intr.stacksave : !llvm.ptr\n"
-                    let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
-                    emitIndent out st (indent + 1)
-                    emitStr out st "llvm.intr.stackrestore "
-                    emitSsa out st spS
-                    emitStr out st " : !llvm.ptr\n"
+                    if pCnt > 0 then
+                        scRangeS <- freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st scRangeS
+                        if pCnt > 1 then
+                            emitStr out st ":"
+                            emitInt out st pCnt
+                        emitStr out st " = memref.alloca_scope -> ("
+                        pj2 <- 0
+                        while pj2 < pCnt do
+                            invariant (0 <= pj2 && pj2 <= pCnt)
+                            decreases (pCnt - pj2)
+                            if pj2 > 0 then emitStr out st ", "
+                            emitMlirType sym out st _sLoc.Ty.[pLocs.[pj2]]
+                            pj2 <- pj2 + 1
+                        emitStr out st ") {\n"
+                        let _ = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                        emitIndent out st (indent + 2)
+                        emitStr out st "memref.alloca_scope.return "
+                        pj2 <- 0
+                        while pj2 < pCnt do
+                            invariant (0 <= pj2 && pj2 <= pCnt)
+                            decreases (pCnt - pj2)
+                            if pj2 > 0 then emitStr out st ", "
+                            emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj2]] &&& 268435455)
+                            pj2 <- pj2 + 1
+                        emitStr out st " : "
+                        pj2 <- 0
+                        while pj2 < pCnt do
+                            invariant (0 <= pj2 && pj2 <= pCnt)
+                            decreases (pCnt - pj2)
+                            if pj2 > 0 then emitStr out st ", "
+                            emitMlirType sym out st _sLoc.Ty.[pLocs.[pj2]]
+                            pj2 <- pj2 + 1
+                        emitStr out st "\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "}\n"
+                    else
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.alloca_scope {\n"
+                        let _ = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                        emitIndent out st (indent + 1)
+                        emitStr out st "}\n"
                 else
                     let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                     ()
@@ -6146,7 +6251,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     invariant (0 <= pj2 && pj2 <= pCnt)
                     decreases (pCnt - pj2)
                     emitStr out st ", "
-                    emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj2]] &&& 268435455)
+                    if scRangeS >= 0 then
+                        emitSsa out st scRangeS
+                        if pCnt > 1 then
+                            emitStr out st "#"
+                            emitInt out st pj2
+                    else
+                        emitSsa out st (_sLoc.SlotInfo.[pLocs.[pj2]] &&& 268435455)
                     pj2 <- pj2 + 1
                 emitStr out st " : i64"
                 pj2 <- 0
@@ -7143,6 +7254,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             if lastS < 0 then emitZero sym out st indent (int PrimType.Unit)
             else lastS
+        | NodeKind.CeSeqFor ->
+            // Compile-time ceSeq pull state-machine descriptor (consumed directly by `for v in s` via `sym.Ext.CeSeq`).
+            emitZero sym out st indent ty
         | _ ->
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             emitZero sym out st indent ty
 
