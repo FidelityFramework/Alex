@@ -11,6 +11,8 @@ open MlirByteWriterImpl
 let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
     if (attrFlags &&& 3) <> 0 then
         emitStr out st "index"
+    elif isNullableCHandleOptTy sym pty then
+        emitStr out st "i64"
     else
         let abiTag = (attrFlags >>> 4) &&& 15
         if abiTag = 1 || abiTag = 2 then emitStr out st "i32"
@@ -349,6 +351,20 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitMlirType sym out st pty
                 emitStr out st " -> index\n"
                 pushStk stk st pIdx
+        elif isNullableCHandleOptTy sym pty then
+            // Single-word C nullable handle marshalling (`Option<CHandle<'T>>` / `Option<FnPtr<'F>>`: `None -> 0`, `Some h -> h`).
+            let c0Idx = emitConstIdx out st 2 0
+            let c1Idx = emitConstIdx out st 2 1
+            let z64 = emitConstI64 out st 2 0
+            let tag = freshSsa st
+            emitStr out st "    "; emitSsa out st tag; emitStr out st " = memref.load "; emitSsa out st pSsa; emitStr out st "["; emitSsa out st c0Idx; emitStr out st "] : memref<?xi64>\n"
+            let isSome = freshSsa st
+            emitStr out st "    "; emitSsa out st isSome; emitStr out st " = arith.cmpi ne, "; emitSsa out st tag; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+            let pay = freshSsa st
+            emitStr out st "    "; emitSsa out st pay; emitStr out st " = memref.load "; emitSsa out st pSsa; emitStr out st "["; emitSsa out st c1Idx; emitStr out st "] : memref<?xi64>\n"
+            let cPtr = freshSsa st
+            emitStr out st "    "; emitSsa out st cPtr; emitStr out st " = arith.select "; emitSsa out st isSome; emitStr out st ", "; emitSsa out st pay; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+            pushStk stk st cPtr
         elif pty = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
             let m32 = freshSsa st
             emitStr out st "    "
@@ -485,6 +501,18 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitStr out st "\n"
                     castR
                 else rawR
+            elif isNullableCHandleOptTy sym retTy then
+                // Single-word C nullable handle return (`0 -> None`, `non-null -> Some ptr`).
+                let mem = emitAllocI64Slots out st 2 2
+                let z64 = emitConstI64 out st 2 0
+                let c1_64 = emitConstI64 out st 2 1
+                let nonNull = freshSsa st
+                emitStr out st "    "; emitSsa out st nonNull; emitStr out st " = arith.cmpi ne, "; emitSsa out st widenedR; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+                let tag = freshSsa st
+                emitStr out st "    "; emitSsa out st tag; emitStr out st " = arith.select "; emitSsa out st nonNull; emitStr out st ", "; emitSsa out st c1_64; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+                emitStoreI64Slot out st 2 mem 0 tag
+                emitStoreI64Slot out st 2 mem 1 widenedR
+                mem
             else emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
         emitStr out st "    func.return "
         emitSsa out st finalR
