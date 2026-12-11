@@ -9,13 +9,15 @@ open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
 let pow2Shift (v: int) : int =
-    if v = 2 then 1
-    elif v = 4 then 2
-    elif v = 8 then 3
-    elif v = 16 then 4
-    elif v = 32 then 5
-    elif v = 64 then 6
-    else 0
+    match v with
+    | 2 -> 1
+    | 4 -> 2
+    | 8 -> 3
+    | 16 -> 4
+    | 32 -> 5
+    | 64 -> 6
+    | _ -> 0
+
 
 let rec evalConstIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) : int =
     let _sConst = sym.Core.Const
