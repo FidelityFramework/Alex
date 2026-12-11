@@ -267,7 +267,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             pushStk stk st resPtr
         elif hasArrFlag aFlags ArrFlag.Pipe then
             if pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
-                // Pure NTU [<ByRef(...); Abi(Uint8|Sint8)>] int array -> temporary memref<?xi8>
+                // Pure NTU `[<Abi(Uint8|Sint8)>]` passing-ref (`inref`/`outref`/`byref`) int array -> temporary memref<?xi8>
                 let c0 = freshSsa st
                 emitStr out st "    "
                 emitSsa out st c0

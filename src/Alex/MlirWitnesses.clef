@@ -381,7 +381,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     elif isBoundedSingleIntStructTy sym fRepTy then
                         valI64
                     elif fRepTy >= (int TypeRange.RecBase) && fRepTy < (int TypeRange.DuBase) then
-                        // Unsettled single-field [<Struct>] domain wrapper fallback
+                        // Unsettled single-field struct domain wrapper fallback
                         let wMem = emitAllocI64Slots out st indent 1
                         emitStoreI64Slot out st indent wMem 0 valI64
                         wMem

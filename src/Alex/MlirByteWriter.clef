@@ -20,9 +20,9 @@ type ConstCacheSlot =
     | BoolTrue = 22
 
 
-let [<Literal>] CC_SLOT_CNT = 23
+let literal CC_SLOT_CNT = 23
 
-module MlirByteWriterImpl : signature
+signature
     val mlirRepTy (sym: SymStore) (ty: int) : int
     val emitIntWidthStr (cb: int) : string
     val isMemRefTy (sym: SymStore) (ty: int) : bool
@@ -55,7 +55,8 @@ module MlirByteWriterImpl : signature
     val emitWriteStream (out: int array) (st: int array) (indent: int) (strSsa: int) (addNl: bool) (isErr: bool) : int
     val emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int
         require (indent >= 0)
-end =
+end
+module MlirByteWriterImpl =
     let mlirRepTy (sym: SymStore) (ty: int) : int =
         let _sRec = sym.Core.Rec
         let mutable cur = ty
