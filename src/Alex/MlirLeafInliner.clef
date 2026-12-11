@@ -528,10 +528,10 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
 // Deterministic SSA `iter_args` loop promotion (Track 3):
 // Bit 31 (`LOC_SLOT_SSA_MUT`) marks a mutable scalar local temporarily carried in MLIR SSA `iter_args`
 // (zero `memref.load`/`memref.store` inside promoted loops, deterministic even under `LLVMCodeGenLevelNone`).
-let [<Literal>] LOC_SLOT_SSA_MUT = 2147483648
-let [<Literal>] LOC_SLOT_MUT_BIT = 268435456
-let [<Literal>] ML_PROMO_MAX = 16
-let [<Literal>] ML_PROMO_LOC_CAP = 512
+let literal LOC_SLOT_SSA_MUT = 2147483648
+let literal LOC_SLOT_MUT_BIT = 268435456
+let literal ML_PROMO_MAX = 16
+let literal ML_PROMO_LOC_CAP = 512
 
 prove ml_promo_slot_bits_disjoint =
     ensure (

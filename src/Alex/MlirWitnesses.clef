@@ -381,7 +381,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     elif isBoundedSingleIntStructTy sym fRepTy then
                         valI64
                     elif fRepTy >= (int TypeRange.RecBase) && fRepTy < (int TypeRange.DuBase) then
-                        // Unsettled single-field [<Struct>] domain wrapper fallback
+                        // Unsettled single-field struct domain wrapper fallback
                         let wMem = emitAllocI64Slots out st indent 1
                         emitStoreI64Slot out st indent wMem 0 valI64
                         wMem
@@ -638,6 +638,22 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitMlirType sym out st cLt
                 emitStr out st "\n"
                 r
+            elif op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) then
+                let tiA = ast.F1.[subN].Idx
+                let nsA = if tiA >= 0 then tokStart tok tiA else tiA
+                let nlA = if tiA >= 0 then tokLen tok tiA else 0
+                let liA = if tiA <> -1 then findLocal src sym st nsA nlA else -1
+                if liA >= 0 then
+                    let sInfoA = _sLoc.SlotInfo.[liA]
+                    let isMutA = (sInfoA >>> 28) &&& 1
+                    let isBoxA = (sInfoA >>> 30) &&& 1
+                    let isSsaA = (sInfoA >>> 31) &&& 1
+                    if isMutA <> 0 && isBoxA = 0 && isSsaA = 0 then
+                        sInfoA &&& 268435455
+                    else
+                        emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
+                else
+                    emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
             else
                 let subS = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
                 let subTy = ast.Ty.[subN].Idx
@@ -1102,9 +1118,28 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     pushStk stk st aS
                     ti <- ti + 1
             else
+                let isUsrC = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
+                let usrFi = if isUsrC then ast.F5.[o] else -1
+                let usrPStart = if usrFi >= 0 && usrFi < _sFn.ParamStart.Length then _sFn.ParamStart.[usrFi] else -1
+                let usrPCnt = if usrFi >= 0 && usrFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[usrFi] else 0
                 let mutable i = 0
                 while i < argCnt do
-                    let aS = emitExpr ex.[argStart + i] indent src tok ast ex stk sym strBuf st phgNodes out
+                    let argN = ex.[argStart + i]
+                    let mutable refSlotS = -1
+                    if usrPStart >= 0 && i < usrPCnt && argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Var) then
+                        let fpTy = ast.Ty.[ex.[usrPStart + i]].Idx
+                        if isPassingRefTy fpTy then
+                            let tiR = ast.F1.[argN].Idx
+                            let nsR = if tiR >= 0 then tokStart tok tiR else tiR
+                            let nlR = if tiR >= 0 then tokLen tok tiR else 0
+                            let liR = if tiR <> -1 then findLocal src sym st nsR nlR else -1
+                            if liR >= 0 then
+                                let sInfoR = _sLoc.SlotInfo.[liR]
+                                if ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) = 0 && ((sInfoR >>> 31) &&& 1) = 0 then
+                                    refSlotS <- sInfoR &&& 268435455
+                    let aS =
+                        if refSlotS >= 0 then refSlotS
+                        else emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
                     pushStk stk st aS
                     i <- i + 1
             let mutable res = -1
@@ -1145,7 +1180,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let pnt = ast.F1.[pn].Idx
                         let pty = ast.Ty.[pn].Idx
                         if pnt >= 0 then
-                            pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty stk.[baseTop + pi]
+                            if isPassingRefTy pty then
+                                let elem = passingRefElemTy sym pty
+                                let sInfo = if isMemRefTy sym elem then stk.[baseTop + pi] else stk.[baseTop + pi] ||| (1 <<< 28)
+                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) elem sInfo
+                            else
+                                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty stk.[baseTop + pi]
                         pi <- pi + 1
                     let rawRes = emitExpr bodyN indent src tok ast ex stk sym strBuf st phgNodes out
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
