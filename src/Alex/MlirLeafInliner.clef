@@ -392,7 +392,51 @@ let isPhgStackPlc (nid: int) (ty: int) (sym: SymStore) (phgNodes: PhgNodesSoA) :
     if phgNodeCnt > 0 && pnid >= phgNodeCnt then isStructDuTy sym ty
     else pnid >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = PlacementKind.Stack
 
-/// Check whether a loop body contains any `PLC_STACK` payload-DU allocation requiring `memref.alloca_scope` reclamation.
+/// PHG001-safe non-escaping check: ANF-synthesized AST nodes (`nid + 1 >= phgNodeCnt`) never read zeroed `EscapeKind.Local`!
+let isPhgEscLocal (nid: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
+    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let pnid = nid + 1
+    if phgNodeCnt > 0 && pnid >= phgNodeCnt then false
+    else pnid >= 0 && pnid < phgNodes.Ana.Esc.Length && phgNodes.Ana.Esc.[pnid] = EscapeKind.Local
+
+/// PHG001-safe stack-promoted array count (`> 0` iff `CallKind.ArrZero` / `CallKind.ArrCreate` emits `memref.alloca`).
+/// Single source of truth shared between `MlirWitnesses` codegen, `exprHasStackDu`, and `isFreshOwnedHeapExpr`.
+let phgStackArrK (nid: int) (ty: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : int =
+    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let cnid = nid + 1
+    if not (isAnyArrTyPhg ty) then 0
+    elif phgNodeCnt > 0 && cnid >= phgNodeCnt then 0
+    elif cnid >= 0 && cnid < phgNodes.Ana.Plc.Length &&
+         phgNodes.Ana.Plc.[cnid] = PlacementKind.Stack && phgNodes.Ana.RValid.[cnid] &&
+         phgNodes.Ana.RMin.[cnid] = phgNodes.Ana.RMax.[cnid] && phgNodes.Ana.RMin.[cnid] >= 1 then
+        let eb = containerStorageBits sym ty / 8
+        let effEb = if eb > 0 then eb else 8
+        let k = phgNodes.Ana.RMin.[cnid]
+        if k * effEb <= 8192 then k else 0
+    else 0
+
+/// Returns `true` iff `nid` is a direct rvalue expression that unconditionally yields a freshly `memref.alloc`-allocated
+/// heap buffer (never a `.rodata` global, empty global, `PlacementKind.Stack` alloca, `Arena` view, or variable alias).
+let isFreshOwnedHeapExpr (nid: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
+    if nid < 0 || nid >= ast.Kind.Length then false
+    else
+        let o = nid
+        let k = (int ast.Kind.[o])
+        let ty = ast.Ty.[o].Idx
+        if k = (int NodeKind.Call) then
+            match toCallKind ast.F4.[o].Idx with
+            | CallKind.ArrZero | CallKind.ArrCreate -> phgStackArrK nid ty sym phgNodes = 0
+            | CallKind.ArrCopy | CallKind.ArrSlice | CallKind.ViewToArray | CallKind.ArrTake | CallKind.ArrSkip | CallKind.StrTobytes | CallKind.StrFrombytes | CallKind.FmtInt | CallKind.FmtFloat | CallKind.FmtChar | CallKind.StrCat2 -> true
+            | _ -> false
+        elif k = (int NodeKind.Binop) then
+            ast.F1.[o].Idx = (int TokenKind.Plus) && ty = (int PrimType.Str)
+        elif k = (int NodeKind.ArrLit) then
+            ast.F2.[o].Idx > 0 && not (hasArrFlag ast.Aux.[o] ArrFlag.ConstFlash) && not (isPhgStackPlc nid ty sym phgNodes)
+        elif k = (int NodeKind.ArrComp) then
+            ast.F5.[o] < 0
+        else false
+
+/// Check whether a loop body contains any `PLC_STACK` payload-DU or stack-promoted array allocation requiring `stacksave`/`stackrestore` reclamation.
 let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : bool =
     require (0 <= depth && depth <= 32)
     decreases (32 - depth)
@@ -400,8 +444,12 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
     else
         let o = nid
         let k = (int ast.Kind.[o])
-        if ((k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu)) || (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && not (isTagOnlyDuTy sym ast.Ty.[o].Idx)) || (k = (int NodeKind.ArrLit) && not (hasArrFlag ast.Aux.[o] ArrFlag.ConstFlash) && ast.F2.[o].Idx > 0)) &&
-           isPhgStackPlc nid ast.Ty.[o].Idx sym phgNodes then
+        let ty = ast.Ty.[o].Idx
+        if (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ArrZero) || ast.F4.[o].Idx = (int CallKind.ArrCreate)) && phgStackArrK nid ty sym phgNodes > 0) ||
+           (((k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu)) ||
+             (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && not (isTagOnlyDuTy sym ty)) ||
+             (k = (int NodeKind.ArrLit) && not (hasArrFlag ast.Aux.[o] ArrFlag.ConstFlash) && ast.F2.[o].Idx > 0)) &&
+            isPhgStackPlc nid ty sym phgNodes) then
             true
         else
             match toNodeKind (k) with

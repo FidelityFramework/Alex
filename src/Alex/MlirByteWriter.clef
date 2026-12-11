@@ -43,6 +43,8 @@ module MlirByteWriterImpl : signature
     val emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int
     val emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
     val emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
+    val emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int
+    val emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit
     val emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit
     val emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int
     val emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit
@@ -538,15 +540,18 @@ end =
         emitStr out st ") : memref<?xi64>\n"
         mem
 
-    /// Stack-allocated flat buffer (`memref.alloca` -> `memref<?xi64>`) for scope-bounded closures & cells (`spec/closure-representation.md §3.3`).
-    let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
+    /// Stack-allocated flat buffer (`memref.alloca` -> `memref<?x<w>>`) for scope-bounded arrays, closures & cells (`spec/memory-regions.md §Stack`).
+    let emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int =
         let safeCnt = if cnt > 0 then cnt else 1
+        let wStr = emitIntWidthStr cb
         let raw = freshSsa st
         emitIndent out st indent
         emitSsa out st raw
         emitStr out st " = memref.alloca() : memref<"
         emitInt out st safeCnt
-        emitStr out st "xi64>\n"
+        emitStr out st "x"
+        emitStr out st wStr
+        emitStr out st ">\n"
         let mem = freshSsa st
         emitIndent out st indent
         emitSsa out st mem
@@ -554,8 +559,24 @@ end =
         emitSsa out st raw
         emitStr out st " : memref<"
         emitInt out st safeCnt
-        emitStr out st "xi64> to memref<?xi64>\n"
+        emitStr out st "x"
+        emitStr out st wStr
+        emitStr out st "> to memref<?x"
+        emitStr out st wStr
+        emitStr out st ">\n"
         mem
+
+    let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
+        emitStackAllocSlots out st indent cnt 64
+
+    /// Deterministic scope-exit / rvalue heap reclamation (`memref.dealloc`).
+    let emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
+        emitIndent out st indent
+        emitStr out st "memref.dealloc "
+        emitSsa out st ssa
+        emitStr out st " : "
+        emitMlirType sym out st ty
+        emitStr out st "\n"
 
     let emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit =
         if (cFl &&& 1) <> 0 then

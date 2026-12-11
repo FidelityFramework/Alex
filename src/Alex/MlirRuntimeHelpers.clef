@@ -487,6 +487,9 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "("
         emitStr out st memTy
         emitStr out st ") -> i64\n"
+        emitStr out st "  func.func private @__phg_free_box_"
+        emitStr out st symBase
+        emitStr out st "(i64) -> ()\n"
     else
         emitStr out st (if isPublic then "  memref.global @__phg_" else "  memref.global \"private\" @__phg_")
         emitStr out st chunkBase
@@ -496,6 +499,12 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "  memref.global \"private\" @__phg_"
         emitStr out st chunkBase
         emitStr out st "htop : memref<1xi64> = dense<1>\n"
+        emitStr out st "  memref.global \"private\" @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "freecnt : memref<1xi64> = dense<0>\n"
+        emitStr out st "  memref.global \"private\" @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "free : memref<65536xi64> = uninitialized\n"
         emitStr out st fnHdr
         emitStr out st "__phg_box_"
         emitStr out st symBase
@@ -507,32 +516,52 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "    %c12 = arith.constant 12 : i64\n"
         emitStr out st "    %mask = arith.constant 4095 : i64\n"
         emitStr out st "    %z64 = arith.constant 0 : i64\n"
-        emitStr out st "    %topRef = memref.get_global @__phg_"
-        emitStr out st chunkBase
-        emitStr out st "htop : memref<1xi64>\n"
-        emitStr out st "    %id = memref.load %topRef[%c0] : memref<1xi64>\n"
-        emitStr out st "    %next = arith.addi %id, %c1 : i64\n"
-        emitStr out st "    memref.store %next, %topRef[%c0] : memref<1xi64>\n"
-        emitStr out st "    %cIdx64 = arith.shrui %id, %c12 : i64\n"
-        emitStr out st "    %sIdx64 = arith.andi %id, %mask : i64\n"
-        emitStr out st "    %cIdx = arith.index_cast %cIdx64 : i64 to index\n"
-        emitStr out st "    %sIdx = arith.index_cast %sIdx64 : i64 to index\n"
         emitStr out st "    %chunks = memref.get_global @__phg_"
         emitStr out st chunkBase
         emitStr out st "chunks : memref<16384xmemref<4096x"
         emitStr out st memTy
         emitStr out st ">>\n"
-        emitStr out st "    %isFirst = arith.cmpi eq, %sIdx64, %z64 : i64\n"
-        emitStr out st "    %isOne = arith.cmpi eq, %id, %c1 : i64\n"
-        emitStr out st "    %needAlloc = arith.ori %isFirst, %isOne : i1\n"
-        emitStr out st "    scf.if %needAlloc {\n"
-        emitStr out st "      %newChunk = memref.alloc() : memref<4096x"
+        emitStr out st "    %fcRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "freecnt : memref<1xi64>\n"
+        emitStr out st "    %fc = memref.load %fcRef[%c0] : memref<1xi64>\n"
+        emitStr out st "    %hasFree = arith.cmpi sgt, %fc, %z64 : i64\n"
+        emitStr out st "    %id = scf.if %hasFree -> (i64) {\n"
+        emitStr out st "      %fcNew = arith.subi %fc, %c1 : i64\n"
+        emitStr out st "      memref.store %fcNew, %fcRef[%c0] : memref<1xi64>\n"
+        emitStr out st "      %fIdx = arith.index_cast %fcNew : i64 to index\n"
+        emitStr out st "      %freeArr = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "free : memref<65536xi64>\n"
+        emitStr out st "      %recId = memref.load %freeArr[%fIdx] : memref<65536xi64>\n"
+        emitStr out st "      scf.yield %recId : i64\n"
+        emitStr out st "    } else {\n"
+        emitStr out st "      %topRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "htop : memref<1xi64>\n"
+        emitStr out st "      %newId = memref.load %topRef[%c0] : memref<1xi64>\n"
+        emitStr out st "      %next = arith.addi %newId, %c1 : i64\n"
+        emitStr out st "      memref.store %next, %topRef[%c0] : memref<1xi64>\n"
+        emitStr out st "      %ncIdx64 = arith.shrui %newId, %c12 : i64\n"
+        emitStr out st "      %nsIdx64 = arith.andi %newId, %mask : i64\n"
+        emitStr out st "      %ncIdx = arith.index_cast %ncIdx64 : i64 to index\n"
+        emitStr out st "      %isFirst = arith.cmpi eq, %nsIdx64, %z64 : i64\n"
+        emitStr out st "      %isOne = arith.cmpi eq, %newId, %c1 : i64\n"
+        emitStr out st "      %needAlloc = arith.ori %isFirst, %isOne : i1\n"
+        emitStr out st "      scf.if %needAlloc {\n"
+        emitStr out st "        %newChunk = memref.alloc() : memref<4096x"
         emitStr out st memTy
         emitStr out st ">\n"
-        emitStr out st "      memref.store %newChunk, %chunks[%cIdx] : memref<16384xmemref<4096x"
+        emitStr out st "        memref.store %newChunk, %chunks[%ncIdx] : memref<16384xmemref<4096x"
         emitStr out st memTy
         emitStr out st ">>\n"
+        emitStr out st "      }\n"
+        emitStr out st "      scf.yield %newId : i64\n"
         emitStr out st "    }\n"
+        emitStr out st "    %cIdx64 = arith.shrui %id, %c12 : i64\n"
+        emitStr out st "    %sIdx64 = arith.andi %id, %mask : i64\n"
+        emitStr out st "    %cIdx = arith.index_cast %cIdx64 : i64 to index\n"
+        emitStr out st "    %sIdx = arith.index_cast %sIdx64 : i64 to index\n"
         emitStr out st "    %chunk = memref.load %chunks[%cIdx] : memref<16384xmemref<4096x"
         emitStr out st memTy
         emitStr out st ">>\n"
@@ -540,6 +569,33 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st memTy
         emitStr out st ">\n"
         emitStr out st "    func.return %id : i64\n"
+        emitStr out st "  }\n"
+        emitStr out st fnHdr
+        emitStr out st "__phg_free_box_"
+        emitStr out st symBase
+        emitStr out st "(%id: i64) -> () {\n"
+        emitStr out st "    %c0 = arith.constant 0 : index\n"
+        emitStr out st "    %z64 = arith.constant 0 : i64\n"
+        emitStr out st "    %c1 = arith.constant 1 : i64\n"
+        emitStr out st "    %cap = arith.constant 65536 : i64\n"
+        emitStr out st "    %posId = arith.cmpi sgt, %id, %z64 : i64\n"
+        emitStr out st "    scf.if %posId {\n"
+        emitStr out st "      %fcRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "freecnt : memref<1xi64>\n"
+        emitStr out st "      %fc = memref.load %fcRef[%c0] : memref<1xi64>\n"
+        emitStr out st "      %hasRoom = arith.cmpi slt, %fc, %cap : i64\n"
+        emitStr out st "      scf.if %hasRoom {\n"
+        emitStr out st "        %fIdx = arith.index_cast %fc : i64 to index\n"
+        emitStr out st "        %freeArr = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "free : memref<65536xi64>\n"
+        emitStr out st "        memref.store %id, %freeArr[%fIdx] : memref<65536xi64>\n"
+        emitStr out st "        %fcNext = arith.addi %fc, %c1 : i64\n"
+        emitStr out st "        memref.store %fcNext, %fcRef[%c0] : memref<1xi64>\n"
+        emitStr out st "      }\n"
+        emitStr out st "    }\n"
+        emitStr out st "    func.return\n"
         emitStr out st "  }\n"
         emitStr out st fnHdr
         emitStr out st "__phg_unbox_"
