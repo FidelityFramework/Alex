@@ -429,7 +429,8 @@ let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
         let pn = ex.[pStart + pi]
         emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
         pi <- pi + 1
-    emitAbiRetSuffix out st retAbi
+    if isExternMemRefRet sym retAbi _sFn.RetTy.[fo] then emitStr out st ") -> memref<?xi64>\n"
+    else emitAbiRetSuffix out st retAbi
 
 let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn

@@ -25,6 +25,14 @@ let emitAbiRetSuffix (out: int array) (st: int array) (retAbi: int) : unit =
     elif retAbi = (int AbiRetKind.U32) || retAbi = (int AbiRetKind.I32) then emitStr out st ") -> i32\n"
     else emitStr out st ") -> i64\n"
 
+/// Whether a `clef_rt` extern with no scalar `Ret` override returns a 64-bit memref descriptor
+/// (`View<int>` or an i64 memref type) across the C ABI as `memref<?xi64>`.
+let isExternMemRefRet (sym: SymStore) (retAbi: int) (retTy: int) : bool =
+    if retAbi <> (int AbiRetKind.None) && retAbi <> (int AbiRetKind.I64) then false
+    else
+        let rty = mlirRepTy sym retTy
+        (isAnyViewTy rty && containerStorageBits sym rty = 64) || rty = (int PrimType.IntArr)
+
 let externCSymEq (fiA: int) (fiB: int) (src: int array) (tok: TokenSoA) (sym: SymStore) : bool =
     let _sFn = sym.Core.Fn
     if fiA < 0 || fiB < 0 || fiA >= _sFn.Aux.Length || fiB >= _sFn.Aux.Length then false
@@ -437,10 +445,13 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let pn = ex.[sigPStart + ci2]
             emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
             ci2 <- ci2 + 1
-        emitAbiRetSuffix out st effRetAbi
+        let memRet = isExternMemRefRet sym effRetAbi retTy
+        if memRet then emitStr out st ") -> memref<?xi64>\n"
+        else emitAbiRetSuffix out st effRetAbi
         emitExternWritebacks pStart pCnt pBase tBase ast ex stk st out
         let widenedR =
-            if effRetAbi = (int AbiRetKind.U8) then
+            if memRet then rawR
+            elif effRetAbi = (int AbiRetKind.U8) then
                 let ext = freshSsa st
                 emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
                 ext
@@ -465,7 +476,16 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
                 ext
             else rawR
-        let finalR = emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
+        let finalR =
+            if memRet then
+                if isAnyViewTy (mlirRepTy sym retTy) then
+                    let castR = freshSsa st
+                    emitStr out st "    "; emitSsa out st castR; emitStr out st " = memref.cast "; emitSsa out st rawR; emitStr out st " : memref<?xi64> to "
+                    emitMlirType sym out st retTy
+                    emitStr out st "\n"
+                    castR
+                else rawR
+            else emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
         emitStr out st "    func.return "
         emitSsa out st finalR
         emitStr out st " : "
