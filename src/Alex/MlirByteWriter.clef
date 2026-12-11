@@ -51,6 +51,7 @@ signature
     val emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int
     val emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit
     val emitLoadI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) : int
+    val emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int
     val emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit
     val emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int
     val emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int
@@ -84,7 +85,7 @@ module MlirByteWriterImpl =
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
         let rty = mlirRepTy sym ty
-        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty then false
+        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty then false
         elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
         else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
 
@@ -748,6 +749,24 @@ module MlirByteWriterImpl =
         emitSsa out st idxS
         emitStr out st "] : memref<?xi64>\n"
         ld
+
+    let emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int =
+        let c0 = emitConstI64 out st indent 0
+        let nz = freshSsa st
+        emitIndent out st indent
+        emitSsa out st nz
+        emitStr out st " = arith.cmpi ne, "
+        emitSsa out st scrutS
+        emitStr out st ", "
+        emitSsa out st c0
+        emitStr out st " : i64\n"
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = arith.extui "
+        emitSsa out st nz
+        emitStr out st " : i1 to i64\n"
+        r
 
     let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
         let _sFn = sym.Core.Fn

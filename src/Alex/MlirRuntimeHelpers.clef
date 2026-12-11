@@ -9,12 +9,12 @@ open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
 let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
-    if (attrFlags &&& 3) <> 0 then
+    let abiTag = (attrFlags >>> 4) &&& 15
+    if (attrFlags &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym pty) && abiTag <> 0) then
         emitStr out st "index"
     elif isNullableCHandleOptTy sym pty then
         emitStr out st "i64"
     else
-        let abiTag = (attrFlags >>> 4) &&& 15
         if abiTag = 1 || abiTag = 2 then emitStr out st "i32"
         elif abiTag = 3 || abiTag = 4 then emitStr out st "i64"
         elif abiTag = 5 || abiTag = 6 then emitStr out st "i8"
@@ -64,68 +64,90 @@ let findCanonicalExternFi (fi: int) (src: int array) (tok: TokenSoA) (sym: SymSt
         j <- j + 1
     found
 
-let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: int array) (st: int array) (out: int array) : unit =
+let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let mutable wi = 0
     while wi < pCnt do
         let tmpS = stk.[tBase + wi]
         if tmpS >= 0 then
             let pn = ex.[pStart + wi]
+            let ptyRaw = ast.Ty.[pn].Idx
             let aFlags = ast.F3.[pn].Idx
+            let abiTag = (aFlags >>> 4) &&& 15
             let pSsa = stk.[pBase + wi]
-            if not (hasArrFlag aFlags ArrFlag.ConstFlash) then
-                let abiTag = (aFlags >>> 4) &&& 15
-                let c0 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st c0
-                emitStr out st " = arith.constant 0 : index\n"
-                let c1 = freshSsa st
-                emitStr out st "    "
-                emitSsa out st c1
-                emitStr out st " = arith.constant 1 : index\n"
-                let lenI = freshSsa st
-                emitStr out st "    "
-                emitSsa out st lenI
-                emitStr out st " = memref.dim "
-                emitSsa out st pSsa
-                emitStr out st ", "
-                emitSsa out st c0
-                emitStr out st " : memref<?xi64>\n"
-                let iv = freshSsa st
-                emitStr out st "    scf.for "
-                emitSsa out st iv
-                emitStr out st " = "
-                emitSsa out st c0
-                emitStr out st " to "
-                emitSsa out st lenI
-                emitStr out st " step "
-                emitSsa out st c1
-                emitStr out st " {\n"
-                let tv = freshSsa st
-                emitStr out st "      "
-                emitSsa out st tv
-                emitStr out st " = memref.load "
+            if isPassingRefTy ptyRaw && passingRefElemTy sym ptyRaw = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
+                if isOutRefTy ptyRaw || isByRefTy ptyRaw then
+                    let v32 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st v32
+                    emitStr out st " = memref.load "
+                    emitSsa out st tmpS
+                    emitStr out st "[] : memref<i32>\n"
+                    let v64 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st v64
+                    if abiTag = 1 then emitStr out st " = arith.extsi "
+                    else emitStr out st " = arith.extui "
+                    emitSsa out st v32
+                    emitStr out st " : i32 to i64\n"
+                    emitStr out st "    memref.store "
+                    emitSsa out st v64
+                    emitStr out st ", "
+                    emitSsa out st pSsa
+                    emitStr out st "[] : memref<i64>\n"
+            else
+                if not (hasArrFlag aFlags ArrFlag.ConstFlash) then
+                    let c0 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st c0
+                    emitStr out st " = arith.constant 0 : index\n"
+                    let c1 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st c1
+                    emitStr out st " = arith.constant 1 : index\n"
+                    let lenI = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st lenI
+                    emitStr out st " = memref.dim "
+                    emitSsa out st pSsa
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : memref<?xi64>\n"
+                    let iv = freshSsa st
+                    emitStr out st "    scf.for "
+                    emitSsa out st iv
+                    emitStr out st " = "
+                    emitSsa out st c0
+                    emitStr out st " to "
+                    emitSsa out st lenI
+                    emitStr out st " step "
+                    emitSsa out st c1
+                    emitStr out st " {\n"
+                    let tv = freshSsa st
+                    emitStr out st "      "
+                    emitSsa out st tv
+                    emitStr out st " = memref.load "
+                    emitSsa out st tmpS
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi8>\n"
+                    let wv = freshSsa st
+                    emitStr out st "      "
+                    emitSsa out st wv
+                    if abiTag = 6 then emitStr out st " = arith.extsi "
+                    else emitStr out st " = arith.extui "
+                    emitSsa out st tv
+                    emitStr out st " : i8 to i64\n"
+                    emitStr out st "      memref.store "
+                    emitSsa out st wv
+                    emitStr out st ", "
+                    emitSsa out st pSsa
+                    emitStr out st "["
+                    emitSsa out st iv
+                    emitStr out st "] : memref<?xi64>\n"
+                    emitStr out st "    }\n"
+                emitStr out st "    memref.dealloc "
                 emitSsa out st tmpS
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : memref<?xi8>\n"
-                let wv = freshSsa st
-                emitStr out st "      "
-                emitSsa out st wv
-                if abiTag = 6 then emitStr out st " = arith.extsi "
-                else emitStr out st " = arith.extui "
-                emitSsa out st tv
-                emitStr out st " : i8 to i64\n"
-                emitStr out st "      memref.store "
-                emitSsa out st wv
-                emitStr out st ", "
-                emitSsa out st pSsa
-                emitStr out st "["
-                emitSsa out st iv
-                emitStr out st "] : memref<?xi64>\n"
-                emitStr out st "    }\n"
-            emitStr out st "    memref.dealloc "
-            emitSsa out st tmpS
-            emitStr out st " : memref<?xi8>\n"
+                emitStr out st " : memref<?xi8>\n"
         wi <- wi + 1
 
 let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
@@ -135,7 +157,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let pCnt = _sFn.ParamCnt.[fo]
     let retTy = _sFn.RetTy.[fo]
     let flags = _sFn.Flags.[fo]
-    let retAbi = (flags >>> 8) &&& 255
+    let retAbi = externRetAbiOf flags
     let cSymTok = _sFn.Aux.[fo]
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
     let pBase = st.[(stSlotIdx StateSlot.StkTop)]
@@ -275,8 +297,108 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitStr out st " : index\n"
             emitStr out st "    }\n"
             pushStk stk st resPtr
-        elif hasArrFlag aFlags ArrFlag.Pipe then
-            if pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
+        elif hasArrFlag aFlags ArrFlag.Pipe || (isAnyViewTy (mlirRepTy sym pty) && abiTag <> 0) then
+            if isAnyViewTy (mlirRepTy sym pty) then
+                // Zero-copy strided view pointer extraction: base + offset * elemStrideBytes (works for both direct and passing-ref View)
+                let cb = containerStorageBits sym pty
+                let wStr = emitIntWidthStr cb
+                let sBase = freshSsa st
+                let sOff = freshSsa st
+                let sSz = freshSsa st
+                let sSt = freshSsa st
+                emitStr out st "    "
+                emitSsa out st sBase
+                emitStr out st ", "
+                emitSsa out st sOff
+                emitStr out st ", "
+                emitSsa out st sSz
+                emitStr out st ", "
+                emitSsa out st sSt
+                emitStr out st " = memref.extract_strided_metadata "
+                emitSsa out st pSsa
+                emitStr out st " : memref<?x"
+                emitStr out st wStr
+                emitStr out st ", strided<[1], offset: ?>> -> memref<"
+                emitStr out st wStr
+                emitStr out st ">, index, index, index\n"
+                let bPtr = freshSsa st
+                emitStr out st "    "
+                emitSsa out st bPtr
+                emitStr out st " = memref.extract_aligned_pointer_as_index "
+                emitSsa out st sBase
+                emitStr out st " : memref<"
+                emitStr out st wStr
+                emitStr out st "> -> index\n"
+                let byteOff =
+                    if cb = 8 then sOff
+                    else
+                        let cStep = freshSsa st
+                        emitStr out st "    "
+                        emitSsa out st cStep
+                        emitStr out st " = arith.constant "
+                        emitInt out st (cb / 8)
+                        emitStr out st " : index\n"
+                        let scaled = freshSsa st
+                        emitStr out st "    "
+                        emitSsa out st scaled
+                        emitStr out st " = arith.muli "
+                        emitSsa out st sOff
+                        emitStr out st ", "
+                        emitSsa out st cStep
+                        emitStr out st " : index\n"
+                        scaled
+                let effPtr = freshSsa st
+                emitStr out st "    "
+                emitSsa out st effPtr
+                emitStr out st " = arith.addi "
+                emitSsa out st bPtr
+                emitStr out st ", "
+                emitSsa out st byteOff
+                emitStr out st " : index\n"
+                pushStk stk st effPtr
+            elif isPassingRefTy ptyRaw && pty = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
+                // Stack-allocated 32-bit slot for `[<Abi(Sint32|Uint32)>] inref/outref/byref<int>`
+                let tmp32 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st tmp32
+                emitStr out st " = memref.alloca() : memref<i32>\n"
+                if isInRefTy ptyRaw || isByRefTy ptyRaw then
+                    let v64 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st v64
+                    emitStr out st " = memref.load "
+                    emitSsa out st pSsa
+                    emitStr out st "[] : memref<i64>\n"
+                    let v32 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st v32
+                    emitStr out st " = arith.trunci "
+                    emitSsa out st v64
+                    emitStr out st " : i64 to i32\n"
+                    emitStr out st "    memref.store "
+                    emitSsa out st v32
+                    emitStr out st ", "
+                    emitSsa out st tmp32
+                    emitStr out st "[] : memref<i32>\n"
+                else
+                    let z32 = freshSsa st
+                    emitStr out st "    "
+                    emitSsa out st z32
+                    emitStr out st " = arith.constant 0 : i32\n"
+                    emitStr out st "    memref.store "
+                    emitSsa out st z32
+                    emitStr out st ", "
+                    emitSsa out st tmp32
+                    emitStr out st "[] : memref<i32>\n"
+                let pIdx = freshSsa st
+                emitStr out st "    "
+                emitSsa out st pIdx
+                emitStr out st " = memref.extract_aligned_pointer_as_index "
+                emitSsa out st tmp32
+                emitStr out st " : memref<i32> -> index\n"
+                stk.[tBase + mi] <- tmp32
+                pushStk stk st pIdx
+            elif pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
                 // Pure NTU `[<Abi(Uint8|Sint8)>]` passing-ref (`inref`/`outref`/`byref`) int array -> temporary memref<?xi8>
                 let c0 = freshSsa st
                 emitStr out st "    "
@@ -348,23 +470,9 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " = memref.extract_aligned_pointer_as_index "
                 emitSsa out st pSsa
                 emitStr out st " : "
-                emitMlirType sym out st pty
+                emitMlirType sym out st ptyRaw
                 emitStr out st " -> index\n"
                 pushStk stk st pIdx
-        elif isNullableCHandleOptTy sym pty then
-            // Single-word C nullable handle marshalling (`Option<CHandle<'T>>` / `Option<FnPtr<'F>>`: `None -> 0`, `Some h -> h`).
-            let c0Idx = emitConstIdx out st 2 0
-            let c1Idx = emitConstIdx out st 2 1
-            let z64 = emitConstI64 out st 2 0
-            let tag = freshSsa st
-            emitStr out st "    "; emitSsa out st tag; emitStr out st " = memref.load "; emitSsa out st pSsa; emitStr out st "["; emitSsa out st c0Idx; emitStr out st "] : memref<?xi64>\n"
-            let isSome = freshSsa st
-            emitStr out st "    "; emitSsa out st isSome; emitStr out st " = arith.cmpi ne, "; emitSsa out st tag; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
-            let pay = freshSsa st
-            emitStr out st "    "; emitSsa out st pay; emitStr out st " = memref.load "; emitSsa out st pSsa; emitStr out st "["; emitSsa out st c1Idx; emitStr out st "] : memref<?xi64>\n"
-            let cPtr = freshSsa st
-            emitStr out st "    "; emitSsa out st cPtr; emitStr out st " = arith.select "; emitSsa out st isSome; emitStr out st ", "; emitSsa out st pay; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
-            pushStk stk st cPtr
         elif pty = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
             let m32 = freshSsa st
             emitStr out st "    "
@@ -397,8 +505,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         while ki < cArgCnt do
             let myPn = ex.[pStart + ki]
             let caPn = ex.[canonPStart + ki]
-            let myIsIdx = (ast.F3.[myPn].Idx &&& 3) <> 0
-            let caIsIdx = (ast.F3.[caPn].Idx &&& 3) <> 0
+            let myIsIdx = (ast.F3.[myPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym ast.Ty.[myPn].Idx) && ((ast.F3.[myPn].Idx >>> 4) &&& 15) <> 0)
+            let caIsIdx = (ast.F3.[caPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym ast.Ty.[caPn].Idx) && ((ast.F3.[caPn].Idx >>> 4) &&& 15) <> 0)
             if myIsIdx && not caIsIdx then
                 let casted = freshSsa st
                 emitStr out st "    "
@@ -417,7 +525,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 stk.[mBase + ki] <- casted
             ki <- ki + 1
     let sigPStart = if useCanon then canonPStart else pStart
-    let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then (_sFn.Flags.[canonFi] >>> 8) &&& 255 else retAbi
+    let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then externRetAbiOf _sFn.Flags.[canonFi] else retAbi
     if effRetAbi = (int AbiRetKind.Void) then
         emitStr out st "    func.call @"
         emitSlice out st src cNameOff cNameLen
@@ -435,7 +543,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
             ci2 <- ci2 + 1
         emitStr out st ") -> ()\n"
-        emitExternWritebacks pStart pCnt pBase tBase ast ex stk st out
+        emitExternWritebacks pStart pCnt pBase tBase ast ex stk sym st out
         let z = emitZero sym out st 2 retTy
         emitStr out st "    func.return "
         emitSsa out st z
@@ -461,64 +569,161 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             let pn = ex.[sigPStart + ci2]
             emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
             ci2 <- ci2 + 1
-        let memRet = isExternMemRefRet sym effRetAbi retTy
+        let isFfiViewRet = retAbi = (int AbiRetKind.NullTerminated) || retAbi = (int AbiRetKind.LenParam) || retAbi = (int AbiRetKind.MmapLenParam) || retAbi = (int AbiRetKind.BytesLenParam)
+        let memRet = not isFfiViewRet && isExternMemRefRet sym effRetAbi retTy
         if memRet then emitStr out st ") -> memref<?xi64>\n"
         else emitAbiRetSuffix out st effRetAbi
-        emitExternWritebacks pStart pCnt pBase tBase ast ex stk st out
-        let widenedR =
-            if memRet then rawR
-            elif effRetAbi = (int AbiRetKind.U8) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
-                ext
-            elif effRetAbi = (int AbiRetKind.I8) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
-                ext
-            elif effRetAbi = (int AbiRetKind.U16) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
-                ext
-            elif effRetAbi = (int AbiRetKind.I16) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
-                ext
-            elif effRetAbi = (int AbiRetKind.U32) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
-                ext
-            elif effRetAbi = (int AbiRetKind.I32) then
-                let ext = freshSsa st
-                emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
-                ext
-            else rawR
-        let finalR =
-            if memRet then
-                if isAnyViewTy (mlirRepTy sym retTy) then
-                    let castR = freshSsa st
-                    emitStr out st "    "; emitSsa out st castR; emitStr out st " = memref.cast "; emitSsa out st rawR; emitStr out st " : memref<?xi64> to "
-                    emitMlirType sym out st retTy
-                    emitStr out st "\n"
-                    castR
+        emitExternWritebacks pStart pCnt pBase tBase ast ex stk sym st out
+        if isFfiViewRet then
+            // Inbound borrowed foreign view (`spec/ffi-boundary.md` §2.4(4)): NULL / MAP_FAILED -> None (or empty view); valid -> zero-copy memref view
+            let retRepF = mlirRepTy sym retTy
+            let isOptR = retRepF >= (int TypeRange.OptBase) && retRepF < (int TypeRange.ResBase)
+            let innerR = if isOptR then sym.Raw.[(symSlot SymRegion.OptBase) + (retRepF - (int TypeRange.OptBase))] else retRepF
+            let innerRep = mlirRepTy sym innerR
+            let isNt = retAbi = (int AbiRetKind.NullTerminated)
+            let isMmap = retAbi = (int AbiRetKind.MmapLenParam)
+            let lenIdx = externRetLenParamOf flags
+            let z64 = freshSsa st
+            emitStr out st "    "; emitSsa out st z64; emitStr out st " = arith.constant 0 : i64\n"
+            let nz = freshSsa st
+            emitStr out st "    "; emitSsa out st nz; emitStr out st " = arith.cmpi ne, "; emitSsa out st rawR; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+            let ptrOk =
+                if isMmap then
+                    let m1 = freshSsa st
+                    emitStr out st "    "; emitSsa out st m1; emitStr out st " = arith.constant -1 : i64\n"
+                    let nn1 = freshSsa st
+                    emitStr out st "    "; emitSsa out st nn1; emitStr out st " = arith.cmpi ne, "; emitSsa out st rawR; emitStr out st ", "; emitSsa out st m1; emitStr out st " : i64\n"
+                    let both = freshSsa st
+                    emitStr out st "    "; emitSsa out st both; emitStr out st " = arith.andi "; emitSsa out st nz; emitStr out st ", "; emitSsa out st nn1; emitStr out st " : i1\n"
+                    both
+                else nz
+            let mutable lenSsa = z64
+            let isValid =
+                if isNt then ptrOk
+                else
+                    let lPn = ex.[pStart + lenIdx]
+                    let lpTy = ast.Ty.[lPn].Idx
+                    let lAbi = (ast.F3.[lPn].Idx >>> 4) &&& 15
+                    let pLenSsa = stk.[pBase + lenIdx]
+                    if isPassingRefTy lpTy then
+                        if isInRefTy lpTy && (lAbi = 1 || lAbi = 2) && stk.[tBase + lenIdx] >= 0 then
+                            let v32L = freshSsa st
+                            emitStr out st "    "; emitSsa out st v32L; emitStr out st " = memref.load "; emitSsa out st stk.[tBase + lenIdx]; emitStr out st "[] : memref<i32>\n"
+                            let v64L = freshSsa st
+                            emitStr out st "    "; emitSsa out st v64L
+                            if lAbi = 1 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
+                            emitSsa out st v32L; emitStr out st " : i32 to i64\n"
+                            lenSsa <- v64L
+                        else
+                            let ldLen = freshSsa st
+                            emitStr out st "    "; emitSsa out st ldLen; emitStr out st " = memref.load "; emitSsa out st pLenSsa; emitStr out st "[] : memref<i64>\n"
+                            lenSsa <- ldLen
+                    elif lAbi = 1 || lAbi = 2 then
+                        let v64L = freshSsa st
+                        emitStr out st "    "; emitSsa out st v64L
+                        if lAbi = 1 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
+                        emitSsa out st stk.[mBase + lenIdx]; emitStr out st " : i32 to i64\n"
+                        lenSsa <- v64L
+                    elif lAbi = 5 || lAbi = 6 then
+                        let v64L = freshSsa st
+                        emitStr out st "    "; emitSsa out st v64L
+                        if lAbi = 6 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
+                        emitSsa out st stk.[mBase + lenIdx]; emitStr out st " : i8 to i64\n"
+                        lenSsa <- v64L
+                    else
+                        lenSsa <- pLenSsa
+                    let lGe0 = freshSsa st
+                    emitStr out st "    "; emitSsa out st lGe0; emitStr out st " = arith.cmpi sge, "; emitSsa out st lenSsa; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
+                    let vAll = freshSsa st
+                    emitStr out st "    "; emitSsa out st vAll; emitStr out st " = arith.andi "; emitSsa out st ptrOk; emitStr out st ", "; emitSsa out st lGe0; emitStr out st " : i1\n"
+                    vAll
+            let resIf = freshSsa st
+            emitStr out st "    "; emitSsa out st resIf; emitStr out st " = scf.if "; emitSsa out st isValid; emitStr out st " -> ("
+            emitMlirType sym out st retTy
+            emitStr out st ") {\n"
+            let viewS = freshSsa st
+            emitStr out st "      "; emitSsa out st viewS; emitStr out st " = func.call "
+            if isNt then
+                if innerRep = (int PrimType.Str) then
+                    emitStr out st "@__clef_ffi_str_cstr("; emitSsa out st rawR; emitStr out st ") : (i64) -> memref<?xi8>\n"
+                else
+                    emitStr out st "@__clef_ffi_view_cstr("; emitSsa out st rawR; emitStr out st ") : (i64) -> memref<?xi8, strided<[1], offset: ?>>\n"
+            else
+                let cb = containerStorageBits sym innerRep
+                let helperSym = if cb = 8 then "@__clef_ffi_view_i8" elif cb = 16 then "@__clef_ffi_view_i16" elif cb = 32 then "@__clef_ffi_view_i32" else "@__clef_ffi_view_i64"
+                emitStr out st helperSym; emitStr out st "("; emitSsa out st rawR; emitStr out st ", "; emitSsa out st lenSsa; emitStr out st ") : (i64, i64) -> "
+                emitMlirType sym out st innerR
+                emitStr out st "\n"
+            if isOptR then
+                let packedV = emitPackToI64 sym out st 3 viewS innerR
+                let optMem = emitAllocI64Slots out st 3 2
+                let tag1 = emitConstI64 out st 3 1
+                emitStoreI64Slot out st 3 optMem 0 tag1
+                emitStoreI64Slot out st 3 optMem 1 packedV
+                emitStr out st "      scf.yield "; emitSsa out st optMem; emitStr out st " : memref<?xi64>\n"
+            else
+                emitStr out st "      scf.yield "; emitSsa out st viewS; emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+            emitStr out st "    } else {\n"
+            if isOptR then
+                let noneMem = emitAllocI64Slots out st 3 2
+                let tag0 = emitConstI64 out st 3 0
+                emitStoreI64Slot out st 3 noneMem 0 tag0
+                emitStoreI64Slot out st 3 noneMem 1 tag0
+                emitStr out st "      scf.yield "; emitSsa out st noneMem; emitStr out st " : memref<?xi64>\n"
+            else
+                let emptyV = emitZero sym out st 3 retTy
+                emitStr out st "      scf.yield "; emitSsa out st emptyV; emitStr out st " : "
+                emitMlirType sym out st retTy
+                emitStr out st "\n"
+            emitStr out st "    }\n"
+            emitStr out st "    func.return "; emitSsa out st resIf; emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
+        else
+            let widenedR =
+                if memRet then rawR
+                elif effRetAbi = (int AbiRetKind.U8) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
+                    ext
+                elif effRetAbi = (int AbiRetKind.I8) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i8 to i64\n"
+                    ext
+                elif effRetAbi = (int AbiRetKind.U16) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
+                    ext
+                elif effRetAbi = (int AbiRetKind.I16) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i16 to i64\n"
+                    ext
+                elif effRetAbi = (int AbiRetKind.U32) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extui "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
+                    ext
+                elif effRetAbi = (int AbiRetKind.I32) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
+                    ext
                 else rawR
-            elif isNullableCHandleOptTy sym retTy then
-                // Single-word C nullable handle return (`0 -> None`, `non-null -> Some ptr`).
-                let mem = emitAllocI64Slots out st 2 2
-                let z64 = emitConstI64 out st 2 0
-                let c1_64 = emitConstI64 out st 2 1
-                let nonNull = freshSsa st
-                emitStr out st "    "; emitSsa out st nonNull; emitStr out st " = arith.cmpi ne, "; emitSsa out st widenedR; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
-                let tag = freshSsa st
-                emitStr out st "    "; emitSsa out st tag; emitStr out st " = arith.select "; emitSsa out st nonNull; emitStr out st ", "; emitSsa out st c1_64; emitStr out st ", "; emitSsa out st z64; emitStr out st " : i64\n"
-                emitStoreI64Slot out st 2 mem 0 tag
-                emitStoreI64Slot out st 2 mem 1 widenedR
-                mem
-            else emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
-        emitStr out st "    func.return "
-        emitSsa out st finalR
-        emitStr out st " : "
-        emitMlirType sym out st retTy
-        emitStr out st "\n"
+            let finalR =
+                if memRet then
+                    if isAnyViewTy (mlirRepTy sym retTy) then
+                        let castR = freshSsa st
+                        emitStr out st "    "; emitSsa out st castR; emitStr out st " = memref.cast "; emitSsa out st rawR; emitStr out st " : memref<?xi64> to "
+                        emitMlirType sym out st retTy
+                        emitStr out st "\n"
+                        castR
+                    else rawR
+                else emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
+            emitStr out st "    func.return "
+            emitSsa out st finalR
+            emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
     emitStr out st "  }\n"
     st.[(stSlotIdx StateSlot.StkTop)] <- pBase
 
@@ -712,6 +917,60 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i32ref" "i32" "memref<?xi32>" out st
     if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i64ref" "i64" "memref<?xi64>" out st
+    let am = sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask]
+    if am <> 0 then
+        if (am &&& 1) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_relaxed_ref_i64(memref<i64>) -> i64\n"
+        if (am &&& 2) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_acquire_ref_i64(memref<i64>) -> i64\n"
+        if (am &&& 4) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_seqcst_ref_i64(memref<i64>) -> i64\n"
+        if (am &&& 8) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_relaxed_ref_i64(memref<i64>, i64) -> ()\n"
+        if (am &&& 16) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_release_ref_i64(memref<i64>, i64) -> ()\n"
+        if (am &&& 32) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_seqcst_ref_i64(memref<i64>, i64) -> ()\n"
+        if (am &&& 64) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_relaxed_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 128) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_acqrel_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 256) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_seqcst_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 512) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_relaxed_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 1024) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_acqrel_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 2048) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_seqcst_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 4096) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_acquire() -> ()\n"
+        if (am &&& 8192) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_release() -> ()\n"
+        if (am &&& 16384) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_seqcst() -> ()\n"
+        if (am &&& 32768) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index) -> i64\n"
+        if (am &&& 65536) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_acquire_at_i64(memref<?xi64, strided<[1], offset: ?>>, index) -> i64\n"
+        if (am &&& 131072) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index) -> i64\n"
+        if (am &&& 262144) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
+        if (am &&& 524288) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_release_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
+        if (am &&& 1048576) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
+    let fm = sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask]
+    if fm <> 0 then
+        if (fm &&& 1) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i8(i64, i64) -> memref<?xi8, strided<[1], offset: ?>>\n"
+        if (fm &&& 2) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_cstr(i64) -> memref<?xi8, strided<[1], offset: ?>>\n"
+        if (fm &&& 4) <> 0 then emitStr out st "  func.func private @__clef_ffi_str_cstr(i64) -> memref<?xi8>\n"
+        if (fm &&& 8) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i16(i64, i64) -> memref<?xi16, strided<[1], offset: ?>>\n"
+        if (fm &&& 16) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i32(i64, i64) -> memref<?xi32, strided<[1], offset: ?>>\n"
+        if (fm &&& 32) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i64(i64, i64) -> memref<?xi64, strided<[1], offset: ?>>\n"
+    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFnPtr] <> 0 then
+        let _sFnSig = sym.Core.FnSig
+        let fpCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
+        let mutable fpId = 0
+        while fpId < fpCnt && fpId < SYM_FNPTR_CAP do
+            let usedWord = sym.Raw.[(symSlot SymRegion.FnPtrUsedBase) + (fpId >>> 5)]
+            let sigTy = sym.Raw.[(symSlot SymRegion.FnPtrBase) + fpId]
+            if (usedWord &&& (1 <<< (fpId &&& 31))) <> 0 && sigTy >= (int TypeRange.FnBase) && sigTy < (int TypeRange.TvarBase) then
+                let so = sigTy - (int TypeRange.FnBase)
+                let pCnt = _sFnSig.ParamCnt.[so]
+                let retTy = _sFnSig.RetTy.[so]
+                emitStr out st "  func.func private @__clef_fnptr_c_"
+                emitInt out st fpId
+                emitStr out st "(("
+                let mutable pi = 0
+                while pi < pCnt do
+                    if pi > 0 then emitStr out st ", "
+                    emitMlirType sym out st (phgFnParamTy sym so pi)
+                    pi <- pi + 1
+                emitStr out st ") -> "
+                emitMlirType sym out st retTy
+                emitStr out st ") -> i64\n"
+            fpId <- fpId + 1
     if st.[(stSlotIdx StateSlot.UseFmtInt)] <> 0 then
         if not emitDefs then
             emitStr out st "  func.func private @__phg_format_int(i64) -> memref<?xi8>\n"

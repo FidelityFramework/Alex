@@ -353,6 +353,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let wantTag = ast.F5.[o]
             let tagS =
                 if isTagOnlyDuTy sym scrutTy then scrutS
+                elif isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
                 else emitLoadI64Slot out st indent scrutS 0
             let wt = emitConstI64 out st indent wantTag
             let cmp = freshSsa st
@@ -493,68 +494,105 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         let sStart = ast.F2.[o].Idx
         let sCnt = ast.F3.[o].Idx
         let wantTag = ast.F5.[o]
-        let tagS = emitLoadI64Slot out st indent scrutS 0
-        let wt = freshSsa st
-        emitIndent out st indent
-        emitSsa out st wt
-        emitStr out st " = arith.constant "
-        emitInt out st wantTag
-        emitStr out st " : i64\n"
-        let tagOk = freshSsa st
-        emitIndent out st indent
-        emitSsa out st tagOk
-        emitStr out st " = arith.cmpi eq, "
-        emitSsa out st tagS
-        emitStr out st ", "
-        emitSsa out st wt
-        emitStr out st " : i64\n"
-        if sCnt = 0 then
-            tagOk
-        else
-            let res = freshSsa st
+        if isNicheOptCHandleTy sym scrutTy then
+            let c0 = emitConstI64 out st indent 0
+            let tagOk = freshSsa st
             emitIndent out st indent
-            emitSsa out st res
-            emitStr out st " = scf.if "
             emitSsa out st tagOk
-            emitStr out st " -> (i1) {\n"
-            let mutable acc = freshSsa st
-            emitIndent out st (indent + 1)
-            emitSsa out st acc
-            emitStr out st " = arith.constant true\n"
-            let mutable i = 0
-            while i < sCnt do
-                let subP = ex.[sStart + i]
+            if wantTag = 0 then emitStr out st " = arith.cmpi eq, "
+            else emitStr out st " = arith.cmpi ne, "
+            emitSsa out st scrutS
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            if sCnt = 0 then tagOk
+            else
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = scf.if "
+                emitSsa out st tagOk
+                emitStr out st " -> (i1) {\n"
+                let subP = ex.[sStart]
                 let subTy = ast.Ty.[subP].Idx
-                let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
-                let elemS = emitUnpackFromI64 sym out st (indent + 1) raw subTy
-                let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st phgNodes out
-                let nxt = freshSsa st
+                let subOk = emitPatternTest subP scrutS subTy (indent + 1) src tok ast ex sym st phgNodes out
                 emitIndent out st (indent + 1)
-                emitSsa out st nxt
-                emitStr out st " = arith.andi "
-                emitSsa out st acc
-                emitStr out st ", "
+                emitStr out st "scf.yield "
                 emitSsa out st subOk
                 emitStr out st " : i1\n"
-                acc <- nxt
-                i <- i + 1
-            emitIndent out st (indent + 1)
-            emitStr out st "scf.yield "
-            emitSsa out st acc
-            emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let fS = emitConstBool out st (indent + 1) false
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st fS
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res
+        else
+            let tagS = emitLoadI64Slot out st indent scrutS 0
+            let wt = freshSsa st
             emitIndent out st indent
-            emitStr out st "} else {\n"
-            let fS = freshSsa st
-            emitIndent out st (indent + 1)
-            emitSsa out st fS
-            emitStr out st " = arith.constant false\n"
-            emitIndent out st (indent + 1)
-            emitStr out st "scf.yield "
-            emitSsa out st fS
-            emitStr out st " : i1\n"
+            emitSsa out st wt
+            emitStr out st " = arith.constant "
+            emitInt out st wantTag
+            emitStr out st " : i64\n"
+            let tagOk = freshSsa st
             emitIndent out st indent
-            emitStr out st "}\n"
-            res
+            emitSsa out st tagOk
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tagS
+            emitStr out st ", "
+            emitSsa out st wt
+            emitStr out st " : i64\n"
+            if sCnt = 0 then
+                tagOk
+            else
+                let res = freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = scf.if "
+                emitSsa out st tagOk
+                emitStr out st " -> (i1) {\n"
+                let mutable acc = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st acc
+                emitStr out st " = arith.constant true\n"
+                let mutable i = 0
+                while i < sCnt do
+                    let subP = ex.[sStart + i]
+                    let subTy = ast.Ty.[subP].Idx
+                    let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
+                    let elemS = emitUnpackFromI64 sym out st (indent + 1) raw subTy
+                    let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st phgNodes out
+                    let nxt = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st nxt
+                    emitStr out st " = arith.andi "
+                    emitSsa out st acc
+                    emitStr out st ", "
+                    emitSsa out st subOk
+                    emitStr out st " : i1\n"
+                    acc <- nxt
+                    i <- i + 1
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st acc
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let fS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st fS
+                emitStr out st " = arith.constant false\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st fS
+                emitStr out st " : i1\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res
     | NodeKind.PatOr ->
         let dp = phgGetDispatchPlan phgNodes (pid + 1)
         let pSlot = phgGetPlanSlot phgNodes (pid + 1)
@@ -565,7 +603,8 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let mask = _sMatchPlan.Mask.[po]
             let dom = _sMatchPlan.Aux.[po] &&& 3
             let tagS =
-                if dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                if dom = 2 && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                elif dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                 else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
             let cMin = emitConstI64 out st indent minT
             let off = freshSsa st
@@ -638,7 +677,8 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let leafCnt = aux >>> 2
             let dom = aux &&& 3
             let tagS =
-                if dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                if dom = 2 && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                elif dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                 else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
             let vS = freshSsa st
             emitIndent out st indent
@@ -1027,14 +1067,20 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
     elif k = (int NodeKind.PatCtor) then
         let sStart = ast.F2.[o].Idx
         let sCnt = ast.F3.[o].Idx
-        let mutable i = 0
-        while i < sCnt do
-            let subP = ex.[sStart + i]
-            let subTy = ast.Ty.[subP].Idx
-            let raw = emitLoadI64Slot out st indent scrutS (i + 1)
-            let elemS = emitUnpackFromI64 sym out st indent raw subTy
-            emitPatternBind subP elemS subTy indent src tok ast ex sym st out
-            i <- i + 1
+        if isNicheOptCHandleTy sym scrutTy then
+            if sCnt > 0 then
+                let subP = ex.[sStart]
+                let subTy = ast.Ty.[subP].Idx
+                emitPatternBind subP scrutS subTy indent src tok ast ex sym st out
+        else
+            let mutable i = 0
+            while i < sCnt do
+                let subP = ex.[sStart + i]
+                let subTy = ast.Ty.[subP].Idx
+                let raw = emitLoadI64Slot out st indent scrutS (i + 1)
+                let elemS = emitUnpackFromI64 sym out st indent raw subTy
+                emitPatternBind subP elemS subTy indent src tok ast ex sym st out
+                i <- i + 1
     elif k = (int NodeKind.PatArr) then
         let pStart = ast.F1.[o].Idx
         let pCnt = ast.F2.[o].Idx

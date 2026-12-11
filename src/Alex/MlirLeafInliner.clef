@@ -630,7 +630,14 @@ let rec mlScanMutVars
             let rhsUnsafe = inUnsafe || op = (int TokenKind.And) || op = (int TokenKind.Or)
             mlScanMutVars ast.F3.[o].Idx rhsUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
         | NodeKind.Unary ->
-            mlScanMutVars ast.F2.[o].Idx inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
+            let subN = ast.F2.[o].Idx
+            if ast.F1.[o].Idx = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Var) then
+                let ti = ast.F1.[subN].Idx
+                if ti >= 0 then
+                    let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+                    if li >= 0 && li < preLocCnt then
+                        flags.[li] <- flags.[li] ||| 2
+            mlScanMutVars subN inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
         | NodeKind.Index ->
             mlScanMutVars ast.F1.[o].Idx inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
             mlScanMutVars ast.F2.[o].Idx inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
@@ -667,7 +674,16 @@ let rec mlScanMutVars
                 mlScanMutVars ex.[fStart + i * 2 + 1] inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
                 i <- i + 1
         | NodeKind.Call ->
-            if ast.F4.[o].Idx = (int CallKind.User) then
+            let ckC = ast.F4.[o].Idx
+            if (ckC = (int CallKind.AtomicLoad) || ckC = (int CallKind.AtomicStore) || ckC = (int CallKind.AtomicFetchAdd) || ckC = (int CallKind.AtomicExchange)) && ast.F3.[o].Idx >= 1 then
+                let a0 = ex.[ast.F2.[o].Idx]
+                if a0 >= 0 && (int ast.Kind.[a0]) = (int NodeKind.Var) then
+                    let tiA0 = ast.F1.[a0].Idx
+                    if tiA0 >= 0 then
+                        let liA0 = findLocal src sym st (tokStart tok tiA0) (tokLen tok tiA0)
+                        if liA0 >= 0 && liA0 < preLocCnt then
+                            flags.[liA0] <- flags.[liA0] ||| 2
+            if ckC = (int CallKind.User) then
                 let lfi = ast.F5.[o]
                 if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then
                     let lamId = sym.Core.Fn.Aux.[lfi]

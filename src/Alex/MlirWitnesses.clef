@@ -122,12 +122,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             else
                 let vk = toVarKind ast.F4.[o].Idx
                 if vk = VarKind.OptionNone then
-                    // None (Option tag 0)
-                    let mem = emitAllocI64Slots out st indent 2
-                    let z = emitZero sym out st indent (int PrimType.Int)
-                    emitStoreI64Slot out st indent mem 0 z
-                    emitStoreI64Slot out st indent mem 1 z
-                    mem
+                    // None (Option tag 0); niche Option<CHandle<'T>> uses NULL (0 : i64) with zero allocation
+                    if isNicheOptCHandleTy sym ty then
+                        emitConstI64 out st indent 0
+                    else
+                        let mem = emitAllocI64Slots out st indent 2
+                        let z = emitZero sym out st indent (int PrimType.Int)
+                        emitStoreI64Slot out st indent mem 0 z
+                        emitStoreI64Slot out st indent mem 1 z
+                        mem
                 elif vk = VarKind.NullaryDu then
                     // Nullary DU constructor: unboxed scalar `i64` for tag-only DUs, stack/heap memref for payload DUs
                     let dci = ast.F5.[o]
@@ -650,6 +653,32 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let isSsaA = (sInfoA >>> 31) &&& 1
                     if isMutA <> 0 && isBoxA = 0 && isSsaA = 0 then
                         sInfoA &&& 268435455
+                    elif isMutA <> 0 && isBoxA <> 0 && isPassingRefTy ty && (let ra = mlirRepTy sym (passingRefElemTy sym ty) in ra = (int PrimType.Int) || isCHandleTy ra || isFnPtrTy ra || isNicheOptCHandleTy sym ra) then
+                        let svB = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st svB
+                        emitStr out st " = memref.subview "
+                        emitSsa out st (sInfoA &&& 268435455)
+                        emitStr out st "[0] [1] [1] : memref<?xi64> to memref<i64>\n"
+                        svB
+                    elif isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
+                        let valA = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
+                        let elemA = passingRefElemTy sym ty
+                        let slotA = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st slotA
+                        emitStr out st " = memref.alloca() : memref<"
+                        emitMlirType sym out st elemA
+                        emitStr out st ">\n"
+                        emitIndent out st indent
+                        emitStr out st "memref.store "
+                        emitSsa out st valA
+                        emitStr out st ", "
+                        emitSsa out st slotA
+                        emitStr out st "[] : memref<"
+                        emitMlirType sym out st elemA
+                        emitStr out st ">\n"
+                        slotA
                     else
                         emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
                 else
@@ -1117,18 +1146,25 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let aS = emitExpr ex.[tupStart + ti] indent src tok ast ex stk sym strBuf st phgNodes out
                     pushStk stk st aS
                     ti <- ti + 1
+            elif ck = (int CallKind.FnPtrOfFunction) then
+                ()
             else
                 let isUsrC = ck = (int CallKind.User) || ck = (int CallKind.FnLambda)
                 let usrFi = if isUsrC then ast.F5.[o] else -1
                 let usrPStart = if usrFi >= 0 && usrFi < _sFn.ParamStart.Length then _sFn.ParamStart.[usrFi] else -1
                 let usrPCnt = if usrFi >= 0 && usrFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[usrFi] else 0
+                let isAtomicRefC =
+                    ck = (int CallKind.AtomicLoad) || ck = (int CallKind.AtomicStore)
+                    || ck = (int CallKind.AtomicFetchAdd) || ck = (int CallKind.AtomicExchange)
                 let mutable i = 0
                 while i < argCnt do
                     let argN = ex.[argStart + i]
                     let mutable refSlotS = -1
-                    if usrPStart >= 0 && i < usrPCnt && argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Var) then
-                        let fpTy = ast.Ty.[ex.[usrPStart + i]].Idx
-                        if isPassingRefTy fpTy then
+                    if argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Var) then
+                        let wantRefSlot =
+                            (usrPStart >= 0 && i < usrPCnt && isPassingRefTy ast.Ty.[ex.[usrPStart + i]].Idx)
+                            || (i = 0 && isAtomicRefC)
+                        if wantRefSlot then
                             let tiR = ast.F1.[argN].Idx
                             let nsR = if tiR >= 0 then tokStart tok tiR else tiR
                             let nlR = if tiR >= 0 then tokLen tok tiR else 0
@@ -1137,6 +1173,14 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 let sInfoR = _sLoc.SlotInfo.[liR]
                                 if ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) = 0 && ((sInfoR >>> 31) &&& 1) = 0 then
                                     refSlotS <- sInfoR &&& 268435455
+                                elif ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) <> 0 && (let rr = mlirRepTy sym _sLoc.Ty.[liR] in rr = (int PrimType.Int) || isCHandleTy rr || isFnPtrTy rr || isNicheOptCHandleTy sym rr) then
+                                    let svR = freshSsa st
+                                    emitIndent out st indent
+                                    emitSsa out st svR
+                                    emitStr out st " = memref.subview "
+                                    emitSsa out st (sInfoR &&& 268435455)
+                                    emitStr out st "[0] [1] [1] : memref<?xi64> to memref<i64>\n"
+                                    refSlotS <- svR
                     let aS =
                         if refSlotS >= 0 then refSlotS
                         else emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -1373,13 +1417,16 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
             | CallKind.CtorSome ->
-                let mem = emitAllocI64Slots out st indent 2
-                let t1 = emitConstI64 out st indent 1
-                emitStoreI64Slot out st indent mem 0 t1
-                let aTy = ast.Ty.[ex.[argStart]].Idx
-                let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
-                emitStoreI64Slot out st indent mem 1 pS
-                res <- mem
+                if isNicheOptCHandleTy sym ty then
+                    res <- stk.[baseTop]
+                else
+                    let mem = emitAllocI64Slots out st indent 2
+                    let t1 = emitConstI64 out st indent 1
+                    emitStoreI64Slot out st indent mem 0 t1
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
+                    emitStoreI64Slot out st indent mem 1 pS
+                    res <- mem
             | CallKind.CtorOk ->
                 let mem = emitAllocI64Slots out st indent 2
                 let t0 = emitConstI64 out st indent 0
@@ -1440,56 +1487,91 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         pi <- pi + 1
                 res <- mem
             | CallKind.OptIssome | CallKind.OptIsnone | CallKind.ResIsok | CallKind.ResIserr ->
-                let wantTag = if ck = (int CallKind.OptIssome) || ck = (int CallKind.ResIserr) then 1 else 0
-                let tagS = emitLoadI64Slot out st indent stk.[baseTop] 0
-                let wt = emitConstI64 out st indent wantTag
-                res <- freshSsa st
-                emitIndent out st indent
-                emitSsa out st res
-                emitStr out st " = arith.cmpi eq, "
-                emitSsa out st tagS
-                emitStr out st ", "
-                emitSsa out st wt
-                emitStr out st " : i64\n"
+                let optArgTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
+                if (ck = (int CallKind.OptIssome) || ck = (int CallKind.OptIsnone)) && isNicheOptCHandleTy sym optArgTy then
+                    let c0 = emitConstI64 out st indent 0
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    if ck = (int CallKind.OptIssome) then emitStr out st " = arith.cmpi ne, "
+                    else emitStr out st " = arith.cmpi eq, "
+                    emitSsa out st stk.[baseTop]
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : i64\n"
+                else
+                    let wantTag = if ck = (int CallKind.OptIssome) || ck = (int CallKind.ResIserr) then 1 else 0
+                    let tagS = emitLoadI64Slot out st indent stk.[baseTop] 0
+                    let wt = emitConstI64 out st indent wantTag
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.cmpi eq, "
+                    emitSsa out st tagS
+                    emitStr out st ", "
+                    emitSsa out st wt
+                    emitStr out st " : i64\n"
             | CallKind.OptDefault ->
                 let defS = stk.[baseTop]
                 let optS = stk.[baseTop + 1]
-                let tagS = emitLoadI64Slot out st indent optS 0
-                let c1 = emitConstI64 out st indent 1
-                let isSome = freshSsa st
-                emitIndent out st indent
-                emitSsa out st isSome
-                emitStr out st " = arith.cmpi eq, "
-                emitSsa out st tagS
-                emitStr out st ", "
-                emitSsa out st c1
-                emitStr out st " : i64\n"
-                res <- freshSsa st
-                emitIndent out st indent
-                emitSsa out st res
-                emitStr out st " = scf.if "
-                emitSsa out st isSome
-                emitStr out st " -> ("
-                emitMlirType sym out st ty
-                emitStr out st ") {\n"
-                let raw = emitLoadI64Slot out st (indent + 1) optS 1
-                let unp = emitUnpackFromI64 sym out st (indent + 1) raw ty
-                emitIndent out st (indent + 1)
-                emitStr out st "scf.yield "
-                emitSsa out st unp
-                emitStr out st " : "
-                emitMlirType sym out st ty
-                emitStr out st "\n"
-                emitIndent out st indent
-                emitStr out st "} else {\n"
-                emitIndent out st (indent + 1)
-                emitStr out st "scf.yield "
-                emitSsa out st defS
-                emitStr out st " : "
-                emitMlirType sym out st ty
-                emitStr out st "\n"
-                emitIndent out st indent
-                emitStr out st "}\n"
+                let optArgTy = if argCnt >= 2 then ast.Ty.[ex.[argStart + 1]].Idx else (int PrimType.Unknown)
+                if isNicheOptCHandleTy sym optArgTy then
+                    let c0 = emitConstI64 out st indent 0
+                    let isSome = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st isSome
+                    emitStr out st " = arith.cmpi ne, "
+                    emitSsa out st optS
+                    emitStr out st ", "
+                    emitSsa out st c0
+                    emitStr out st " : i64\n"
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = arith.select "
+                    emitSsa out st isSome
+                    emitStr out st ", "
+                    emitSsa out st optS
+                    emitStr out st ", "
+                    emitSsa out st defS
+                    emitStr out st " : i64\n"
+                else
+                    let tagS = emitLoadI64Slot out st indent optS 0
+                    let c1 = emitConstI64 out st indent 1
+                    let isSome = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st isSome
+                    emitStr out st " = arith.cmpi eq, "
+                    emitSsa out st tagS
+                    emitStr out st ", "
+                    emitSsa out st c1
+                    emitStr out st " : i64\n"
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = scf.if "
+                    emitSsa out st isSome
+                    emitStr out st " -> ("
+                    emitMlirType sym out st ty
+                    emitStr out st ") {\n"
+                    let raw = emitLoadI64Slot out st (indent + 1) optS 1
+                    let unp = emitUnpackFromI64 sym out st (indent + 1) raw ty
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield "
+                    emitSsa out st unp
+                    emitStr out st " : "
+                    emitMlirType sym out st ty
+                    emitStr out st "\n"
+                    emitIndent out st indent
+                    emitStr out st "} else {\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "scf.yield "
+                    emitSsa out st defS
+                    emitStr out st " : "
+                    emitMlirType sym out st ty
+                    emitStr out st "\n"
+                    emitIndent out st indent
+                    emitStr out st "}\n"
             | CallKind.Fst | CallKind.Snd ->
                 let slotIdx = if ck = (int CallKind.Fst) then 0 else 1
                 let raw = emitLoadI64Slot out st indent stk.[baseTop] slotIdx
@@ -4542,6 +4624,202 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "#1, "
                 emitSsa out st c0I64
                 emitStr out st " : i64\n"
+            | CallKind.NativeZeroed ->
+                if not (isMemRefTy sym (mlirRepTy sym ty)) then
+                    res <- emitZero sym out st indent ty
+                else
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    res <- emitZero sym out st indent ty
+            | CallKind.AtomicLoad ->
+                let ord = ast.F5.[o]
+                let symName =
+                    if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_load_relaxed_ref_i64"
+                    elif ord = (int AtomicOrder.Acquire) then "@__clef_atomic_load_acquire_ref_i64"
+                    else "@__clef_atomic_load_seqcst_ref_i64"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ") : (memref<i64>) -> i64\n"
+            | CallKind.AtomicStore ->
+                let ord = ast.F5.[o]
+                let symName =
+                    if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_store_relaxed_ref_i64"
+                    elif ord = (int AtomicOrder.Release) then "@__clef_atomic_store_release_ref_i64"
+                    else "@__clef_atomic_store_seqcst_ref_i64"
+                let valS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                emitIndent out st indent
+                emitStr out st "func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ", "
+                emitSsa out st valS
+                emitStr out st ") : (memref<i64>, i64) -> ()\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
+                let ord = ast.F5.[o]
+                let isAdd = ck = (int CallKind.AtomicFetchAdd)
+                let symName =
+                    if isAdd then
+                        if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_fetch_add_relaxed_ref_i64"
+                        elif ord = (int AtomicOrder.AcquireRelease) then "@__clef_atomic_fetch_add_acqrel_ref_i64"
+                        else "@__clef_atomic_fetch_add_seqcst_ref_i64"
+                    else
+                        if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_xchg_relaxed_ref_i64"
+                        elif ord = (int AtomicOrder.AcquireRelease) then "@__clef_atomic_xchg_acqrel_ref_i64"
+                        else "@__clef_atomic_xchg_seqcst_ref_i64"
+                let valS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ", "
+                emitSsa out st valS
+                emitStr out st ") : (memref<i64>, i64) -> i64\n"
+            | CallKind.AtomicFence ->
+                let ord = ast.F5.[o]
+                let symName =
+                    if ord = (int AtomicOrder.Acquire) then "@__clef_atomic_fence_acquire"
+                    elif ord = (int AtomicOrder.Release) then "@__clef_atomic_fence_release"
+                    else "@__clef_atomic_fence_seqcst"
+                emitIndent out st indent
+                emitStr out st "func.call "
+                emitStr out st symName
+                emitStr out st "() : () -> ()\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.AtomicLoadAt ->
+                let ord = ast.F5.[o]
+                let bTy = ast.Ty.[ex.[argStart]].Idx
+                let viewTyStr = "memref<?xi64, strided<[1], offset: ?>>"
+                let viewS =
+                    if isAnyViewTy (mlirRepTy sym bTy) then stk.[baseTop]
+                    else
+                        let cs = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cs
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop]
+                        emitStr out st " : "
+                        emitMlirType sym out st bTy
+                        emitStr out st " to "
+                        emitStr out st viewTyStr
+                        emitStr out st "\n"
+                        cs
+                let idx64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st idx64
+                emitStr out st " : i64 to index\n"
+                let symName =
+                    if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_load_relaxed_at_i64"
+                    elif ord = (int AtomicOrder.Acquire) then "@__clef_atomic_load_acquire_at_i64"
+                    else "@__clef_atomic_load_seqcst_at_i64"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st viewS
+                emitStr out st ", "
+                emitSsa out st idxS
+                emitStr out st ") : ("
+                emitStr out st viewTyStr
+                emitStr out st ", index) -> i64\n"
+            | CallKind.AtomicStoreAt ->
+                let ord = ast.F5.[o]
+                let bTy = ast.Ty.[ex.[argStart]].Idx
+                let viewTyStr = "memref<?xi64, strided<[1], offset: ?>>"
+                let viewS =
+                    if isAnyViewTy (mlirRepTy sym bTy) then stk.[baseTop]
+                    else
+                        let cs = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cs
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop]
+                        emitStr out st " : "
+                        emitMlirType sym out st bTy
+                        emitStr out st " to "
+                        emitStr out st viewTyStr
+                        emitStr out st "\n"
+                        cs
+                let idx64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st idx64
+                emitStr out st " : i64 to index\n"
+                let valS = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Int)
+                let symName =
+                    if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_store_relaxed_at_i64"
+                    elif ord = (int AtomicOrder.Release) then "@__clef_atomic_store_release_at_i64"
+                    else "@__clef_atomic_store_seqcst_at_i64"
+                emitIndent out st indent
+                emitStr out st "func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st viewS
+                emitStr out st ", "
+                emitSsa out st idxS
+                emitStr out st ", "
+                emitSsa out st valS
+                emitStr out st ") : ("
+                emitStr out st viewTyStr
+                emitStr out st ", index, i64) -> ()\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.FnPtrOfFunction ->
+                let targetFi = ast.F5.[o]
+                let fpTy = mlirRepTy sym ty
+                if targetFi >= 0 && isFnPtrTy fpTy then
+                    let fpId = fpTy - (int TypeRange.FnPtrBase)
+                    let sigTy = fnPtrSigTy sym fpTy
+                    let so = sigTy - (int TypeRange.FnBase)
+                    let pCnt = _sFnSig.ParamCnt.[so]
+                    let retTy = _sFnSig.RetTy.[so]
+                    let fnS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st fnS
+                    emitStr out st " = func.constant "
+                    emitFnSymName targetFi src sym out st
+                    emitStr out st " : ("
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        if pi > 0 then emitStr out st ", "
+                        emitMlirType sym out st (phgFnParamTy sym so pi)
+                        pi <- pi + 1
+                    emitStr out st ") -> "
+                    emitMlirType sym out st retTy
+                    emitStr out st "\n"
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = func.call @__clef_fnptr_c_"
+                    emitInt out st fpId
+                    emitStr out st "("
+                    emitSsa out st fnS
+                    emitStr out st ") : (("
+                    let mutable pi2 = 0
+                    while pi2 < pCnt do
+                        if pi2 > 0 then emitStr out st ", "
+                        emitMlirType sym out st (phgFnParamTy sym so pi2)
+                        pi2 <- pi2 + 1
+                    emitStr out st ") -> "
+                    emitMlirType sym out st retTy
+                    emitStr out st ") -> i64\n"
+                else
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                    res <- emitConstI64 out st indent 0
             | _ ->
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 res <- emitZero sym out st indent ty
@@ -4897,7 +5175,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let isDu = (aux &&& 2) <> 0
                 let defVal = sym.Raw.[(symSlot SymRegion.MatchLutBase) + lutOff + spanLen]
                 let tagS =
-                    if isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                    if isDu && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                    elif isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                     else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                 let cMin = emitConstI64 out st indent minT
                 let off = freshSsa st
@@ -4972,7 +5251,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let spanLen = aux >>> 2
                         let isDu = (aux &&& 2) <> 0
                         let tagS =
-                            if isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                            if isDu && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                            elif isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                             else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                         let cMin = emitConstI64 out st indent minT
                         let off = freshSsa st
@@ -5044,7 +5324,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         iS
                     else
                         let tagS =
-                            if scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
+                            if isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                            elif scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                             else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                         let iS = freshSsa st
                         emitIndent out st indent

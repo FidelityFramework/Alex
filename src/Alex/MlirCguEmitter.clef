@@ -418,7 +418,7 @@ let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     let cSymTok = _sFn.Aux.[fo]
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
-    let retAbi = (flags >>> 8) &&& 255
+    let retAbi = externRetAbiOf flags
     let cArgCnt = if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit) then 0 else pCnt
     emitStr out st "  func.func private @"
     emitSlice out st src (tokStart tok cSymTok + 1) (tokLen tok cSymTok - 2)
@@ -850,7 +850,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     let mutable fi = 0
     while fi < fnCnt do
         let flags = _sFn.Flags.[fi]
-        if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) then
+        if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.JsExtern) && not (hasFnFlag flags FnFlag.JsBridge) then
             if findCanonicalExternFi fi src tok sym = fi then
                 emitExternCDecl fi src tok ast ex sym st out
         fi <- fi + 1
@@ -923,6 +923,8 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
         if hasFnFlag flags FnFlag.Unreachable then
             // Soft-delete Reachable bitset dead-function elision (dense SoA indices preserved!)
             ()
+        elif hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge then
+            st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
         elif hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Erased) then
             emitExternWrapper fi2 src tok ast ex stk sym st out
         elif hasFnFlag flags FnFlag.Erased || hasFnFlag flags FnFlag.GenericTmpl then
@@ -1021,7 +1023,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
         cguNext.[fi] <- off
         if fi < _sFn.Flags.Length then
             let fl = _sFn.Flags.[fi]
-            if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && extCnt < externFns.Length then
+            if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.JsExtern) && not (hasFnFlag fl FnFlag.JsBridge) && extCnt < externFns.Length then
                 externFns.[extCnt] <- fi
                 extCnt <- extCnt + 1
             if chosen >= 0 && chosen <= fileCnt && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
@@ -1163,20 +1165,24 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Call ->
             let ck = toCallKind ast.F4.[o].Idx
-            if ck = CallKind.User || ck = CallKind.FnLambda then
+            if ck = CallKind.FnPtrOfFunction then
                 let fi = ast.F5.[o]
                 if fi >= 0 && fi < usedFn.Length then usedFn.[fi] <- 1
-            elif ck = CallKind.FnIndirect then
-                let sid = ast.F5.[o]
-                if sid >= 0 && sid < usedSig.Length then usedSig.[sid] <- 1
-            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            let s = ast.F2.[o].Idx
-            let cnt = ast.F3.[o].Idx
-            let mutable i = 0
-            while i < cnt do
-                if s >= 0 && s + i < ex.Length then
-                    mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-                i <- i + 1
+            else
+                if ck = CallKind.User || ck = CallKind.FnLambda then
+                    let fi = ast.F5.[o]
+                    if fi >= 0 && fi < usedFn.Length then usedFn.[fi] <- 1
+                elif ck = CallKind.FnIndirect then
+                    let sid = ast.F5.[o]
+                    if sid >= 0 && sid < usedSig.Length then usedSig.[sid] <- 1
+                mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                let s = ast.F2.[o].Idx
+                let cnt = ast.F3.[o].Idx
+                let mutable i = 0
+                while i < cnt do
+                    if s >= 0 && s + i < ex.Length then
+                        mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    i <- i + 1
         | NodeKind.Match ->
             let dp = phgGetDispatchPlan phgNodes (nid + 1)
             let pSlot = phgGetPlanSlot phgNodes (nid + 1)
@@ -1466,7 +1472,9 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         while curF >= 0 && curF < cguNext.Length do
             if curF < _sFn.Flags.Length then
                 let flags = _sFn.Flags.[curF]
-                if hasFnFlag flags FnFlag.Extern then
+                if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge then
+                    st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+                elif hasFnFlag flags FnFlag.Extern then
                     emitExternWrapper curF src tok ast ex stk sym st out
                 else
                     emitOneFnDef curF src tok ast ex stk sym strBuf st phgNodes out
