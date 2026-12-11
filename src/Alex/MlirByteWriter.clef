@@ -89,7 +89,7 @@ end =
         let rty = mlirRepTy sym ty
         rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
 
-    let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
+    let emitMlirValueType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
         elif rty = (int PrimType.Bool) then emitStr out st "i1"
@@ -110,6 +110,21 @@ end =
             emitStr out st ">"
         elif isI64MemRefTy sym rty then emitStr out st "memref<?xi64>"
         else emitStr out st "i64"
+
+    let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
+        let rty = mlirRepTy sym ty
+        if isPassingRefTy rty then
+            let elem = passingRefElemTy sym rty
+            if isMemRefTy sym elem then
+                emitStr out st "memref<1x"
+                emitMlirValueType sym out st elem
+                emitStr out st ">"
+            else
+                emitStr out st "memref<"
+                emitMlirValueType sym out st elem
+                emitStr out st ">"
+        else
+            emitMlirValueType sym out st rty
 
     let isUnsignedTy (sym: SymStore) (ty: int) : bool =
         let _sEnum = sym.Ext.Enum
@@ -319,6 +334,7 @@ end =
             emitMlirType sym out st rDst
             emitStr out st "\n"
             r
+        elif isPassingRefTy rSrc || isPassingRefTy rDst then ssa
         elif isMemRefTy sym rSrc || isMemRefTy sym rDst then ssa
         elif isFloatTy rSrc && not (isFloatTy rDst) then
             let r = freshSsa st
