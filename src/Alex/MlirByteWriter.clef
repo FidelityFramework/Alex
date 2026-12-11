@@ -41,6 +41,8 @@ module MlirByteWriterImpl : signature
     val emitPackToI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int
     val emitInlineUnbox (chunkBase: string) (memTy: string) (out: int array) (st: int array) (indent: int) (idSsa: int) : int
     val emitUnpackFromI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : int
+    val isBoxedContainerElem (sym: SymStore) (arrTy: int) : bool
+    val emitCloneBoxedI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (idSsa: int) (elemTy: int) : int
     val emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
     val emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
     val emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int
@@ -529,6 +531,51 @@ end =
             r
         else
             ssa
+
+    let isBoxedElemRepTy (sym: SymStore) (et: int) : bool =
+        let rty = mlirRepTy sym et
+        isAnyViewTy rty || rty = (int PrimType.Str) || isAnyArrTyPhg rty || isI64MemRefTy sym rty
+
+    let isBoxedContainerElem (sym: SymStore) (arrTy: int) : bool =
+        if arrTy = (int PrimType.StrArr) then true
+        elif (isGenericArrTy arrTy || isAnyViewTy arrTy) && containerStorageBits sym arrTy = 64 then
+            isBoxedElemRepTy sym (contiguousElemTy sym arrTy)
+        else false
+
+    /// Clone a boxed `i64` container slot handle into a fresh box slot (preserving `<= 0` zero-sentinel slots).
+    /// Prevents use-after-free / double-free when shallow-copying `string array` or boxed-ref arrays whose source
+    /// slots are reclaimed via `@__phg_free_box_ref` (BUG-074).
+    let emitCloneBoxedI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (idSsa: int) (elemTy: int) : int =
+        let z64 = emitConstI64 out st indent 0
+        let isPos = freshSsa st
+        emitIndent out st indent
+        emitSsa out st isPos
+        emitStr out st " = arith.cmpi sgt, "
+        emitSsa out st idSsa
+        emitStr out st ", "
+        emitSsa out st z64
+        emitStr out st " : i64\n"
+        let res = freshSsa st
+        emitIndent out st indent
+        emitSsa out st res
+        emitStr out st " = scf.if "
+        emitSsa out st isPos
+        emitStr out st " -> (i64) {\n"
+        let unboxed = emitUnpackFromI64 sym out st (indent + 1) idSsa elemTy
+        let reboxed = emitPackToI64 sym out st (indent + 1) unboxed elemTy
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st reboxed
+        emitStr out st " : i64\n"
+        emitIndent out st indent
+        emitStr out st "} else {\n"
+        emitIndent out st (indent + 1)
+        emitStr out st "scf.yield "
+        emitSsa out st idSsa
+        emitStr out st " : i64\n"
+        emitIndent out st indent
+        emitStr out st "}\n"
+        res
 
     let emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
         let nS = emitConstIdx out st indent cnt

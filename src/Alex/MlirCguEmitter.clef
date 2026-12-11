@@ -1118,7 +1118,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
                 cguHead.[g] <- rfi
         rfi <- rfi - 1
 
-let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNodesSoA) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (overflowFlag: int array) (depth: int) : unit =
+let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (overflowFlag: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 96 && overflowFlag.Length >= 1)
     decreases (96 - depth)
     if depth >= 96 then
@@ -1135,38 +1135,48 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
             let si = ast.Aux.[o]
             if si >= 0 && si < usedStr.Length then usedStr.[si] <- 1
         | NodeKind.Var ->
-            if toVarKind ast.F4.[o].Idx = VarKind.ZeroArgFn then
+            let vk = toVarKind ast.F4.[o].Idx
+            if vk = VarKind.ZeroArgFn then
                 let fi = ast.F5.[o]
                 if fi >= 0 && fi < usedFn.Length then usedFn.[fi] <- 1
+            elif vk = VarKind.ConstLit && ty = (int PrimType.Str) then
+                let si = ast.Aux.[o]
+                if si >= 0 && si < usedStr.Length then usedStr.[si] <- 1
+            elif vk = VarKind.Unresolved && ty = (int PrimType.Str) && ast.F1.[o].Idx >= 0 then
+                let ti = ast.F1.[o].Idx
+                let ci = findConst src sym st (tokStart tok ti) (tokLen tok ti)
+                if ci >= 0 && sym.Core.Const.Ty.[ci] = (int PrimType.Str) then
+                    let si = sym.Core.Const.Val.[ci]
+                    if si >= 0 && si < usedStr.Length then usedStr.[si] <- 1
         | NodeKind.Field ->
             let fk = toFieldKind ast.F4.[o].Idx
             if fk = FieldKind.ModZeroArgFn then
                 let fi = ast.F5.[o]
                 if fi >= 0 && fi < usedFn.Length then usedFn.[fi] <- 1
             elif fk <> FieldKind.ModFnRef && fk <> FieldKind.EnumMember then
-                mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Call ->
             let ck = toCallKind ast.F4.[o].Idx
-            if ck = CallKind.User then
+            if ck = CallKind.User || ck = CallKind.FnLambda then
                 let fi = ast.F5.[o]
                 if fi >= 0 && fi < usedFn.Length then usedFn.[fi] <- 1
             elif ck = CallKind.FnIndirect then
                 let sid = ast.F5.[o]
                 if sid >= 0 && sid < usedSig.Length then usedSig.[sid] <- 1
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < cnt do
                 if s >= 0 && s + i < ex.Length then
-                    mlMarkCguRefs ex.[s + i] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | NodeKind.Match ->
             let dp = phgGetDispatchPlan phgNodes (nid + 1)
             let pSlot = phgGetPlanSlot phgNodes (nid + 1)
             if pSlot >= 0 && pSlot < usedLut.Length && (dp = (int DispatchPlanKind.LutO1) || dp = (int DispatchPlanKind.IndexSwitch)) then
                 usedLut.[pSlot] <- 1
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
@@ -1174,9 +1184,9 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
                 if s >= 0 && s + i < ex.Length then
                     let armN = ex.[s + i]
                     if armN >= 0 && armN < ast.Kind.Length then
-                        mlMarkCguRefs ast.F1.[armN].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-                        mlMarkCguRefs ast.F2.[armN].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-                        mlMarkCguRefs ast.F3.[armN].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                        mlMarkCguRefs ast.F1.[armN].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                        mlMarkCguRefs ast.F2.[armN].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                        mlMarkCguRefs ast.F3.[armN].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | NodeKind.PatTup | NodeKind.PatArr | NodeKind.Block | NodeKind.Tuple | NodeKind.ArrLit ->
             let s = ast.F1.[o].Idx
@@ -1184,7 +1194,7 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
             let mutable i = 0
             while i < cnt do
                 if s >= 0 && s + i < ex.Length then
-                    mlMarkCguRefs ex.[s + i] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | NodeKind.PatCtor ->
             let s = ast.F2.[o].Idx
@@ -1192,50 +1202,50 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
             let mutable i = 0
             while i < cnt do
                 if s >= 0 && s + i < ex.Length then
-                    mlMarkCguRefs ex.[s + i] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | NodeKind.PatOr | NodeKind.PatAnd | NodeKind.PatCons | NodeKind.Index | NodeKind.While ->
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F2.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Let ->
-            mlMarkCguRefs ast.F4.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F4.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.LetTup | NodeKind.EnumCast ->
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.AssignVar | NodeKind.Unary ->
-            mlMarkCguRefs ast.F2.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.ArrLength | NodeKind.CeYield | NodeKind.TyAnnot | NodeKind.Eager ->
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Binop ->
-            mlMarkCguRefs ast.F2.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Check ->
             if ast.Aux.[o] = 0 then
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-                mlMarkCguRefs effPred ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-                mlMarkCguRefs ast.F4.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                mlMarkCguRefs effPred src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                mlMarkCguRefs ast.F4.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.AssignField ->
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.AssignIdx | NodeKind.If | NodeKind.Slice ->
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F2.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.For ->
-            mlMarkCguRefs ast.F2.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F3.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
-            mlMarkCguRefs ast.F5.[o] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F5.[o] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Record ->
-            mlMarkCguRefs ast.F1.[o].Idx ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < cnt do
                 if s >= 0 && s + i * 2 + 1 < ex.Length then
-                    mlMarkCguRefs ex.[s + i * 2 + 1] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    mlMarkCguRefs ex.[s + i * 2 + 1] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | NodeKind.ArrComp ->
-            mlMarkCguRefs ast.F5.[o] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            mlMarkCguRefs ast.F5.[o] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             let s = ast.F1.[o].Idx
             let ckC = ast.F2.[o].Idx
             let vc = ast.F4.[o].Idx
@@ -1243,7 +1253,7 @@ let rec mlMarkCguRefs (nid: int) (ast: AstSoA) (ex: int array) (phgNodes: PhgNod
             let mutable i = 0
             while i < cnt do
                 if s >= 0 && s + i < ex.Length then
-                    mlMarkCguRefs ex.[s + i] ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                    mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
         | _ -> ()
 
@@ -1320,7 +1330,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                     if dn >= 0 && dn < ast.Kind.Length then
                         let isLam = (mfl >>> 3) &&& 1
                         let bodyN = if isLam <> 0 then ast.F3.[dn].Idx else ast.F5.[dn]
-                        mlMarkCguRefs bodyN ast ex phgNodes usedStr usedLut usedFn usedSig overflowFlag 0
+                        mlMarkCguRefs bodyN src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag 0
             let nxtM = cguNext.[curM]
             curM <- if nxtM > curM then nxtM else -1
         if isRtCgu then

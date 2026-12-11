@@ -2388,8 +2388,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let c1 = emitConstIdx out st indent 1
                 let srcCb = containerStorageBits sym srcTy
                 let dstCb = containerStorageBits sym dstTy
+                let needsRebox = isBoxedContainerElem sym srcTy && isBoxedContainerElem sym dstTy
                 let mutable tailStart = c0
-                if srcCb = dstCb && isContiguousTy srcTy && isContiguousTy dstTy then
+                if not needsRebox && srcCb = dstCb && isContiguousTy srcTy && isContiguousTy dstTy then
                     let wStr = emitIntWidthStr srcCb
                     let lanes = if srcCb = 8 then 16 elif srcCb = 16 then 8 else 4
                     let cLanes = emitConstIdx out st indent lanes
@@ -2510,7 +2511,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitMlirType sym out st srcTy
                 emitStr out st "\n"
                 let stVal =
-                    if srcCb < dstCb then
+                    if needsRebox then
+                        emitCloneBoxedI64 sym out st (indent + 1) ld (contiguousElemTy sym srcTy)
+                    elif srcCb < dstCb then
                         let extS = freshSsa st
                         emitIndent out st (indent + 1)
                         emitSsa out st extS
@@ -2659,9 +2662,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "] : "
                 emitMlirType sym out st srcTy
                 emitStr out st "\n"
+                let stV =
+                    if isBoxedContainerElem sym srcTy && isBoxedContainerElem sym ty then
+                        emitCloneBoxedI64 sym out st (indent + 1) v (contiguousElemTy sym srcTy)
+                    else v
                 emitIndent out st (indent + 1)
                 emitStr out st "memref.store "
-                emitSsa out st v
+                emitSsa out st stV
                 emitStr out st ", "
                 emitSsa out st outS
                 emitStr out st "["
@@ -2722,9 +2729,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "] : "
                 emitMlirType sym out st srcTy
                 emitStr out st "\n"
+                let stV =
+                    if isBoxedContainerElem sym srcTy && isBoxedContainerElem sym ty then
+                        emitCloneBoxedI64 sym out st (indent + 1) v (contiguousElemTy sym srcTy)
+                    else v
                 emitIndent out st (indent + 1)
                 emitStr out st "memref.store "
-                emitSsa out st v
+                emitSsa out st stV
                 emitStr out st ", "
                 emitSsa out st outS
                 emitStr out st "["
@@ -2811,9 +2822,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "] : "
                 emitMlirType sym out st srcTy
                 emitStr out st "\n"
+                let stV =
+                    if isBoxedContainerElem sym srcTy && isBoxedContainerElem sym ty then
+                        emitCloneBoxedI64 sym out st (indent + 1) v (contiguousElemTy sym srcTy)
+                    else v
                 emitIndent out st (indent + 1)
                 emitStr out st "memref.store "
-                emitSsa out st v
+                emitSsa out st stV
                 emitStr out st ", "
                 emitSsa out st outS
                 emitStr out st "["
@@ -2823,6 +2838,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
+                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ArrSkip ->
                 let nS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
@@ -2920,9 +2937,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "] : "
                 emitMlirType sym out st srcTy
                 emitStr out st "\n"
+                let stV =
+                    if isBoxedContainerElem sym srcTy && isBoxedContainerElem sym ty then
+                        emitCloneBoxedI64 sym out st (indent + 1) v (contiguousElemTy sym srcTy)
+                    else v
                 emitIndent out st (indent + 1)
                 emitStr out st "memref.store "
-                emitSsa out st v
+                emitSsa out st stV
                 emitStr out st ", "
                 emitSsa out st outS
                 emitStr out st "["
@@ -2932,6 +2953,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
+                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ListOf ->
                 let srcS = stk.[baseTop]
