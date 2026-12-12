@@ -53,6 +53,59 @@ let emitPackToElemWidth (sym: SymStore) (out: int array) (st: int array) (indent
             emitStr out st "\n"
             vn
 
+/// Emit the boxed `i64` slot word of the logical zero of `ty` (`ZeroInhabited`, RFC 0007 §4.2): `0` for scalars and
+/// tag-only unions, a boxed empty buffer for strings / arrays / views, and a freshly boxed zero-filled node for
+/// records, tuples, options, results, lists and payload unions (component handles built recursively). Closures, arenas
+/// and self-recursive union payloads have no finite zero node and keep the `0` sentinel.
+let rec emitZeroBoxedI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ty: int) (depth: int) : int =
+    require (0 <= depth && depth <= 16)
+    decreases (16 - depth)
+    let rty = mlirRepTy sym ty
+    let tk = classifyType rty
+    if depth >= 16 || not (isMemRefTy sym rty) || rty = (int PrimType.Arena) || tk = TypeKind.Fn then
+        emitConstI64 out st indent 0
+    elif rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty then
+        let emptyS = emitZero sym out st indent rty
+        emitPackToI64 sym out st indent emptyS rty
+    else
+        let recId = if tk = TypeKind.Record then rty - (int TypeRange.RecBase) else -1
+        let duId = if tk = TypeKind.Union then rty - (int TypeRange.DuBase) else -1
+        let tupId = if tk = TypeKind.Tuple then rty - (int TypeRange.TupBase) else -1
+        let resId = if tk = TypeKind.Result then rty - (int TypeRange.ResBase) else -1
+        // Leading non-component words: the SoA length of an SoA record, or the tag of an option / result / union.
+        let lead = if recId >= 0 then (if isSoaRec sym recId then 1 else 0) elif tupId >= 0 then 0 else 1
+        let slots =
+            if recId >= 0 then lead + sym.Core.Rec.FldCnt.[recId]
+            elif tupId >= 0 then sym.Core.Tup.Arity.[tupId]
+            elif duId >= 0 then 1 + sym.Core.Du.DeclNode.[duId]
+            elif isBuiltinListTy rty then 3
+            else 2
+        let mutable zeroCase = -1
+        if duId >= 0 then
+            let cStart = sym.Core.Du.CaseStart.[duId]
+            let cCnt = sym.Core.Du.CaseCnt.[duId]
+            let mutable ci = 0
+            while ci < cCnt do
+                if sym.Core.DuCase.Tag.[cStart + ci] = 0 then zeroCase <- cStart + ci
+                ci <- ci + 1
+        let mem = emitAllocI64Slots out st indent slots
+        let mutable i = 0
+        while i < slots do
+            let ci = i - lead
+            let cTy =
+                if ci < 0 then (int PrimType.Int)
+                elif recId >= 0 then sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[recId] + ci]
+                elif tupId >= 0 then phgTupElemTy sym tupId ci
+                elif resId >= 0 then sym.Core.Res.OkTy.[resId]
+                elif zeroCase >= 0 && ci < sym.Core.DuCase.PayCnt.[zeroCase] then phgDuCasePayloadTy sym zeroCase ci
+                else (int PrimType.Int)
+            let zS =
+                if cTy = ty || cTy = rty then emitConstI64 out st indent 0
+                else emitZeroBoxedI64 sym out st indent cTy (depth + 1)
+            emitStoreI64Slot out st indent mem i zS
+            i <- i + 1
+        emitPackToI64 sym out st indent mem rty
+
 let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) : int =
     let ld = freshSsa st
     emitIndent out st indent
