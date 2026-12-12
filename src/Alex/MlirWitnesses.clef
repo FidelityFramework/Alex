@@ -3415,7 +3415,21 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit ->
                 let arS = stk.[baseTop]
                 let nNode = ex.[argStart + 1]
-                let nI64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[nNode].Idx (int PrimType.Int)
+                let nI64Raw = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[nNode].Idx (int PrimType.Int)
+                let nI64 =
+                    if isConstIntExpr nNode src tok ast sym st then nI64Raw
+                    else
+                        // A negative dynamic length allocates an empty view (negative static lengths are `CCS8350`).
+                        let z64N = emitConstI64 out st indent 0
+                        let nS = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nS
+                        emitStr out st " = arith.maxsi "
+                        emitSsa out st nI64Raw
+                        emitStr out st ", "
+                        emitSsa out st z64N
+                        emitStr out st " : i64\n"
+                        nS
                 let nIdx = emitToIndex sym out st indent nI64 (int PrimType.Int)
                 let cb = containerStorageBits sym ty
                 let wStr = emitIntWidthStr cb
@@ -3523,30 +3537,62 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
                 if ck = (int CallKind.ArenaAlloc) then
-                    let zElem = emitConstZeroElem out st indent cb
-                    let iv = freshSsa st
-                    emitIndent out st indent
-                    emitStr out st "scf.for "
-                    emitSsa out st iv
-                    emitStr out st " = "
-                    emitSsa out st c0
-                    emitStr out st " to "
-                    emitSsa out st nIdx
-                    emitStr out st " step "
-                    emitSsa out st c1
-                    emitStr out st " {\n"
-                    emitIndent out st (indent + 1)
-                    emitStr out st "memref.store "
-                    emitSsa out st zElem
-                    emitStr out st ", "
-                    emitSsa out st viewS
-                    emitStr out st "["
-                    emitSsa out st iv
-                    emitStr out st "] : "
-                    emitMlirType sym out st ty
-                    emitStr out st "\n"
-                    emitIndent out st indent
-                    emitStr out st "}\n"
+                    if isBoxedContainerElem sym ty then
+                        // Elements are `i64` box handles, and handle `0` is never allocated: store the boxed logical zero.
+                        // Nodes with addressable components are boxed per element so that no two elements alias.
+                        let elemTy = contiguousElemTy sym ty
+                        let ek = classifyType (mlirRepTy sym elemTy)
+                        let perElem = ek = TypeKind.Record || ek = TypeKind.Tuple || ek = TypeKind.Union || ek = TypeKind.Result
+                        let sharedS = if perElem then -1 else emitZeroBoxedI64 sym out st indent elemTy 0
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        let boxS = if perElem then emitZeroBoxedI64 sym out st (indent + 1) elemTy 0 else sharedS
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st boxS
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st ty
+                        emitStr out st "\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    else
+                        let zElem = emitConstZeroElem out st indent cb
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st zElem
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st ty
+                        emitStr out st "\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
                 elif ck = (int CallKind.ArenaAllocFill) then
                     let vNode = ex.[argStart + 2]
                     let fillVal = emitPackToElemWidth sym out st indent ty stk.[baseTop + 2] ast.Ty.[vNode].Idx
