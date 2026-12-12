@@ -80,7 +80,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let ti = ast.F1.[o].Idx
             let ns = if ti >= 0 then tokStart tok ti else ti
             let nl = if ti >= 0 then tokLen tok ti else 0
-            let li = if ti <> -1 then findLocal src sym st ns nl else -1
+            let vk = toVarKind ast.F4.[o].Idx
+            let li = if (vk = VarKind.Local || vk = VarKind.Unresolved) && ti <> -1 then findLocal src sym st ns nl else -1
             if li >= 0 then
                 let lo = li
                 let slotInfo = _sLoc.SlotInfo.[lo]
@@ -120,7 +121,6 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st ">\n"
                         ld
             else
-                let vk = toVarKind ast.F4.[o].Idx
                 if vk = VarKind.OptionNone then
                     // None (Option tag 0); niche Option<CHandle<'T>> uses NULL (0 : i64) with zero allocation
                     if isNicheOptCHandleTy sym ty then

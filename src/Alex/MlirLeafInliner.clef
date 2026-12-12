@@ -64,16 +64,17 @@ let rec isConstIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
             | NodeKind.Int -> true
             | NodeKind.Var ->
                 let ti = ast.F1.[o].Idx
+                let vk = toVarKind ast.F4.[o].Idx
                 if ti < 0 then false
+                elif vk = VarKind.ConstLit then ast.Ty.[o].Idx = (int PrimType.Int)
                 else
-                    let ns = tokStart tok ti
-                    let nl = tokLen tok ti
-                    if findLocal src sym st ns nl >= 0 then false
-                    elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit then ast.Ty.[o].Idx = (int PrimType.Int)
-                    else
-                        match toVarKind ast.F4.[o].Idx with
-                        | VarKind.FnRef | VarKind.OptionNone | VarKind.NullaryDu -> false
-                        | _ ->
+                    match vk with
+                    | VarKind.FnRef | VarKind.OptionNone | VarKind.NullaryDu | VarKind.ListEmpty | VarKind.ZeroArgFn -> false
+                    | _ ->
+                        let ns = tokStart tok ti
+                        let nl = tokLen tok ti
+                        if findLocal src sym st ns nl >= 0 then false
+                        else
                             let ci = findConst src sym st ns nl
                             ci >= 0 && _sConst.Ty.[ci] = (int PrimType.Int)
             | NodeKind.Unary ->
@@ -120,15 +121,18 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 let arrN = ast.F1.[o].Idx
                 arrN >= 0 && (ast.Ty.[arrN].Idx = (int PrimType.Str) || ast.Ty.[arrN].Idx = (int PrimType.OctetArr) || isOctetViewTy ast.Ty.[arrN].Idx)
             | NodeKind.Var ->
-                let ti = ast.F1.[o].Idx
-                let ns = if ti >= 0 then tokStart tok ti else ti
-                let nl = if ti >= 0 then tokLen tok ti else 0
-                let li = if ti <> -1 then findLocal src sym st ns nl else -1
-                if li >= 0 then
-                    let slotInfo = _sLoc.SlotInfo.[li]
-                    let isMut = (slotInfo >>> 28) &&& 1
-                    let isNn = (slotInfo >>> 29) &&& 1
-                    isMut = 0 && isNn <> 0
+                let vk = toVarKind ast.F4.[o].Idx
+                if vk = VarKind.Local || vk = VarKind.Unresolved then
+                    let ti = ast.F1.[o].Idx
+                    let ns = if ti >= 0 then tokStart tok ti else ti
+                    let nl = if ti >= 0 then tokLen tok ti else 0
+                    let li = if ti <> -1 then findLocal src sym st ns nl else -1
+                    if li >= 0 then
+                        let slotInfo = _sLoc.SlotInfo.[li]
+                        let isMut = (slotInfo >>> 28) &&& 1
+                        let isNn = (slotInfo >>> 29) &&& 1
+                        isMut = 0 && isNn <> 0
+                    else false
                 else false
             | NodeKind.Call ->
                 match toCallKind (ast.F4.[o].Idx) with
