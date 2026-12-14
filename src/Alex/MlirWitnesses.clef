@@ -257,6 +257,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let tag = _sDuCase.Tag.[co]
                     if isTagOnlyDuTy sym ty then
                         emitConstI64 out st indent tag
+                    elif isUnboxedScalarDuTy sym ty then
+                        let tS = emitConstI64 out st indent tag
+                        emitUnboxedVecPack out st indent 2 tS (-1) (-1)
                     else
                         let slots = 1 + _sDu.DeclNode.[di]
                         let mem =
@@ -683,7 +686,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     i <- i + 1
                 mem
             else
-                let mem = emitAllocI64Slots out st indent totFields
+                let mem =
+                    if isPhgStackPlc nid ty sym phgNodes then
+                        emitStackAllocI64Slots out st indent totFields
+                    else
+                        emitAllocI64Slots out st indent totFields
                 if baseN >= 0 then
                     let baseS = emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
                     let mutable ci = 0
@@ -732,7 +739,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                  (ast.F1.[subN].Idx = (int TokenKind.Eq) || ast.F1.[subN].Idx = (int TokenKind.Neq) || ast.F1.[subN].Idx = (int TokenKind.Lt) ||
                   ast.F1.[subN].Idx = (int TokenKind.Le) || ast.F1.[subN].Idx = (int TokenKind.Gt) || ast.F1.[subN].Idx = (int TokenKind.Ge)) &&
                  ast.Ty.[ast.F2.[subN].Idx].Idx <> (int PrimType.Str) &&
-                 not (isFloatTy ast.Ty.[ast.F2.[subN].Idx].Idx) then
+                 not (isFloatTy ast.Ty.[ast.F2.[subN].Idx].Idx) &&
+                 unboxedVecWidth sym ast.Ty.[ast.F2.[subN].Idx].Idx = 0 then
                 // Direct integer-comparison inversion (never float due to NaN!).
                 let cOp = ast.F1.[subN].Idx
                 let cL = ast.F2.[subN].Idx
@@ -1151,6 +1159,61 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             emitSsa out st t1
                             emitStr out st " : i1\n"
                             neS
+                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && unboxedVecWidth sym lt > 0 then
+                        let uvW = unboxedVecWidth sym lt
+                        let cmpV = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cmpV
+                        emitStr out st " = arith.cmpi eq, "
+                        emitSsa out st lS
+                        emitStr out st ", "
+                        emitSsa out st rS0
+                        emitStr out st " : vector<"
+                        emitInt out st uvW
+                        emitStr out st "xi64>\n"
+                        let mutable accEq = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st accEq
+                        emitStr out st " = vector.extract "
+                        emitSsa out st cmpV
+                        emitStr out st "[0] : i1 from vector<"
+                        emitInt out st uvW
+                        emitStr out st "xi1>\n"
+                        let mutable li = 1
+                        while li < uvW do
+                            let bLane = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st bLane
+                            emitStr out st " = vector.extract "
+                            emitSsa out st cmpV
+                            emitStr out st "["
+                            emitInt out st li
+                            emitStr out st "] : i1 from vector<"
+                            emitInt out st uvW
+                            emitStr out st "xi1>\n"
+                            let nxtEq = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st nxtEq
+                            emitStr out st " = arith.andi "
+                            emitSsa out st accEq
+                            emitStr out st ", "
+                            emitSsa out st bLane
+                            emitStr out st " : i1\n"
+                            accEq <- nxtEq
+                            li <- li + 1
+                        if op = (int TokenKind.Eq) then
+                            accEq
+                        else
+                            let t1 = emitConstBool out st indent true
+                            let neS = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st neS
+                            emitStr out st " = arith.xori "
+                            emitSsa out st accEq
+                            emitStr out st ", "
+                            emitSsa out st t1
+                            emitStr out st " : i1\n"
+                            neS
                     else
                         let rS = emitCoerce sym out st indent rS0 rt lt
                         let uns = isUnsignedTy sym lt
@@ -1546,64 +1609,105 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStoreI64Slot out st indent mem 1 pS
                     res <- mem
             | CallKind.CtorOk ->
-                let mem = emitAllocI64Slots out st indent 2
-                let t0 = emitConstI64 out st indent 0
-                emitStoreI64Slot out st indent mem 0 t0
-                let aTy = ast.Ty.[ex.[argStart]].Idx
-                let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
-                emitStoreI64Slot out st indent mem 1 pS
-                res <- mem
+                let uvW = unboxedVecWidth sym ty
+                if uvW > 0 then
+                    let ri = (mlirRepTy sym ty) - (int TypeRange.ResBase)
+                    let okTy = sym.Core.Res.OkTy.[ri]
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let cS = emitCoerce sym out st indent stk.[baseTop] aTy okTy
+                    let t0 = emitConstI64 out st indent 0
+                    if isUnboxedScalarDuTy sym okTy then
+                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
+                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
+                        res <- emitUnboxedVecPack out st indent uvW t0 l0 l1
+                    else
+                        let pS = emitPackToI64 sym out st indent cS okTy
+                        res <- emitUnboxedVecPack out st indent uvW t0 pS (-1)
+                else
+                    let mem = emitAllocI64Slots out st indent 2
+                    let t0 = emitConstI64 out st indent 0
+                    emitStoreI64Slot out st indent mem 0 t0
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
+                    emitStoreI64Slot out st indent mem 1 pS
+                    res <- mem
             | CallKind.CtorErr ->
-                let mem = emitAllocI64Slots out st indent 2
-                let t1 = emitConstI64 out st indent 1
-                emitStoreI64Slot out st indent mem 0 t1
-                let aTy = ast.Ty.[ex.[argStart]].Idx
-                let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
-                emitStoreI64Slot out st indent mem 1 pS
-                res <- mem
+                let uvW = unboxedVecWidth sym ty
+                if uvW > 0 then
+                    let ri = (mlirRepTy sym ty) - (int TypeRange.ResBase)
+                    let errTy = sym.Core.Res.ErrTy.[ri]
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let cS = emitCoerce sym out st indent stk.[baseTop] aTy errTy
+                    let t1 = emitConstI64 out st indent 1
+                    if isUnboxedScalarDuTy sym errTy then
+                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
+                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
+                        res <- emitUnboxedVecPack out st indent uvW t1 l0 l1
+                    else
+                        let pS = emitPackToI64 sym out st indent cS errTy
+                        res <- emitUnboxedVecPack out st indent uvW t1 pS (-1)
+                else
+                    let mem = emitAllocI64Slots out st indent 2
+                    let t1 = emitConstI64 out st indent 1
+                    emitStoreI64Slot out st indent mem 0 t1
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let pS = emitPackToI64 sym out st indent stk.[baseTop] aTy
+                    emitStoreI64Slot out st indent mem 1 pS
+                    res <- mem
             | CallKind.CtorDu ->
                 let dci = ast.F5.[o]
                 let co = dci
                 let di = _sDuCase.DuId.[co]
                 let tag = _sDuCase.Tag.[co]
                 let payCnt = _sDuCase.PayCnt.[co]
-                let slots = 1 + _sDu.DeclNode.[di]
-                let mem =
-                    if isPhgStackPlc nid ty sym phgNodes then
-                        emitStackAllocI64Slots out st indent slots
+                if isUnboxedScalarDuTy sym ty then
+                    let tS = emitConstI64 out st indent tag
+                    if argCnt >= 1 then
+                        let aTy = ast.Ty.[ex.[argStart]].Idx
+                        let pTy = if payCnt > 0 then phgDuCasePayloadTy sym co 0 else aTy
+                        let cS = emitCoerce sym out st indent stk.[baseTop] aTy pTy
+                        let pS = emitPackToI64 sym out st indent cS pTy
+                        res <- emitUnboxedVecPack out st indent 2 tS pS (-1)
                     else
-                        emitAllocI64Slots out st indent slots
-                let tS = emitConstI64 out st indent tag
-                emitStoreI64Slot out st indent mem 0 tS
-                if inlineDuTup then
-                    let tupN = ex.[argStart]
-                    let tupStart = ast.F1.[tupN].Idx
-                    let tupCnt = ast.F2.[tupN].Idx
-                    let mutable pi = 0
-                    while pi < tupCnt do
-                        let aTy = ast.Ty.[ex.[tupStart + pi]].Idx
-                        let pTy = if pi < payCnt then phgDuCasePayloadTy sym co pi else aTy
-                        let cS = emitCoerce sym out st indent stk.[baseTop + pi] aTy pTy
-                        let pS = emitPackToI64 sym out st indent cS pTy
-                        emitStoreI64Slot out st indent mem (pi + 1) pS
-                        pi <- pi + 1
-                elif payCnt > 1 && argCnt = 1 && ast.Ty.[ex.[argStart]].Idx >= (int TypeRange.TupBase) && ast.Ty.[ex.[argStart]].Idx < (int TypeRange.OptBase) then
-                    let tupS = stk.[baseTop]
-                    let mutable pi = 0
-                    while pi < payCnt do
-                        let v64 = emitLoadI64Slot out st indent tupS pi
-                        emitStoreI64Slot out st indent mem (pi + 1) v64
-                        pi <- pi + 1
+                        res <- emitUnboxedVecPack out st indent 2 tS (-1) (-1)
                 else
-                    let mutable pi = 0
-                    while pi < argCnt do
-                        let aTy = ast.Ty.[ex.[argStart + pi]].Idx
-                        let pTy = if pi < payCnt then phgDuCasePayloadTy sym co pi else aTy
-                        let cS = emitCoerce sym out st indent stk.[baseTop + pi] aTy pTy
-                        let pS = emitPackToI64 sym out st indent cS pTy
-                        emitStoreI64Slot out st indent mem (pi + 1) pS
-                        pi <- pi + 1
-                res <- mem
+                    let slots = 1 + _sDu.DeclNode.[di]
+                    let mem =
+                        if isPhgStackPlc nid ty sym phgNodes then
+                            emitStackAllocI64Slots out st indent slots
+                        else
+                            emitAllocI64Slots out st indent slots
+                    let tS = emitConstI64 out st indent tag
+                    emitStoreI64Slot out st indent mem 0 tS
+                    if inlineDuTup then
+                        let tupN = ex.[argStart]
+                        let tupStart = ast.F1.[tupN].Idx
+                        let tupCnt = ast.F2.[tupN].Idx
+                        let mutable pi = 0
+                        while pi < tupCnt do
+                            let aTy = ast.Ty.[ex.[tupStart + pi]].Idx
+                            let pTy = if pi < payCnt then phgDuCasePayloadTy sym co pi else aTy
+                            let cS = emitCoerce sym out st indent stk.[baseTop + pi] aTy pTy
+                            let pS = emitPackToI64 sym out st indent cS pTy
+                            emitStoreI64Slot out st indent mem (pi + 1) pS
+                            pi <- pi + 1
+                    elif payCnt > 1 && argCnt = 1 && ast.Ty.[ex.[argStart]].Idx >= (int TypeRange.TupBase) && ast.Ty.[ex.[argStart]].Idx < (int TypeRange.OptBase) then
+                        let tupS = stk.[baseTop]
+                        let mutable pi = 0
+                        while pi < payCnt do
+                            let v64 = emitLoadI64Slot out st indent tupS pi
+                            emitStoreI64Slot out st indent mem (pi + 1) v64
+                            pi <- pi + 1
+                    else
+                        let mutable pi = 0
+                        while pi < argCnt do
+                            let aTy = ast.Ty.[ex.[argStart + pi]].Idx
+                            let pTy = if pi < payCnt then phgDuCasePayloadTy sym co pi else aTy
+                            let cS = emitCoerce sym out st indent stk.[baseTop + pi] aTy pTy
+                            let pS = emitPackToI64 sym out st indent cS pTy
+                            emitStoreI64Slot out st indent mem (pi + 1) pS
+                            pi <- pi + 1
+                    res <- mem
             | CallKind.OptIssome | CallKind.OptIsnone | CallKind.ResIsok | CallKind.ResIserr ->
                 let optArgTy = if argCnt >= 1 then ast.Ty.[ex.[argStart]].Idx else (int PrimType.Unknown)
                 if (ck = (int CallKind.OptIssome) || ck = (int CallKind.OptIsnone)) && isNicheOptCHandleTy sym optArgTy then
@@ -1619,7 +1723,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st " : i64\n"
                 else
                     let wantTag = if ck = (int CallKind.OptIssome) || ck = (int CallKind.ResIserr) then 1 else 0
-                    let tagS = emitLoadI64Slot out st indent stk.[baseTop] 0
+                    let tagS =
+                        if unboxedVecWidth sym optArgTy > 0 then emitUnboxedVecTagI64 sym out st indent stk.[baseTop] optArgTy
+                        else emitLoadI64Slot out st indent stk.[baseTop] 0
                     let wt = emitConstI64 out st indent wantTag
                     res <- freshSsa st
                     emitIndent out st indent
@@ -5443,6 +5549,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let defVal = sym.Raw.[(symSlot SymRegion.MatchLutBase) + lutOff + spanLen]
                 let tagS =
                     if isDu && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                    elif isDu && unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                     elif isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                     else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                 let cMin = emitConstI64 out st indent minT
@@ -5519,6 +5626,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let isDu = (aux &&& 2) <> 0
                         let tagS =
                             if isDu && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                            elif isDu && unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                             elif isDu && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                             else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                         let cMin = emitConstI64 out st indent minT
@@ -5592,6 +5700,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     else
                         let tagS =
                             if isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                            elif unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                             elif scrutTy >= (int TypeRange.DuBase) && scrutTy < (int TypeRange.FnBase) && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                             else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
                         let iS = freshSsa st

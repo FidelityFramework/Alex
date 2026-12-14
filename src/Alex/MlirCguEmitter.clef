@@ -568,129 +568,161 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
     emitMlirType sym out st retTy
     emitStr out st " {\n"
     let bodyN = if isLam <> 0 then ast.F3.[dn].Idx else ast.F5.[dn]
-    emitHoistedEntryConsts bodyN src tok ast ex sym st out
-    if isEnvClosure then
-        // Unpack flat closure captures from %env[1 .. eCapCnt] (`spec/closure-representation.md §6.2`)
-        let mutable ci = 0
-        while ci < eCapCnt do
-            let co = eCapStart + ci
-            let cOff = _sCap.Off.[co]
-            let cLen = _sCap.Len.[co]
-            let cTy = _sCap.Ty.[co]
-            let cFl = _sCap.Flags.[co]
-            let raw = emitLoadI64Slot out st 2 envParamSsa (1 + ci)
-            if (cFl &&& 1) <> 0 then
-                let cell = emitUnpackFromI64 sym out st 2 raw (int PrimType.IntArr)
-                pushLocal sym st cOff cLen cTy (cell ||| (1 <<< 28) ||| (1 <<< 30))
-            else
-                let v = emitUnpackFromI64 sym out st 2 raw cTy
-                pushLocal sym st cOff cLen cTy v
-            ci <- ci + 1
-        if (eLamFlags &&& (int LamFlag.Rec)) <> 0 && _sFn.NameLen.[fo] > 0 then
-            pushLocal sym st _sFn.NameOff.[fo] _sFn.NameLen.[fo] ast.Ty.[dn].Idx envParamSsa
-    if fnNeedsGlobalMemo fi2 ast sym st then
-        let gState = freshSsa st
+    let staticArrK = phgStaticArrK fi2 ast sym phgNodes
+    if staticArrK > 0 then
+        let cbS = containerStorageBits sym retTy
+        let wStrS = emitIntWidthStr cbS
+        let gS = freshSsa st
         emitIndent out st 2
-        emitSsa out st gState
-        emitStr out st " = memref.get_global @__clef_memo_state_"
+        emitSsa out st gS
+        emitStr out st " = memref.get_global @__clef_static_arr_"
         emitInt out st fi2
-        emitStr out st " : memref<1xi8>\n"
-        let gVal = freshSsa st
+        emitStr out st " : memref<"
+        emitInt out st staticArrK
+        emitStr out st "x"
+        emitStr out st wStrS
+        emitStr out st ">\n"
+        let csS = freshSsa st
         emitIndent out st 2
-        emitSsa out st gVal
-        emitStr out st " = memref.get_global @__clef_memo_val_"
-        emitInt out st fi2
-        emitStr out st " : memref<1xi64>\n"
-        let c0Idx = emitConstIdx out st 2 0
-        let stByte = freshSsa st
-        emitIndent out st 2
-        emitSsa out st stByte
-        emitStr out st " = memref.load "
-        emitSsa out st gState
-        emitStr out st "["
-        emitSsa out st c0Idx
-        emitStr out st "] : memref<1xi8>\n"
-        let c0Byte = freshSsa st
-        emitIndent out st 2
-        emitSsa out st c0Byte
-        emitStr out st " = arith.constant 0 : i8\n"
-        let isInit = freshSsa st
-        emitIndent out st 2
-        emitSsa out st isInit
-        emitStr out st " = arith.cmpi ne, "
-        emitSsa out st stByte
-        emitStr out st ", "
-        emitSsa out st c0Byte
-        emitStr out st " : i8\n"
-        let resS = freshSsa st
-        emitIndent out st 2
-        emitSsa out st resS
-        emitStr out st " = scf.if "
-        emitSsa out st isInit
-        emitStr out st " -> ("
-        emitMlirType sym out st retTy
-        emitStr out st ") {\n"
-        let rawCached = freshSsa st
-        emitIndent out st 3
-        emitSsa out st rawCached
-        emitStr out st " = memref.load "
-        emitSsa out st gVal
-        emitStr out st "["
-        emitSsa out st c0Idx
-        emitStr out st "] : memref<1xi64>\n"
-        let unpacked = emitUnpackFromI64 sym out st 3 rawCached retTy
-        emitIndent out st 3
-        emitStr out st "scf.yield "
-        emitSsa out st unpacked
-        emitStr out st " : "
-        emitMlirType sym out st retTy
-        emitStr out st "\n"
-        emitIndent out st 2
-        emitStr out st "} else {\n"
-        let bS0 = emitExpr bodyN 3 src tok ast ex stk sym strBuf st phgNodes out
-        let bS = emitCoerce sym out st 3 bS0 ast.Ty.[bodyN].Idx retTy
-        let packed = emitPackToI64 sym out st 3 bS retTy
-        emitIndent out st 3
-        emitStr out st "memref.store "
-        emitSsa out st packed
-        emitStr out st ", "
-        emitSsa out st gVal
-        emitStr out st "["
-        emitSsa out st c0Idx
-        emitStr out st "] : memref<1xi64>\n"
-        let c1Byte = freshSsa st
-        emitIndent out st 3
-        emitSsa out st c1Byte
-        emitStr out st " = arith.constant 1 : i8\n"
-        emitIndent out st 3
-        emitStr out st "memref.store "
-        emitSsa out st c1Byte
-        emitStr out st ", "
-        emitSsa out st gState
-        emitStr out st "["
-        emitSsa out st c0Idx
-        emitStr out st "] : memref<1xi8>\n"
-        emitIndent out st 3
-        emitStr out st "scf.yield "
-        emitSsa out st bS
-        emitStr out st " : "
-        emitMlirType sym out st retTy
-        emitStr out st "\n"
-        emitIndent out st 2
-        emitStr out st "}\n"
+        emitSsa out st csS
+        emitStr out st " = memref.cast "
+        emitSsa out st gS
+        emitStr out st " : memref<"
+        emitInt out st staticArrK
+        emitStr out st "x"
+        emitStr out st wStrS
+        emitStr out st "> to memref<?x"
+        emitStr out st wStrS
+        emitStr out st ">\n"
         emitStr out st "    func.return "
-        emitSsa out st resS
+        emitSsa out st csS
         emitStr out st " : "
         emitMlirType sym out st retTy
         emitStr out st "\n"
     else
-        let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
-        let bS = emitCoerce sym out st 2 bS0 ast.Ty.[bodyN].Idx retTy
-        emitStr out st "    func.return "
-        emitSsa out st bS
-        emitStr out st " : "
-        emitMlirType sym out st retTy
-        emitStr out st "\n"
+        emitHoistedEntryConsts bodyN src tok ast ex sym st out
+        if isEnvClosure then
+            // Unpack flat closure captures from %env[1 .. eCapCnt] (`spec/closure-representation.md §6.2`)
+            let mutable ci = 0
+            while ci < eCapCnt do
+                let co = eCapStart + ci
+                let cOff = _sCap.Off.[co]
+                let cLen = _sCap.Len.[co]
+                let cTy = _sCap.Ty.[co]
+                let cFl = _sCap.Flags.[co]
+                let raw = emitLoadI64Slot out st 2 envParamSsa (1 + ci)
+                if (cFl &&& 1) <> 0 then
+                    let cell = emitUnpackFromI64 sym out st 2 raw (int PrimType.IntArr)
+                    pushLocal sym st cOff cLen cTy (cell ||| (1 <<< 28) ||| (1 <<< 30))
+                else
+                    let v = emitUnpackFromI64 sym out st 2 raw cTy
+                    pushLocal sym st cOff cLen cTy v
+                ci <- ci + 1
+            if (eLamFlags &&& (int LamFlag.Rec)) <> 0 && _sFn.NameLen.[fo] > 0 then
+                pushLocal sym st _sFn.NameOff.[fo] _sFn.NameLen.[fo] ast.Ty.[dn].Idx envParamSsa
+        if fnNeedsGlobalMemo fi2 ast sym st then
+            let gState = freshSsa st
+            emitIndent out st 2
+            emitSsa out st gState
+            emitStr out st " = memref.get_global @__clef_memo_state_"
+            emitInt out st fi2
+            emitStr out st " : memref<1xi8>\n"
+            let gVal = freshSsa st
+            emitIndent out st 2
+            emitSsa out st gVal
+            emitStr out st " = memref.get_global @__clef_memo_val_"
+            emitInt out st fi2
+            emitStr out st " : memref<1xi64>\n"
+            let c0Idx = emitConstIdx out st 2 0
+            let stByte = freshSsa st
+            emitIndent out st 2
+            emitSsa out st stByte
+            emitStr out st " = memref.load "
+            emitSsa out st gState
+            emitStr out st "["
+            emitSsa out st c0Idx
+            emitStr out st "] : memref<1xi8>\n"
+            let c0Byte = freshSsa st
+            emitIndent out st 2
+            emitSsa out st c0Byte
+            emitStr out st " = arith.constant 0 : i8\n"
+            let isInit = freshSsa st
+            emitIndent out st 2
+            emitSsa out st isInit
+            emitStr out st " = arith.cmpi ne, "
+            emitSsa out st stByte
+            emitStr out st ", "
+            emitSsa out st c0Byte
+            emitStr out st " : i8\n"
+            let resS = freshSsa st
+            emitIndent out st 2
+            emitSsa out st resS
+            emitStr out st " = scf.if "
+            emitSsa out st isInit
+            emitStr out st " -> ("
+            emitMlirType sym out st retTy
+            emitStr out st ") {\n"
+            let rawCached = freshSsa st
+            emitIndent out st 3
+            emitSsa out st rawCached
+            emitStr out st " = memref.load "
+            emitSsa out st gVal
+            emitStr out st "["
+            emitSsa out st c0Idx
+            emitStr out st "] : memref<1xi64>\n"
+            let unpacked = emitUnpackFromI64 sym out st 3 rawCached retTy
+            emitIndent out st 3
+            emitStr out st "scf.yield "
+            emitSsa out st unpacked
+            emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
+            emitIndent out st 2
+            emitStr out st "} else {\n"
+            let bS0 = emitExpr bodyN 3 src tok ast ex stk sym strBuf st phgNodes out
+            let bS = emitCoerce sym out st 3 bS0 ast.Ty.[bodyN].Idx retTy
+            let packed = emitPackToI64 sym out st 3 bS retTy
+            emitIndent out st 3
+            emitStr out st "memref.store "
+            emitSsa out st packed
+            emitStr out st ", "
+            emitSsa out st gVal
+            emitStr out st "["
+            emitSsa out st c0Idx
+            emitStr out st "] : memref<1xi64>\n"
+            let c1Byte = freshSsa st
+            emitIndent out st 3
+            emitSsa out st c1Byte
+            emitStr out st " = arith.constant 1 : i8\n"
+            emitIndent out st 3
+            emitStr out st "memref.store "
+            emitSsa out st c1Byte
+            emitStr out st ", "
+            emitSsa out st gState
+            emitStr out st "["
+            emitSsa out st c0Idx
+            emitStr out st "] : memref<1xi8>\n"
+            emitIndent out st 3
+            emitStr out st "scf.yield "
+            emitSsa out st bS
+            emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
+            emitIndent out st 2
+            emitStr out st "}\n"
+            emitStr out st "    func.return "
+            emitSsa out st resS
+            emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
+        else
+            let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
+            let bS = emitCoerce sym out st 2 bS0 ast.Ty.[bodyN].Idx retTy
+            emitStr out st "    func.return "
+            emitSsa out st bS
+            emitStr out st " : "
+            emitMlirType sym out st retTy
+            emitStr out st "\n"
     emitStr out st "  }\n"
     st.[(stSlotIdx StateSlot.C0I64)] <- 0
     st.[(stSlotIdx StateSlot.C1I64)] <- 0
@@ -905,10 +937,20 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
             if cdn >= 0 then
                 emitConstFlashArrGlobals ast.F5.[cdn] src tok ast ex sym st out 0
         cfi <- cfi + 1
-    // Emit call-by-need memoization globals for non-trivial 0-parameter module bindings
+    // Emit static `.bss` array globals and call-by-need memoization globals for 0-parameter module bindings
     let mutable mgi = 0
     while mgi < fnCnt do
-        if fnNeedsGlobalMemo mgi ast sym st then
+        let staticK = phgStaticArrK mgi ast sym phgNodes
+        if staticK > 0 then
+            let cbG = containerStorageBits sym _sFn.RetTy.[mgi]
+            emitStr out st "  memref.global \"private\" @__clef_static_arr_"
+            emitInt out st mgi
+            emitStr out st " : memref<"
+            emitInt out st staticK
+            emitStr out st "x"
+            emitStr out st (emitIntWidthStr cbG)
+            emitStr out st "> = dense<0>\n"
+        elif fnNeedsGlobalMemo mgi ast sym st then
             emitStr out st "  memref.global \"private\" @__clef_memo_state_"
             emitInt out st mgi
             emitStr out st " : memref<1xi8> = dense<0>\n"
@@ -1455,10 +1497,20 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                         emitConstFlashArrGlobalsMode bodyN true src tok ast ex sym st out 0
             let nxtC = cguNext.[curC]
             curC <- if nxtC > curC then nxtC else -1
-        // Emit memoization globals for functions owned by this CGU
+        // Emit static `.bss` array globals and memoization globals for functions owned by this CGU
         let mutable curG = cguHead.[cguIdx]
         while curG >= 0 && curG < cguNext.Length do
-            if fnNeedsGlobalMemo curG ast sym st then
+            let staticK = phgStaticArrK curG ast sym phgNodes
+            if staticK > 0 then
+                let cbG = containerStorageBits sym _sFn.RetTy.[curG]
+                emitStr out st "  memref.global \"private\" @__clef_static_arr_"
+                emitInt out st curG
+                emitStr out st " : memref<"
+                emitInt out st staticK
+                emitStr out st "x"
+                emitStr out st (emitIntWidthStr cbG)
+                emitStr out st "> = dense<0>\n"
+            elif fnNeedsGlobalMemo curG ast sym st then
                 emitStr out st "  memref.global \"private\" @__clef_memo_state_"
                 emitInt out st curG
                 emitStr out st " : memref<1xi8> = dense<0>\n"

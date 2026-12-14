@@ -354,6 +354,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let tagS =
                 if isTagOnlyDuTy sym scrutTy then scrutS
                 elif isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                elif unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                 else emitLoadI64Slot out st indent scrutS 0
             let wt = emitConstI64 out st indent wantTag
             let cmp = freshSsa st
@@ -531,7 +532,10 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 emitStr out st "}\n"
                 res
         else
-            let tagS = emitLoadI64Slot out st indent scrutS 0
+            let isUv = unboxedVecWidth sym scrutTy > 0
+            let tagS =
+                if isUv then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
+                else emitLoadI64Slot out st indent scrutS 0
             let wt = freshSsa st
             emitIndent out st indent
             emitSsa out st wt
@@ -563,8 +567,12 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 while i < sCnt do
                     let subP = ex.[sStart + i]
                     let subTy = ast.Ty.[subP].Idx
-                    let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
-                    let elemS = emitUnpackFromI64 sym out st (indent + 1) raw subTy
+                    let elemS =
+                        if isUv then
+                            emitUnboxedVecExtractPayload sym out st (indent + 1) scrutS scrutTy subTy
+                        else
+                            let raw = emitLoadI64Slot out st (indent + 1) scrutS (i + 1)
+                            emitUnpackFromI64 sym out st (indent + 1) raw subTy
                     let subOk = emitPatternTest subP elemS subTy (indent + 1) src tok ast ex sym st phgNodes out
                     let nxt = freshSsa st
                     emitIndent out st (indent + 1)
@@ -604,6 +612,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let dom = _sMatchPlan.Aux.[po] &&& 3
             let tagS =
                 if dom = 2 && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                elif dom = 2 && unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                 elif dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                 else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
             let cMin = emitConstI64 out st indent minT
@@ -678,6 +687,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let dom = aux &&& 3
             let tagS =
                 if dom = 2 && isNicheOptCHandleTy sym scrutTy then emitNicheOptTagI64 out st indent scrutS
+                elif dom = 2 && unboxedVecWidth sym scrutTy > 0 then emitUnboxedVecTagI64 sym out st indent scrutS scrutTy
                 elif dom = 2 && not (isTagOnlyDuTy sym scrutTy) then emitLoadI64Slot out st indent scrutS 0
                 else emitCoerce sym out st indent scrutS scrutTy (int PrimType.Int)
             let vS = freshSsa st
@@ -1072,6 +1082,12 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 let subP = ex.[sStart]
                 let subTy = ast.Ty.[subP].Idx
                 emitPatternBind subP scrutS subTy indent src tok ast ex sym st out
+        elif unboxedVecWidth sym scrutTy > 0 then
+            if sCnt > 0 then
+                let subP = ex.[sStart]
+                let subTy = ast.Ty.[subP].Idx
+                let elemS = emitUnboxedVecExtractPayload sym out st indent scrutS scrutTy subTy
+                emitPatternBind subP elemS subTy indent src tok ast ex sym st out
         else
             let mutable i = 0
             while i < sCnt do
