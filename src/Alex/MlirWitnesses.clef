@@ -10,6 +10,124 @@ open MlirByteWriterImpl
 open Alex.MlirLeafInliner
 open Alex.MlirPatterns
 
+let emitVec4Broadcast (out: int array) (st: int array) (indent: int) (scalarSsa: int) : int =
+    let v = freshSsa st
+    emitIndent out st indent
+    emitSsa out st v
+    emitStr out st " = vector.broadcast "
+    emitSsa out st scalarSsa
+    emitStr out st " : i64 to vector<4xi64>\n"
+    v
+
+let emitVec4BinOp (out: int array) (st: int array) (indent: int) (op: string) (lhs: int) (rhs: int) : int =
+    let r = freshSsa st
+    emitIndent out st indent
+    emitSsa out st r
+    emitStr out st " = "
+    emitStr out st op
+    emitStr out st " "
+    emitSsa out st lhs
+    emitStr out st ", "
+    emitSsa out st rhs
+    emitStr out st " : vector<4xi64>\n"
+    r
+
+let emitVec4AddModIfNeg (out: int array) (st: int array) (indent: int) (d: int) (vp: int) (vzero: int) : int =
+    let lt = freshSsa st
+    emitIndent out st indent
+    emitSsa out st lt
+    emitStr out st " = arith.cmpi slt, "
+    emitSsa out st d
+    emitStr out st ", "
+    emitSsa out st vzero
+    emitStr out st " : vector<4xi64>\n"
+    let mask = freshSsa st
+    emitIndent out st indent
+    emitSsa out st mask
+    emitStr out st " = arith.extsi "
+    emitSsa out st lt
+    emitStr out st " : vector<4xi1> to vector<4xi64>\n"
+    let corr = emitVec4BinOp out st indent "arith.andi" vp mask
+    emitVec4BinOp out st indent "arith.addi" d corr
+
+let emitVec4CtSubIfGe (out: int array) (st: int array) (indent: int) (x: int) (vp: int) (vzero: int) : int =
+    let d = emitVec4BinOp out st indent "arith.subi" x vp
+    emitVec4AddModIfNeg out st indent d vp vzero
+
+let emitVec4CtAddMod (out: int array) (st: int array) (indent: int) (u: int) (v: int) (vp: int) (vzero: int) : int =
+    let s = emitVec4BinOp out st indent "arith.addi" u v
+    emitVec4CtSubIfGe out st indent s vp vzero
+
+let emitVec4CtSubMod (out: int array) (st: int array) (indent: int) (u: int) (v: int) (vp: int) (vzero: int) : int =
+    let d = emitVec4BinOp out st indent "arith.subi" u v
+    emitVec4AddModIfNeg out st indent d vp vzero
+
+let emitVec4BarrettMul (out: int array) (st: int array) (indent: int) (va: int) (vb: int) (vp: int) (vmu: int) (vs1: int) (vs2: int) (vzero: int) : int =
+    let prod = emitVec4BinOp out st indent "arith.muli" va vb
+    let hi = emitVec4BinOp out st indent "arith.shrui" prod vs1
+    let qraw = emitVec4BinOp out st indent "arith.muli" hi vmu
+    let qest = emitVec4BinOp out st indent "arith.shrui" qraw vs2
+    let qp = emitVec4BinOp out st indent "arith.muli" qest vp
+    let r0 = emitVec4BinOp out st indent "arith.subi" prod qp
+    let r1 = emitVec4CtSubIfGe out st indent r0 vp vzero
+    emitVec4CtSubIfGe out st indent r1 vp vzero
+
+let emitI64ToIdx (out: int array) (st: int array) (indent: int) (v64: int) : int =
+    let r = freshSsa st
+    emitIndent out st indent
+    emitSsa out st r
+    emitStr out st " = arith.index_cast "
+    emitSsa out st v64
+    emitStr out st " : i64 to index\n"
+    r
+
+let emitAddIdx (out: int array) (st: int array) (indent: int) (a: int) (b: int) : int =
+    let r = freshSsa st
+    emitIndent out st indent
+    emitSsa out st r
+    emitStr out st " = arith.addi "
+    emitSsa out st a
+    emitStr out st ", "
+    emitSsa out st b
+    emitStr out st " : index\n"
+    r
+
+let emitMulIdx (out: int array) (st: int array) (indent: int) (a: int) (b: int) : int =
+    let r = freshSsa st
+    emitIndent out st indent
+    emitSsa out st r
+    emitStr out st " = arith.muli "
+    emitSsa out st a
+    emitStr out st ", "
+    emitSsa out st b
+    emitStr out st " : index\n"
+    r
+
+let emitVec4Load (out: int array) (st: int array) (indent: int) (mem: int) (idx: int) (memType: string) : int =
+    let v = freshSsa st
+    emitIndent out st indent
+    emitSsa out st v
+    emitStr out st " = vector.load "
+    emitSsa out st mem
+    emitStr out st "["
+    emitSsa out st idx
+    emitStr out st "] : "
+    emitStr out st memType
+    emitStr out st ", vector<4xi64>\n"
+    v
+
+let emitVec4Store (out: int array) (st: int array) (indent: int) (vec: int) (mem: int) (idx: int) (memType: string) : unit =
+    emitIndent out st indent
+    emitStr out st "vector.store "
+    emitSsa out st vec
+    emitStr out st ", "
+    emitSsa out st mem
+    emitStr out st "["
+    emitSsa out st idx
+    emitStr out st "] : "
+    emitStr out st memType
+    emitStr out st ", vector<4xi64>\n"
+
 let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     require (indent >= 0)
     let _sConst = sym.Core.Const
@@ -4624,6 +4742,155 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "#1, "
                 emitSsa out st c0I64
                 emitStr out st " : i64\n"
+            | CallKind.SimdBarrettButterflyFwd4 | CallKind.SimdBarrettButterflyInv4 ->
+                let bufS = stk.[baseTop]
+                let bufTy = ast.Ty.[ex.[argStart]].Idx
+                let bufMem = if isViewTy bufTy || isRoViewTy bufTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let uOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int))
+                let vOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Int))
+                let blkIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 3] ast.Ty.[ex.[argStart + 3]].Idx (int PrimType.Int))
+                let w64 = emitCoerce sym out st indent stk.[baseTop + 4] ast.Ty.[ex.[argStart + 4]].Idx (int PrimType.Int)
+                let p64 = emitCoerce sym out st indent stk.[baseTop + 5] ast.Ty.[ex.[argStart + 5]].Idx (int PrimType.Int)
+                let mu64 = emitCoerce sym out st indent stk.[baseTop + 6] ast.Ty.[ex.[argStart + 6]].Idx (int PrimType.Int)
+                let s1_64 = emitCoerce sym out st indent stk.[baseTop + 7] ast.Ty.[ex.[argStart + 7]].Idx (int PrimType.Int)
+                let s2_64 = emitCoerce sym out st indent stk.[baseTop + 8] ast.Ty.[ex.[argStart + 8]].Idx (int PrimType.Int)
+                let vw = emitVec4Broadcast out st indent w64
+                let vp = emitVec4Broadcast out st indent p64
+                let vmu = emitVec4Broadcast out st indent mu64
+                let vs1 = emitVec4Broadcast out st indent s1_64
+                let vs2 = emitVec4Broadcast out st indent s2_64
+                let vzero = emitVec4Broadcast out st indent (emitConstI64 out st indent 0)
+                let c0Idx = emitConstIdx out st indent 0
+                let c1Idx = emitConstIdx out st indent 1
+                let c4Idx = emitConstIdx out st indent 4
+                let iv = freshSsa st
+                emitIndent out st indent
+                emitStr out st "scf.for "
+                emitSsa out st iv
+                emitStr out st " = "
+                emitSsa out st c0Idx
+                emitStr out st " to "
+                emitSsa out st blkIdx
+                emitStr out st " step "
+                emitSsa out st c1Idx
+                emitStr out st " {\n"
+                let laneOff = emitMulIdx out st (indent + 1) iv c4Idx
+                let uPos = emitAddIdx out st (indent + 1) uOffIdx laneOff
+                let vPos = emitAddIdx out st (indent + 1) vOffIdx laneOff
+                let vu = emitVec4Load out st (indent + 1) bufS uPos bufMem
+                let vvRaw = emitVec4Load out st (indent + 1) bufS vPos bufMem
+                if ck = (int CallKind.SimdBarrettButterflyFwd4) then
+                    let vv = emitVec4BarrettMul out st (indent + 1) vvRaw vw vp vmu vs1 vs2 vzero
+                    let outU = emitVec4CtAddMod out st (indent + 1) vu vv vp vzero
+                    let outV = emitVec4CtSubMod out st (indent + 1) vu vv vp vzero
+                    emitVec4Store out st (indent + 1) outU bufS uPos bufMem
+                    emitVec4Store out st (indent + 1) outV bufS vPos bufMem
+                else
+                    let outU = emitVec4CtAddMod out st (indent + 1) vu vvRaw vp vzero
+                    let diff = emitVec4CtSubMod out st (indent + 1) vu vvRaw vp vzero
+                    let outV = emitVec4BarrettMul out st (indent + 1) diff vw vp vmu vs1 vs2 vzero
+                    emitVec4Store out st (indent + 1) outU bufS uPos bufMem
+                    emitVec4Store out st (indent + 1) outV bufS vPos bufMem
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.SimdBarrettScale4 | CallKind.SimdBarrettMac4 ->
+                let dstS = stk.[baseTop]
+                let dstTy = ast.Ty.[ex.[argStart]].Idx
+                let dstMem = if isViewTy dstTy || isRoViewTy dstTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let dstOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int))
+                let srcS = stk.[baseTop + 2]
+                let srcTy = ast.Ty.[ex.[argStart + 2]].Idx
+                let srcMem = if isViewTy srcTy || isRoViewTy srcTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let srcOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 3] ast.Ty.[ex.[argStart + 3]].Idx (int PrimType.Int))
+                let blkIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 4] ast.Ty.[ex.[argStart + 4]].Idx (int PrimType.Int))
+                let s64 = emitCoerce sym out st indent stk.[baseTop + 5] ast.Ty.[ex.[argStart + 5]].Idx (int PrimType.Int)
+                let p64 = emitCoerce sym out st indent stk.[baseTop + 6] ast.Ty.[ex.[argStart + 6]].Idx (int PrimType.Int)
+                let mu64 = emitCoerce sym out st indent stk.[baseTop + 7] ast.Ty.[ex.[argStart + 7]].Idx (int PrimType.Int)
+                let s1_64 = emitCoerce sym out st indent stk.[baseTop + 8] ast.Ty.[ex.[argStart + 8]].Idx (int PrimType.Int)
+                let s2_64 = emitCoerce sym out st indent stk.[baseTop + 9] ast.Ty.[ex.[argStart + 9]].Idx (int PrimType.Int)
+                let vs = emitVec4Broadcast out st indent s64
+                let vp = emitVec4Broadcast out st indent p64
+                let vmu = emitVec4Broadcast out st indent mu64
+                let vs1 = emitVec4Broadcast out st indent s1_64
+                let vs2 = emitVec4Broadcast out st indent s2_64
+                let vzero = emitVec4Broadcast out st indent (emitConstI64 out st indent 0)
+                let c0Idx = emitConstIdx out st indent 0
+                let c1Idx = emitConstIdx out st indent 1
+                let c4Idx = emitConstIdx out st indent 4
+                let iv = freshSsa st
+                emitIndent out st indent
+                emitStr out st "scf.for "
+                emitSsa out st iv
+                emitStr out st " = "
+                emitSsa out st c0Idx
+                emitStr out st " to "
+                emitSsa out st blkIdx
+                emitStr out st " step "
+                emitSsa out st c1Idx
+                emitStr out st " {\n"
+                let laneOff = emitMulIdx out st (indent + 1) iv c4Idx
+                let dPos = emitAddIdx out st (indent + 1) dstOffIdx laneOff
+                let sPos = emitAddIdx out st (indent + 1) srcOffIdx laneOff
+                let vx = emitVec4Load out st (indent + 1) srcS sPos srcMem
+                let prod = emitVec4BarrettMul out st (indent + 1) vx vs vp vmu vs1 vs2 vzero
+                if ck = (int CallKind.SimdBarrettScale4) then
+                    emitVec4Store out st (indent + 1) prod dstS dPos dstMem
+                else
+                    let vacc = emitVec4Load out st (indent + 1) dstS dPos dstMem
+                    let sum = emitVec4CtAddMod out st (indent + 1) vacc prod vp vzero
+                    emitVec4Store out st (indent + 1) sum dstS dPos dstMem
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.SimdBarrettMulVec4 ->
+                let dstS = stk.[baseTop]
+                let dstTy = ast.Ty.[ex.[argStart]].Idx
+                let dstMem = if isViewTy dstTy || isRoViewTy dstTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let dstOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int))
+                let aS = stk.[baseTop + 2]
+                let aTy = ast.Ty.[ex.[argStart + 2]].Idx
+                let aMem = if isViewTy aTy || isRoViewTy aTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let aOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 3] ast.Ty.[ex.[argStart + 3]].Idx (int PrimType.Int))
+                let bS = stk.[baseTop + 4]
+                let bTy = ast.Ty.[ex.[argStart + 4]].Idx
+                let bMem = if isViewTy bTy || isRoViewTy bTy then "memref<?xi64, strided<[1], offset: ?>>" else "memref<?xi64>"
+                let bOffIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 5] ast.Ty.[ex.[argStart + 5]].Idx (int PrimType.Int))
+                let blkIdx = emitI64ToIdx out st indent (emitCoerce sym out st indent stk.[baseTop + 6] ast.Ty.[ex.[argStart + 6]].Idx (int PrimType.Int))
+                let p64 = emitCoerce sym out st indent stk.[baseTop + 7] ast.Ty.[ex.[argStart + 7]].Idx (int PrimType.Int)
+                let mu64 = emitCoerce sym out st indent stk.[baseTop + 8] ast.Ty.[ex.[argStart + 8]].Idx (int PrimType.Int)
+                let s1_64 = emitCoerce sym out st indent stk.[baseTop + 9] ast.Ty.[ex.[argStart + 9]].Idx (int PrimType.Int)
+                let s2_64 = emitCoerce sym out st indent stk.[baseTop + 10] ast.Ty.[ex.[argStart + 10]].Idx (int PrimType.Int)
+                let vp = emitVec4Broadcast out st indent p64
+                let vmu = emitVec4Broadcast out st indent mu64
+                let vs1 = emitVec4Broadcast out st indent s1_64
+                let vs2 = emitVec4Broadcast out st indent s2_64
+                let vzero = emitVec4Broadcast out st indent (emitConstI64 out st indent 0)
+                let c0Idx = emitConstIdx out st indent 0
+                let c1Idx = emitConstIdx out st indent 1
+                let c4Idx = emitConstIdx out st indent 4
+                let iv = freshSsa st
+                emitIndent out st indent
+                emitStr out st "scf.for "
+                emitSsa out st iv
+                emitStr out st " = "
+                emitSsa out st c0Idx
+                emitStr out st " to "
+                emitSsa out st blkIdx
+                emitStr out st " step "
+                emitSsa out st c1Idx
+                emitStr out st " {\n"
+                let laneOff = emitMulIdx out st (indent + 1) iv c4Idx
+                let dPos = emitAddIdx out st (indent + 1) dstOffIdx laneOff
+                let aPos = emitAddIdx out st (indent + 1) aOffIdx laneOff
+                let bPos = emitAddIdx out st (indent + 1) bOffIdx laneOff
+                let va = emitVec4Load out st (indent + 1) aS aPos aMem
+                let vb = emitVec4Load out st (indent + 1) bS bPos bMem
+                let prod = emitVec4BarrettMul out st (indent + 1) va vb vp vmu vs1 vs2 vzero
+                emitVec4Store out st (indent + 1) prod dstS dPos dstMem
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- emitZero sym out st indent (int PrimType.Unit)
             | CallKind.NativeZeroed ->
                 if not (isMemRefTy sym (mlirRepTy sym ty)) then
                     res <- emitZero sym out st indent ty
