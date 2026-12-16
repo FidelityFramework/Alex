@@ -5151,6 +5151,103 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st viewTyStr
                 emitStr out st ", index, i64) -> ()\n"
                 res <- emitZero sym out st indent (int PrimType.Unit)
+            | CallKind.AtomicFetchAddAt | CallKind.AtomicExchangeAt ->
+                let ord = ast.F5.[o]
+                let isAddAt = ck = (int CallKind.AtomicFetchAddAt)
+                let bTy = ast.Ty.[ex.[argStart]].Idx
+                let viewTyStr = "memref<?xi64, strided<[1], offset: ?>>"
+                let viewS =
+                    if isAnyViewTy (mlirRepTy sym bTy) then stk.[baseTop]
+                    else
+                        let cs = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cs
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop]
+                        emitStr out st " : "
+                        emitMlirType sym out st bTy
+                        emitStr out st " to "
+                        emitStr out st viewTyStr
+                        emitStr out st "\n"
+                        cs
+                let idx64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st idx64
+                emitStr out st " : i64 to index\n"
+                let valS = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Int)
+                let symName =
+                    if isAddAt then
+                        if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_fetch_add_relaxed_at_i64"
+                        elif ord = (int AtomicOrder.AcquireRelease) then "@__clef_atomic_fetch_add_acqrel_at_i64"
+                        else "@__clef_atomic_fetch_add_seqcst_at_i64"
+                    else
+                        if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_xchg_relaxed_at_i64"
+                        elif ord = (int AtomicOrder.AcquireRelease) then "@__clef_atomic_xchg_acqrel_at_i64"
+                        else "@__clef_atomic_xchg_seqcst_at_i64"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st viewS
+                emitStr out st ", "
+                emitSsa out st idxS
+                emitStr out st ", "
+                emitSsa out st valS
+                emitStr out st ") : ("
+                emitStr out st viewTyStr
+                emitStr out st ", index, i64) -> i64\n"
+            | CallKind.AtomicCompareExchangeAt ->
+                let ord = ast.F5.[o]
+                let bTy = ast.Ty.[ex.[argStart]].Idx
+                let viewTyStr = "memref<?xi64, strided<[1], offset: ?>>"
+                let viewS =
+                    if isAnyViewTy (mlirRepTy sym bTy) then stk.[baseTop]
+                    else
+                        let cs = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cs
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop]
+                        emitStr out st " : "
+                        emitMlirType sym out st bTy
+                        emitStr out st " to "
+                        emitStr out st viewTyStr
+                        emitStr out st "\n"
+                        cs
+                let idx64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                let idxS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxS
+                emitStr out st " = arith.index_cast "
+                emitSsa out st idx64
+                emitStr out st " : i64 to index\n"
+                let expS = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Int)
+                let desS = emitCoerce sym out st indent stk.[baseTop + 3] ast.Ty.[ex.[argStart + 3]].Idx (int PrimType.Int)
+                let symName =
+                    if ord = (int AtomicOrder.Relaxed) then "@__clef_atomic_cmpxchg_relaxed_at_i64"
+                    elif ord = (int AtomicOrder.AcquireRelease) then "@__clef_atomic_cmpxchg_acqrel_at_i64"
+                    else "@__clef_atomic_cmpxchg_seqcst_at_i64"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call "
+                emitStr out st symName
+                emitStr out st "("
+                emitSsa out st viewS
+                emitStr out st ", "
+                emitSsa out st idxS
+                emitStr out st ", "
+                emitSsa out st expS
+                emitStr out st ", "
+                emitSsa out st desS
+                emitStr out st ") : ("
+                emitStr out st viewTyStr
+                emitStr out st ", index, i64, i64) -> i64\n"
             | CallKind.FnPtrOfFunction ->
                 let targetFi = ast.F5.[o]
                 let fpTy = mlirRepTy sym ty

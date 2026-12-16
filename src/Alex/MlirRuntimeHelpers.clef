@@ -759,6 +759,9 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "  memref.global \"private\" @__phg_"
         emitStr out st chunkBase
         emitStr out st "free : memref<65536xi64> = uninitialized\n"
+        emitStr out st "  memref.global \"private\" @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "lock : memref<1xi64> = dense<0>\n"
         emitStr out st fnHdr
         emitStr out st "__phg_box_"
         emitStr out st symBase
@@ -770,6 +773,17 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "    %c12 = arith.constant 12 : i64\n"
         emitStr out st "    %mask = arith.constant 4095 : i64\n"
         emitStr out st "    %z64 = arith.constant 0 : i64\n"
+        emitStr out st "    %lockRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "lock : memref<1xi64>\n"
+        emitStr out st "    %lockView = memref.cast %lockRef : memref<1xi64> to memref<?xi64, strided<[1], offset: ?>>\n"
+        emitStr out st "    scf.while : () -> () {\n"
+        emitStr out st "      %prevL = func.call @__clef_atomic_xchg_acqrel_at_i64(%lockView, %c0, %c1) : (memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        emitStr out st "      %busy = arith.cmpi ne, %prevL, %z64 : i64\n"
+        emitStr out st "      scf.condition(%busy)\n"
+        emitStr out st "    } do {\n"
+        emitStr out st "      scf.yield\n"
+        emitStr out st "    }\n"
         emitStr out st "    %chunks = memref.get_global @__phg_"
         emitStr out st chunkBase
         emitStr out st "chunks : memref<16384xmemref<4096x"
@@ -822,6 +836,7 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "    memref.store %v, %chunk[%sIdx] : memref<4096x"
         emitStr out st memTy
         emitStr out st ">\n"
+        emitStr out st "    func.call @__clef_atomic_store_release_at_i64(%lockView, %c0, %z64) : (memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
         emitStr out st "    func.return %id : i64\n"
         emitStr out st "  }\n"
         emitStr out st fnHdr
@@ -834,6 +849,17 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "    %cap = arith.constant 65536 : i64\n"
         emitStr out st "    %posId = arith.cmpi sgt, %id, %z64 : i64\n"
         emitStr out st "    scf.if %posId {\n"
+        emitStr out st "      %lockRef = memref.get_global @__phg_"
+        emitStr out st chunkBase
+        emitStr out st "lock : memref<1xi64>\n"
+        emitStr out st "      %lockView = memref.cast %lockRef : memref<1xi64> to memref<?xi64, strided<[1], offset: ?>>\n"
+        emitStr out st "      scf.while : () -> () {\n"
+        emitStr out st "        %prevL = func.call @__clef_atomic_xchg_acqrel_at_i64(%lockView, %c0, %c1) : (memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        emitStr out st "        %busy = arith.cmpi ne, %prevL, %z64 : i64\n"
+        emitStr out st "        scf.condition(%busy)\n"
+        emitStr out st "      } do {\n"
+        emitStr out st "        scf.yield\n"
+        emitStr out st "      }\n"
         emitStr out st "      %fcRef = memref.get_global @__phg_"
         emitStr out st chunkBase
         emitStr out st "freecnt : memref<1xi64>\n"
@@ -848,6 +874,7 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "        %fcNext = arith.addi %fc, %c1 : i64\n"
         emitStr out st "        memref.store %fcNext, %fcRef[%c0] : memref<1xi64>\n"
         emitStr out st "      }\n"
+        emitStr out st "      func.call @__clef_atomic_store_release_at_i64(%lockView, %c0, %z64) : (memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
         emitStr out st "    }\n"
         emitStr out st "    func.return\n"
         emitStr out st "  }\n"
@@ -917,7 +944,20 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i32ref" "i32" "memref<?xi32>" out st
     if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "i64ref" "i64" "memref<?xi64>" out st
-    let am = sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask]
+    let hasAnyBoxDef =
+        emitDefs
+        && (sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <> 0
+            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <> 0
+            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0
+            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <> 0
+            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <> 0
+            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <> 0
+            || st.[(stSlotIdx StateSlot.UseBoxRef)] <> 0
+            || st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0)
+    let am =
+        let rawAm = sym.Raw.[mlirFlagIdx MlirFlagSlot.UseAtomicsMask]
+        if hasAnyBoxDef then rawAm ||| 524288 ||| 33554432
+        else rawAm
     if am <> 0 then
         if (am &&& 1) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_relaxed_ref_i64(memref<i64>) -> i64\n"
         if (am &&& 2) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_acquire_ref_i64(memref<i64>) -> i64\n"
@@ -940,6 +980,15 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         if (am &&& 262144) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
         if (am &&& 524288) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_release_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
         if (am &&& 1048576) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> ()\n"
+        if (am &&& 2097152) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 4194304) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_acqrel_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 8388608) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 16777216) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 33554432) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_acqrel_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 67108864) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64) -> i64\n"
+        if (am &&& 134217728) <> 0 then emitStr out st "  func.func private @__clef_atomic_cmpxchg_relaxed_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64, i64) -> i64\n"
+        if (am &&& 268435456) <> 0 then emitStr out st "  func.func private @__clef_atomic_cmpxchg_acqrel_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64, i64) -> i64\n"
+        if (am &&& 536870912) <> 0 then emitStr out st "  func.func private @__clef_atomic_cmpxchg_seqcst_at_i64(memref<?xi64, strided<[1], offset: ?>>, index, i64, i64) -> i64\n"
     let fm = sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFfiViewMask]
     if fm <> 0 then
         if (fm &&& 1) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i8(i64, i64) -> memref<?xi8, strided<[1], offset: ?>>\n"
