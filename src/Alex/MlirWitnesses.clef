@@ -81,9 +81,21 @@ let emitI64ToIdx (out: int array) (st: int array) (indent: int) (v64: int) : int
     emitStr out st " : i64 to index\n"
     r
 
+/// True iff `ty` requires structural comparison via `emitCompareI64` (`Sets 0054, 0066, 0094`).
+let needsStructuralCmp (sym: SymStore) (ty: int) : bool =
+    let rty = mlirRepTy sym ty
+    rty = (int PrimType.Str)
+    || rty = (int PrimType.Unit)
+    || isAnyArrTyPhg rty
+    || isAnyViewTy rty
+    || isBuiltinListTy rty
+    || (rty >= (int TypeRange.TupBase) && rty < (int TypeRange.FnBase))
+    || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) && not (isBitPackedTy sym rty) && not (isBoundedSingleIntStructTy sym rty))
+    || (rty >= (int TypeRange.DuBase) && rty < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym rty))
+
 /// Structural total comparison returning `i64` (`0 = Comparison.Less`, `1 = Comparison.Equal`, `2 = Comparison.More`).
 /// Pure MLIR (`arith` / `scf` / `memref` / `vector` / `func.call @__phg_str_cmp`); zero LLVM ops.
-/// @spec-rule: rule.compare.value@0094
+/// @spec-rule: rule.compare.value@0094, rule.equality.record@0054, rule.ordering.record@0054, rule.equality.anonymous-record@0054, rule.ordering.anonymous-record@0054, rule.equality.union@0054, rule.ordering.union@0054, rule.equality.array@0066, rule.ordering.array@0066
 let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) (depth: int) : int =
     require (0 <= depth && depth <= 8)
     decreases (8 - depth)
@@ -93,7 +105,8 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
     if depth >= 8 then c1
     else
         let rty = mlirRepTy sym ty
-        if isFloatTy rty then
+        if rty = (int PrimType.Unit) then c1
+        elif isFloatTy rty then
             let ltS = freshSsa st
             emitIndent out st indent
             emitSsa out st ltS
@@ -270,6 +283,211 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
             emitIndent out st indent
             emitStr out st "}\n"
             res
+        elif isBuiltinListTy rty then
+            // Lexicographical structural comparison on built-in `list<'T>` (Empty < Cons; head then tail) via `scf.while`
+            let elTy = builtinListElemTy sym rty
+            let slotA = freshSsa st
+            emitIndent out st indent
+            emitSsa out st slotA
+            emitStr out st " = memref.alloca() : memref<memref<?xi64>>\n"
+            emitIndent out st indent
+            emitStr out st "memref.store "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st slotA
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            let slotB = freshSsa st
+            emitIndent out st indent
+            emitSsa out st slotB
+            emitStr out st " = memref.alloca() : memref<memref<?xi64>>\n"
+            emitIndent out st indent
+            emitStr out st "memref.store "
+            emitSsa out st rS
+            emitStr out st ", "
+            emitSsa out st slotB
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            let resSlot = freshSsa st
+            emitIndent out st indent
+            emitSsa out st resSlot
+            emitStr out st " = memref.alloca() : memref<i64>\n"
+            emitIndent out st indent
+            emitStr out st "memref.store "
+            emitSsa out st c1
+            emitStr out st ", "
+            emitSsa out st resSlot
+            emitStr out st "[] : memref<i64>\n"
+            let doneSlot = freshSsa st
+            emitIndent out st indent
+            emitSsa out st doneSlot
+            emitStr out st " = memref.alloca() : memref<i1>\n"
+            let cFalse = emitConstBool out st indent false
+            let cTrue = emitConstBool out st indent true
+            emitIndent out st indent
+            emitStr out st "memref.store "
+            emitSsa out st cFalse
+            emitStr out st ", "
+            emitSsa out st doneSlot
+            emitStr out st "[] : memref<i1>\n"
+            emitIndent out st indent
+            emitStr out st "scf.while () : () -> () {\n"
+            let dFlag = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st dFlag
+            emitStr out st " = memref.load "
+            emitSsa out st doneSlot
+            emitStr out st "[] : memref<i1>\n"
+            let notDone = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st notDone
+            emitStr out st " = arith.xori "
+            emitSsa out st dFlag
+            emitStr out st ", "
+            emitSsa out st cTrue
+            emitStr out st " : i1\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.condition("
+            emitSsa out st notDone
+            emitStr out st ")\n"
+            emitIndent out st indent
+            emitStr out st "} do {\n"
+            let curA = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st curA
+            emitStr out st " = memref.load "
+            emitSsa out st slotA
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            let curB = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st curB
+            emitStr out st " = memref.load "
+            emitSsa out st slotB
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            let tagA = emitLoadI64Slot out st (indent + 1) curA 0
+            let tagB = emitLoadI64Slot out st (indent + 1) curB 0
+            let tEq = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st tEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tagA
+            emitStr out st ", "
+            emitSsa out st tagB
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.if "
+            emitSsa out st tEq
+            emitStr out st " {\n"
+            let bothNil = freshSsa st
+            emitIndent out st (indent + 2)
+            emitSsa out st bothNil
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tagA
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "scf.if "
+            emitSsa out st bothNil
+            emitStr out st " {\n"
+            emitIndent out st (indent + 3)
+            emitStr out st "memref.store "
+            emitSsa out st cTrue
+            emitStr out st ", "
+            emitSsa out st doneSlot
+            emitStr out st "[] : memref<i1>\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "} else {\n"
+            let hA = emitUnpackFromI64 sym out st (indent + 3) (emitLoadI64Slot out st (indent + 3) curA 1) elTy
+            let hB = emitUnpackFromI64 sym out st (indent + 3) (emitLoadI64Slot out st (indent + 3) curB 1) elTy
+            let hc = emitCompareI64 hA hB elTy (indent + 3) sym st out (depth + 1)
+            let hEq = freshSsa st
+            emitIndent out st (indent + 3)
+            emitSsa out st hEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st hc
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 3)
+            emitStr out st "scf.if "
+            emitSsa out st hEq
+            emitStr out st " {\n"
+            let tA = emitUnpackFromI64 sym out st (indent + 4) (emitLoadI64Slot out st (indent + 4) curA 2) rty
+            let tB = emitUnpackFromI64 sym out st (indent + 4) (emitLoadI64Slot out st (indent + 4) curB 2) rty
+            emitIndent out st (indent + 4)
+            emitStr out st "memref.store "
+            emitSsa out st tA
+            emitStr out st ", "
+            emitSsa out st slotA
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            emitIndent out st (indent + 4)
+            emitStr out st "memref.store "
+            emitSsa out st tB
+            emitStr out st ", "
+            emitSsa out st slotB
+            emitStr out st "[] : memref<memref<?xi64>>\n"
+            emitIndent out st (indent + 3)
+            emitStr out st "} else {\n"
+            emitIndent out st (indent + 4)
+            emitStr out st "memref.store "
+            emitSsa out st hc
+            emitStr out st ", "
+            emitSsa out st resSlot
+            emitStr out st "[] : memref<i64>\n"
+            emitIndent out st (indent + 4)
+            emitStr out st "memref.store "
+            emitSsa out st cTrue
+            emitStr out st ", "
+            emitSsa out st doneSlot
+            emitStr out st "[] : memref<i1>\n"
+            emitIndent out st (indent + 3)
+            emitStr out st "}\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "}\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "} else {\n"
+            let tLt = freshSsa st
+            emitIndent out st (indent + 2)
+            emitSsa out st tLt
+            emitStr out st " = arith.cmpi slt, "
+            emitSsa out st tagA
+            emitStr out st ", "
+            emitSsa out st tagB
+            emitStr out st " : i64\n"
+            let tRes = freshSsa st
+            emitIndent out st (indent + 2)
+            emitSsa out st tRes
+            emitStr out st " = arith.select "
+            emitSsa out st tLt
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st ", "
+            emitSsa out st c2
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "memref.store "
+            emitSsa out st tRes
+            emitStr out st ", "
+            emitSsa out st resSlot
+            emitStr out st "[] : memref<i64>\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "memref.store "
+            emitSsa out st cTrue
+            emitStr out st ", "
+            emitSsa out st doneSlot
+            emitStr out st "[] : memref<i1>\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "}\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            let finL = freshSsa st
+            emitIndent out st indent
+            emitSsa out st finL
+            emitStr out st " = memref.load "
+            emitSsa out st resSlot
+            emitStr out st "[] : memref<i64>\n"
+            finL
         elif rty >= (int TypeRange.TupBase) && rty < (int TypeRange.OptBase) then
             let toff = rty - (int TypeRange.TupBase)
             let arity = sym.Core.Tup.Arity.[toff]
@@ -435,6 +653,7 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
             let recId = rty - (int TypeRange.RecBase)
             let rfStart = sym.Core.Rec.FldStart.[recId]
             let fCnt = sym.Core.Rec.FldCnt.[recId]
+            let uvW = unboxedVecWidth sym rty
             let mutable acc = c1
             let mutable fi = 0
             while fi < fCnt do
@@ -453,8 +672,8 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
                 emitStr out st " = scf.if "
                 emitSsa out st isEq
                 emitStr out st " -> (i64) {\n"
-                let lRaw = emitLoadI64Slot out st (indent + 1) lS fi
-                let rRaw = emitLoadI64Slot out st (indent + 1) rS fi
+                let lRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) lS uvW fi else emitLoadI64Slot out st (indent + 1) lS fi
+                let rRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) rS uvW fi else emitLoadI64Slot out st (indent + 1) rS fi
                 let lF = emitUnpackFromI64 sym out st (indent + 1) lRaw fTy
                 let rF = emitUnpackFromI64 sym out st (indent + 1) rRaw fTy
                 let fc = emitCompareI64 lF rF fTy (indent + 1) sym st out (depth + 1)
@@ -1275,11 +1494,37 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitAllocI64Slots out st indent totFields
                 if baseN >= 0 then
                     let baseS = emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
-                    let mutable ci = 0
-                    while ci < totFields do
-                        let oldV = emitLoadI64Slot out st indent baseS ci
-                        emitStoreI64Slot out st indent mem ci oldV
-                        ci <- ci + 1
+                    let baseTy = ast.Ty.[baseN].Idx
+                    let srcRecId = if baseTy >= (int TypeRange.RecBase) && baseTy < (int TypeRange.DuBase) then baseTy - (int TypeRange.RecBase) else recId
+                    if srcRecId = recId then
+                        let mutable ci = 0
+                        while ci < totFields do
+                            let oldV = emitLoadI64Slot out st indent baseS ci
+                            emitStoreI64Slot out st indent mem ci oldV
+                            ci <- ci + 1
+                    else
+                        // Anonymous copy-and-update (`{| p with ... |}`): copy each non-overridden field by name from `srcRecId`
+                        let mutable ci = 0
+                        while ci < totFields do
+                            let dfo = rfStart + ci
+                            let dNs = _sRecFld.NameOff.[dfo]
+                            let dNl = _sRecFld.NameLen.[dfo]
+                            let mutable overridden = false
+                            let mutable ui = 0
+                            while ui < fCnt && not overridden do
+                                let ftU = ex.[fStart + ui * 2]
+                                if ftU >= 0 && bytesEq src (tokStart tok ftU) (tokLen tok ftU) src dNs dNl then overridden <- true
+                                ui <- ui + 1
+                            if not overridden then
+                                let srcFi = findRecField src sym srcRecId dNs dNl
+                                if srcFi >= 0 then
+                                    let oldV =
+                                        if isBoundedSingleIntStructRec sym srcRecId then
+                                            emitPackToI64 sym out st indent baseS baseTy
+                                        else
+                                            emitLoadI64Slot out st indent baseS srcFi
+                                    emitStoreI64Slot out st indent mem ci oldV
+                            ci <- ci + 1
                 let mutable i = 0
                 while i < fCnt do
                     let fTok = ex.[fStart + i * 2]
@@ -1322,6 +1567,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                   ast.F1.[subN].Idx = (int TokenKind.Le) || ast.F1.[subN].Idx = (int TokenKind.Gt) || ast.F1.[subN].Idx = (int TokenKind.Ge)) &&
                  ast.Ty.[ast.F2.[subN].Idx].Idx <> (int PrimType.Str) &&
                  not (isFloatTy ast.Ty.[ast.F2.[subN].Idx].Idx) &&
+                 not (needsStructuralCmp sym ast.Ty.[ast.F2.[subN].Idx].Idx) &&
                  unboxedVecWidth sym ast.Ty.[ast.F2.[subN].Idx].Idx = 0 then
                 // Direct integer-comparison inversion (never float due to NaN!).
                 let cOp = ast.F1.[subN].Idx
@@ -1793,23 +2039,6 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitSsa out st rS0
                         emitStr out st " : f64\n"
                         res
-                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && (isBuiltinListTy lt || isBuiltinListTy rt) then
-                        let lhsIsEmpty = lhsN >= 0 && (int ast.Kind.[lhsN]) = (int NodeKind.Var) && toVarKind ast.F4.[lhsN].Idx = VarKind.ListEmpty
-                        let rhsIsEmpty = rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Var) && toVarKind ast.F4.[rhsN].Idx = VarKind.ListEmpty
-                        let tagS =
-                            if lhsIsEmpty && not rhsIsEmpty then emitLoadI64Slot out st indent rS0 0
-                            else emitLoadI64Slot out st indent lS 0
-                        let z0 = emitConstI64 out st indent 0
-                        let cmp = freshSsa st
-                        emitIndent out st indent
-                        emitSsa out st cmp
-                        if op = (int TokenKind.Eq) then emitStr out st " = arith.cmpi eq, "
-                        else emitStr out st " = arith.cmpi ne, "
-                        emitSsa out st tagS
-                        emitStr out st ", "
-                        emitSsa out st z0
-                        emitStr out st " : i64\n"
-                        cmp
                     elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && lt = (int PrimType.Str) then
                         let eqS = freshSsa st
                         emitIndent out st indent
@@ -1836,74 +2065,24 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             emitSsa out st t1
                             emitStr out st " : i1\n"
                             neS
-                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && unboxedVecWidth sym lt > 0 then
-                        let uvW = unboxedVecWidth sym lt
-                        let cmpV = freshSsa st
-                        emitIndent out st indent
-                        emitSsa out st cmpV
-                        emitStr out st " = arith.cmpi eq, "
-                        emitSsa out st lS
-                        emitStr out st ", "
-                        emitSsa out st rS0
-                        emitStr out st " : vector<"
-                        emitInt out st uvW
-                        emitStr out st "xi64>\n"
-                        let mutable accEq = freshSsa st
-                        emitIndent out st indent
-                        emitSsa out st accEq
-                        emitStr out st " = vector.extract "
-                        emitSsa out st cmpV
-                        emitStr out st "[0] : i1 from vector<"
-                        emitInt out st uvW
-                        emitStr out st "xi1>\n"
-                        let mutable li = 1
-                        while li < uvW do
-                            let bLane = freshSsa st
-                            emitIndent out st indent
-                            emitSsa out st bLane
-                            emitStr out st " = vector.extract "
-                            emitSsa out st cmpV
-                            emitStr out st "["
-                            emitInt out st li
-                            emitStr out st "] : i1 from vector<"
-                            emitInt out st uvW
-                            emitStr out st "xi1>\n"
-                            let nxtEq = freshSsa st
-                            emitIndent out st indent
-                            emitSsa out st nxtEq
-                            emitStr out st " = arith.andi "
-                            emitSsa out st accEq
-                            emitStr out st ", "
-                            emitSsa out st bLane
-                            emitStr out st " : i1\n"
-                            accEq <- nxtEq
-                            li <- li + 1
-                        if op = (int TokenKind.Eq) then
-                            accEq
-                        else
-                            let t1 = emitConstBool out st indent true
-                            let neS = freshSsa st
-                            emitIndent out st indent
-                            emitSsa out st neS
-                            emitStr out st " = arith.xori "
-                            emitSsa out st accEq
-                            emitStr out st ", "
-                            emitSsa out st t1
-                            emitStr out st " : i1\n"
-                            neS
-                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && (lt >= (int TypeRange.TupBase) && lt < (int TypeRange.OptBase)) then
+                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq) || op = (int TokenKind.Lt) || op = (int TokenKind.Le) || op = (int TokenKind.Gt) || op = (int TokenKind.Ge)) && needsStructuralCmp sym lt then
                         let cmpS = emitCompareI64 lS rS0 lt indent sym st out 0
-                        let c1Eq = emitConstI64 out st indent 1
-                        let eqRes = freshSsa st
+                        let rhsC =
+                            if op = (int TokenKind.Lt) then emitConstI64 out st indent 0
+                            elif op = (int TokenKind.Gt) then emitConstI64 out st indent 2
+                            else emitConstI64 out st indent 1
+                        let cmpRes = freshSsa st
                         emitIndent out st indent
-                        emitSsa out st eqRes
-                        if op = (int TokenKind.Eq) then emitStr out st " = arith.cmpi eq, "
-                        else emitStr out st " = arith.cmpi ne, "
+                        emitSsa out st cmpRes
+                        if op = (int TokenKind.Eq) || op = (int TokenKind.Lt) || op = (int TokenKind.Gt) then emitStr out st " = arith.cmpi eq, "
+                        elif op = (int TokenKind.Neq) then emitStr out st " = arith.cmpi ne, "
+                        elif op = (int TokenKind.Le) then emitStr out st " = arith.cmpi sle, "
+                        else emitStr out st " = arith.cmpi sge, "
                         emitSsa out st cmpS
                         emitStr out st ", "
-                        emitSsa out st c1Eq
+                        emitSsa out st rhsC
                         emitStr out st " : i64\n"
-                        eqRes
+                        cmpRes
                     else
                         let rS = emitCoerce sym out st indent rS0 rt lt
                         let uns = isUnsignedTy sym lt
