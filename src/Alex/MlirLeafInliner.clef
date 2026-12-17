@@ -449,7 +449,7 @@ let phgStaticArrK (fi: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA
             else 0
 
 /// Returns `true` iff `nid` is a direct rvalue expression that unconditionally yields a freshly `memref.alloc`-allocated
-/// heap buffer (never a `.rodata` global, `.bss` static global, empty global, `PlacementKind.Stack` alloca, `Arena` view, or variable alias).
+/// base heap buffer (never a `.rodata` global, `.bss` static global, empty global, `PlacementKind.Stack` alloca, `Arena` view, or variable alias).
 /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
 let isFreshOwnedHeapExpr (nid: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
     if nid < 0 || nid >= ast.Kind.Length then false

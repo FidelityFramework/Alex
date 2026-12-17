@@ -300,6 +300,7 @@ let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int
     emitStr out st "\n"
     emitIndent out st (indent + 1)
     emitStr out st "}\n"
+    emitMemrefDealloc sym out st (indent + 1) oldBuf arrTy
     emitIndent out st (indent + 1)
     emitStr out st "memref.store "
     emitSsa out st newBuf
@@ -343,6 +344,72 @@ let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int
     emitStr out st ", "
     emitSsa out st cntSlot
     emitStr out st "[] : memref<index>\n"
+
+/// Trim an over-allocated comprehension scratch buffer `srcS` down to exact length `finCnt`:
+/// - When `arenaS >= 0` (arena-backed), emits zero-copy `memref.subview %srcS[0][%finCnt][1]`.
+/// - When `arenaS < 0` (heap-backed), allocates an exact-sized base `memref.alloc(%finCnt)`, copies `0..finCnt-1`,
+///   and emits `memref.dealloc %srcS` so the returned SSA is ALWAYS a base `memref.alloc` (never a subview) with 0 leaked capacity.
+let emitCompTrimOwned (sym: SymStore) (out: int array) (st: int array) (indent: int) (arenaS: int) (srcS: int) (finCnt: int) (arrTy: int) : int =
+    if arenaS >= 0 then
+        let trimmed = freshSsa st
+        emitIndent out st indent
+        emitSsa out st trimmed
+        emitStr out st " = memref.subview "
+        emitSsa out st srcS
+        emitStr out st "[0]["
+        emitSsa out st finCnt
+        emitStr out st "][1] : "
+        emitMlirType sym out st arrTy
+        emitStr out st " to "
+        emitMlirType sym out st arrTy
+        emitStr out st "\n"
+        trimmed
+    else
+        let c0 = emitConstIdx out st indent 0
+        let c1 = emitConstIdx out st indent 1
+        let exactS = freshSsa st
+        emitIndent out st indent
+        emitSsa out st exactS
+        emitStr out st " = memref.alloc("
+        emitSsa out st finCnt
+        emitStr out st ") : "
+        emitMlirType sym out st arrTy
+        emitStr out st "\n"
+        let ivT = freshSsa st
+        emitIndent out st indent
+        emitStr out st "scf.for "
+        emitSsa out st ivT
+        emitStr out st " = "
+        emitSsa out st c0
+        emitStr out st " to "
+        emitSsa out st finCnt
+        emitStr out st " step "
+        emitSsa out st c1
+        emitStr out st " {\n"
+        let tv = freshSsa st
+        emitIndent out st (indent + 1)
+        emitSsa out st tv
+        emitStr out st " = memref.load "
+        emitSsa out st srcS
+        emitStr out st "["
+        emitSsa out st ivT
+        emitStr out st "] : "
+        emitMlirType sym out st arrTy
+        emitStr out st "\n"
+        emitIndent out st (indent + 1)
+        emitStr out st "memref.store "
+        emitSsa out st tv
+        emitStr out st ", "
+        emitSsa out st exactS
+        emitStr out st "["
+        emitSsa out st ivT
+        emitStr out st "] : "
+        emitMlirType sym out st arrTy
+        emitStr out st "\n"
+        emitIndent out st indent
+        emitStr out st "}\n"
+        emitMemrefDealloc sym out st indent srcS arrTy
+        exactS
 
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.pattern.union-case.matches@0053, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.or.matches@0042, rule.pattern.enumeration-constant@0057, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
