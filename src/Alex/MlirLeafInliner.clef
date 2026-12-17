@@ -641,6 +641,9 @@ let rec mlScanMutVars
                     flags.[li] <- flags.[li] ||| 2
             let fSeqP1 = forLoopSeqIdxPlus1 ast.F4.[o].Idx
             mlScanMutVars ast.F2.[o].Idx true preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
+            let fStepN = forLoopStepNode ast.F4.[o].Idx
+            if fStepN >= 0 then
+                mlScanMutVars fStepN true preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
             mlScanMutVars ast.F3.[o].Idx true preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
             mlScanMutVars ast.F5.[o] (inUnsafe || fSeqP1 > 0) preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
         | NodeKind.Binop ->

@@ -1463,8 +1463,16 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.For ->
             mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            let fStepN = forLoopStepNode ast.F4.[o].Idx
+            if fStepN >= 0 then
+                mlMarkCguRefs fStepN src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             mlMarkCguRefs ast.F5.[o] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+        | NodeKind.CeUse ->
+            mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+            if ast.F5.[o] > 0 then
+                let dispFi = ast.F5.[o] - 1
+                if dispFi >= 0 && dispFi < usedFn.Length then usedFn.[dispFi] <- 1
         | NodeKind.Record ->
             mlMarkCguRefs ast.F1.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             let s = ast.F2.[o].Idx
