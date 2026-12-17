@@ -935,6 +935,29 @@ module MlirByteWriterImpl =
             let raw = emitUnboxedVecLaneI64 out st indent scrutS effW 1
             emitUnpackFromI64 sym out st indent raw subTy
 
+    let emitMlirSafeIdentSlice (out: int array) (st: int array) (src: int array) (off: int) (len: int) : unit =
+        let mutable needsMangle = false
+        let mutable k = 0
+        while k < len && not needsMangle do
+            let c = src.[off + k]
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+            if not ok then needsMangle <- true
+            k <- k + 1
+        if not needsMangle then
+            emitSlice out st src off len
+        else
+            emitStr out st "__sym_"
+            let mutable j = 0
+            while j < len do
+                let c = src.[off + j]
+                let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                if ok then emitOctet out st c
+                else
+                    emitStr out st "_c"
+                    emitInt out st c
+                    emitStr out st "_"
+                j <- j + 1
+
     let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
         let _sFn = sym.Core.Fn
         let fo = fi
@@ -954,10 +977,10 @@ module MlirByteWriterImpl =
                 emitStr out st "@clef_m"
                 emitInt out st (ownerTag - 1)
                 emitStr out st "_"
-                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitMlirSafeIdentSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             else
                 emitStr out st "@clef_"
-                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitMlirSafeIdentSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
                 emitStr out st "_m"
                 emitInt out st (_sFn.Aux.[fo] &&& 65535)
