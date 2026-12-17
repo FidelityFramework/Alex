@@ -741,6 +741,8 @@ let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
     elif abiTag = 3 || abiTag = 4 then emitStr out st "i64"; true
     elif abiTag = 5 || abiTag = 6 then emitStr out st "i8"; true
     elif abiTag = 7 || abiTag = 8 then emitStr out st "i16"; true
+    elif abiTag = 9 then emitStr out st "f32"; true
+    elif abiTag = 10 then emitStr out st "f64"; true
     else
         // Fail closed on unset or unknown ABI width tag (zero silent fallbacks)
         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
@@ -763,6 +765,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
         || retAbi = (int AbiRetKind.U16) || retAbi = (int AbiRetKind.I16)
         || retAbi = (int AbiRetKind.U32) || retAbi = (int AbiRetKind.I32)
         || retAbi = (int AbiRetKind.I64)
+        || retAbi = (int AbiRetKind.F32) || retAbi = (int AbiRetKind.F64)
     if not validRet then
         st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
     else
@@ -788,6 +791,8 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
     elif retAbi = (int AbiRetKind.U8) || retAbi = (int AbiRetKind.I8) then emitStr out st ") -> i8 {\n"
     elif retAbi = (int AbiRetKind.U16) || retAbi = (int AbiRetKind.I16) then emitStr out st ") -> i16 {\n"
     elif retAbi = (int AbiRetKind.U32) || retAbi = (int AbiRetKind.I32) then emitStr out st ") -> i32 {\n"
+    elif retAbi = (int AbiRetKind.F32) then emitStr out st ") -> f32 {\n"
+    elif retAbi = (int AbiRetKind.F64) then emitStr out st ") -> f64 {\n"
     else emitStr out st ") -> i64 {\n"
     let callSsas : int array = Array.zeroCreate (if pCnt > 0 then pCnt else 1)
     if isUnitParam0 then
@@ -812,6 +817,14 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
                 let _ = emitCExportParamType out st tag
                 emitStr out st " to i64\n"
                 callSsas.[ci] <- extS
+            elif tag = 9 then
+                let extF = freshSsa st
+                emitStr out st "    "
+                emitSsa out st extF
+                emitStr out st " = arith.extf "
+                emitSsa out st ps
+                emitStr out st " : f32 to f64\n"
+                callSsas.[ci] <- extF
             else
                 callSsas.[ci] <- ps
             ci <- ci + 1
@@ -867,6 +880,20 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
         emitStr out st "    func.return "
         emitSsa out st r32
         emitStr out st " : i32\n"
+    elif retAbi = (int AbiRetKind.F32) then
+        let rf32 = freshSsa st
+        emitStr out st "    "
+        emitSsa out st rf32
+        emitStr out st " = arith.truncf "
+        emitSsa out st resS
+        emitStr out st " : f64 to f32\n"
+        emitStr out st "    func.return "
+        emitSsa out st rf32
+        emitStr out st " : f32\n"
+    elif retAbi = (int AbiRetKind.F64) then
+        emitStr out st "    func.return "
+        emitSsa out st resS
+        emitStr out st " : f64\n"
     else
         emitStr out st "    func.return "
         emitSsa out st resS

@@ -19,6 +19,9 @@ let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (att
         if abiTag = 1 || abiTag = 2 then emitStr out st "i32"
         elif abiTag = 3 || abiTag = 4 then emitStr out st "i64"
         elif abiTag = 5 || abiTag = 6 then emitStr out st "i8"
+        elif abiTag = 7 || abiTag = 8 then emitStr out st "i16"
+        elif abiTag = 9 then emitStr out st "f32"
+        elif abiTag = 10 then emitStr out st "f64"
         else emitMlirType sym out st pty
 
 let emitAbiRetSuffix (out: int array) (st: int array) (retAbi: int) : unit =
@@ -26,6 +29,8 @@ let emitAbiRetSuffix (out: int array) (st: int array) (retAbi: int) : unit =
     elif retAbi = (int AbiRetKind.U8) || retAbi = (int AbiRetKind.I8) then emitStr out st ") -> i8\n"
     elif retAbi = (int AbiRetKind.U16) || retAbi = (int AbiRetKind.I16) then emitStr out st ") -> i16\n"
     elif retAbi = (int AbiRetKind.U32) || retAbi = (int AbiRetKind.I32) then emitStr out st ") -> i32\n"
+    elif retAbi = (int AbiRetKind.F32) then emitStr out st ") -> f32\n"
+    elif retAbi = (int AbiRetKind.F64) then emitStr out st ") -> f64\n"
     else emitStr out st ") -> i64\n"
 
 /// Whether a `clef_rt` extern with no scalar `Ret` override returns a 64-bit memref descriptor
@@ -595,6 +600,22 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitSsa out st pSsa
             emitStr out st " : i64 to i8\n"
             pushStk stk st m8
+        elif pty = (int PrimType.Int) && (abiTag = 7 || abiTag = 8) then
+            let m16 = freshSsa st
+            emitStr out st "    "
+            emitSsa out st m16
+            emitStr out st " = arith.trunci "
+            emitSsa out st pSsa
+            emitStr out st " : i64 to i16\n"
+            pushStk stk st m16
+        elif pty = (int PrimType.Float) && abiTag = 9 then
+            let mf32 = freshSsa st
+            emitStr out st "    "
+            emitSsa out st mf32
+            emitStr out st " = arith.truncf "
+            emitSsa out st pSsa
+            emitStr out st " : f64 to f32\n"
+            pushStk stk st mf32
         else
             pushStk stk st pSsa
         mi <- mi + 1
@@ -815,6 +836,10 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let ext = freshSsa st
                     emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extsi "; emitSsa out st rawR; emitStr out st " : i32 to i64\n"
                     ext
+                elif effRetAbi = (int AbiRetKind.F32) then
+                    let ext = freshSsa st
+                    emitStr out st "    "; emitSsa out st ext; emitStr out st " = arith.extf "; emitSsa out st rawR; emitStr out st " : f32 to f64\n"
+                    ext
                 else rawR
             let finalR =
                 if memRet then
@@ -825,6 +850,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         emitStr out st "\n"
                         castR
                     else rawR
+                elif effRetAbi = (int AbiRetKind.F32) || effRetAbi = (int AbiRetKind.F64) then
+                    emitCoerce sym out st 2 widenedR (int PrimType.Float) retTy
                 else emitCoerce sym out st 2 widenedR (int PrimType.Int) retTy
             emitStr out st "    func.return "
             emitSsa out st finalR
