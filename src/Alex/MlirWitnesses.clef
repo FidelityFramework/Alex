@@ -81,6 +81,551 @@ let emitI64ToIdx (out: int array) (st: int array) (indent: int) (v64: int) : int
     emitStr out st " : i64 to index\n"
     r
 
+/// Structural total comparison returning `i64` (`0 = Comparison.Less`, `1 = Comparison.Equal`, `2 = Comparison.More`).
+/// Pure MLIR (`arith` / `scf` / `memref` / `vector` / `func.call @__phg_str_cmp`); zero LLVM ops.
+/// @spec-rule: rule.compare.value@0094
+let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) (depth: int) : int =
+    require (0 <= depth && depth <= 8)
+    decreases (8 - depth)
+    let c0 = emitConstI64 out st indent 0
+    let c1 = emitConstI64 out st indent 1
+    let c2 = emitConstI64 out st indent 2
+    if depth >= 8 then c1
+    else
+        let rty = mlirRepTy sym ty
+        if isFloatTy rty then
+            let ltS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st ltS
+            emitStr out st " = arith.cmpf olt, "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st rS
+            emitStr out st " : f64\n"
+            let gtS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st gtS
+            emitStr out st " = arith.cmpf ogt, "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st rS
+            emitStr out st " : f64\n"
+            let p1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st p1
+            emitStr out st " = arith.select "
+            emitSsa out st gtS
+            emitStr out st ", "
+            emitSsa out st c2
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = arith.select "
+            emitSsa out st ltS
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st ", "
+            emitSsa out st p1
+            emitStr out st " : i64\n"
+            res
+        elif rty = (int PrimType.Str) then
+            st.[(stSlotIdx StateSlot.UseStrEq)] <- 1
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = func.call @__phg_str_cmp("
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st rS
+            emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> i64\n"
+            res
+        elif isAnyArrTyPhg rty || isAnyViewTy rty then
+            // Length-first comparison per Set 0066 & Set 0094
+            let elTy = contiguousElemTy sym rty
+            let c0Idx = emitConstIdx out st indent 0
+            let c1Idx = emitConstIdx out st indent 1
+            let la = freshSsa st
+            emitIndent out st indent
+            emitSsa out st la
+            emitStr out st " = memref.dim "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st c0Idx
+            emitStr out st " : "
+            emitMlirType sym out st rty
+            emitStr out st "\n"
+            let lb = freshSsa st
+            emitIndent out st indent
+            emitSsa out st lb
+            emitStr out st " = memref.dim "
+            emitSsa out st rS
+            emitStr out st ", "
+            emitSsa out st c0Idx
+            emitStr out st " : "
+            emitMlirType sym out st rty
+            emitStr out st "\n"
+            let lenEq = freshSsa st
+            emitIndent out st indent
+            emitSsa out st lenEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st la
+            emitStr out st ", "
+            emitSsa out st lb
+            emitStr out st " : index\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st lenEq
+            emitStr out st " -> (i64) {\n"
+            let slot = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st slot
+            emitStr out st " = memref.alloca() : memref<i64>\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "memref.store "
+            emitSsa out st c1
+            emitStr out st ", "
+            emitSsa out st slot
+            emitStr out st "[] : memref<i64>\n"
+            let iv = freshSsa st
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.for "
+            emitSsa out st iv
+            emitStr out st " = "
+            emitSsa out st c0Idx
+            emitStr out st " to "
+            emitSsa out st la
+            emitStr out st " step "
+            emitSsa out st c1Idx
+            emitStr out st " {\n"
+            let cur = freshSsa st
+            emitIndent out st (indent + 2)
+            emitSsa out st cur
+            emitStr out st " = memref.load "
+            emitSsa out st slot
+            emitStr out st "[] : memref<i64>\n"
+            let stillEq = freshSsa st
+            emitIndent out st (indent + 2)
+            emitSsa out st stillEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st cur
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "scf.if "
+            emitSsa out st stillEq
+            emitStr out st " {\n"
+            let ea = emitLoadContigElem sym out st (indent + 3) lS rty iv
+            let eb = emitLoadContigElem sym out st (indent + 3) rS rty iv
+            let ec = emitCompareI64 ea eb elTy (indent + 3) sym st out (depth + 1)
+            emitIndent out st (indent + 3)
+            emitStr out st "memref.store "
+            emitSsa out st ec
+            emitStr out st ", "
+            emitSsa out st slot
+            emitStr out st "[] : memref<i64>\n"
+            emitIndent out st (indent + 2)
+            emitStr out st "}\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "}\n"
+            let finalV = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st finalV
+            emitStr out st " = memref.load "
+            emitSsa out st slot
+            emitStr out st "[] : memref<i64>\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st finalV
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            let lenLt = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st lenLt
+            emitStr out st " = arith.cmpi ult, "
+            emitSsa out st la
+            emitStr out st ", "
+            emitSsa out st lb
+            emitStr out st " : index\n"
+            let lenCmp = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st lenCmp
+            emitStr out st " = arith.select "
+            emitSsa out st lenLt
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st ", "
+            emitSsa out st c2
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st lenCmp
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+        elif rty >= (int TypeRange.TupBase) && rty < (int TypeRange.OptBase) then
+            let toff = rty - (int TypeRange.TupBase)
+            let arity = sym.Core.Tup.Arity.[toff]
+            let uvW = unboxedVecWidth sym rty
+            let mutable acc = c1
+            let mutable ei = 0
+            while ei < arity do
+                let eTy = phgTupElemTy sym toff ei
+                let isEq = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isEq
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st acc
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : i64\n"
+                let nxt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st nxt
+                emitStr out st " = scf.if "
+                emitSsa out st isEq
+                emitStr out st " -> (i64) {\n"
+                let lRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) lS uvW ei else emitLoadI64Slot out st (indent + 1) lS ei
+                let rRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) rS uvW ei else emitLoadI64Slot out st (indent + 1) rS ei
+                let lE = emitUnpackFromI64 sym out st (indent + 1) lRaw eTy
+                let rE = emitUnpackFromI64 sym out st (indent + 1) rRaw eTy
+                let ec = emitCompareI64 lE rE eTy (indent + 1) sym st out (depth + 1)
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st ec
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st acc
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                acc <- nxt
+                ei <- ei + 1
+            acc
+        elif rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then
+            let eTy = sym.Raw.[(symSlot SymRegion.OptBase) + (rty - (int TypeRange.OptBase))]
+            let uvW = unboxedVecWidth sym rty
+            let lTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent lS rty else emitLoadI64Slot out st indent lS 0
+            let rTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent rS rty else emitLoadI64Slot out st indent rS 0
+            let tCmp = emitCompareI64 lTag rTag (int PrimType.Int) indent sym st out (depth + 1)
+            let bothSome = freshSsa st
+            let tEq = freshSsa st
+            emitIndent out st indent
+            emitSsa out st tEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tCmp
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let lIsSome = freshSsa st
+            emitIndent out st indent
+            emitSsa out st lIsSome
+            emitStr out st " = arith.cmpi ne, "
+            emitSsa out st lTag
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitSsa out st bothSome
+            emitStr out st " = arith.andi "
+            emitSsa out st tEq
+            emitStr out st ", "
+            emitSsa out st lIsSome
+            emitStr out st " : i1\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st bothSome
+            emitStr out st " -> (i64) {\n"
+            let lVal = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 1) lS rty eTy else emitUnpackFromI64 sym out st (indent + 1) (emitLoadI64Slot out st (indent + 1) lS 1) eTy
+            let rVal = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 1) rS rty eTy else emitUnpackFromI64 sym out st (indent + 1) (emitLoadI64Slot out st (indent + 1) rS 1) eTy
+            let pCmp = emitCompareI64 lVal rVal eTy (indent + 1) sym st out (depth + 1)
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st pCmp
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st tCmp
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+        elif rty >= (int TypeRange.ResBase) && rty < (int TypeRange.FnBase) then
+            let ro = rty - (int TypeRange.ResBase)
+            let okTy = sym.Core.Res.OkTy.[ro]
+            let errTy = sym.Core.Res.ErrTy.[ro]
+            let uvW = unboxedVecWidth sym rty
+            let lTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent lS rty else emitLoadI64Slot out st indent lS 0
+            let rTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent rS rty else emitLoadI64Slot out st indent rS 0
+            let tCmp = emitCompareI64 lTag rTag (int PrimType.Int) indent sym st out (depth + 1)
+            let tEq = freshSsa st
+            emitIndent out st indent
+            emitSsa out st tEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tCmp
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st tEq
+            emitStr out st " -> (i64) {\n"
+            let isOk = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st isOk
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st lTag
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st " : i64\n"
+            let pRes = freshSsa st
+            emitIndent out st (indent + 1)
+            emitSsa out st pRes
+            emitStr out st " = scf.if "
+            emitSsa out st isOk
+            emitStr out st " -> (i64) {\n"
+            let lOk = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 2) lS rty okTy else emitUnpackFromI64 sym out st (indent + 2) (emitLoadI64Slot out st (indent + 2) lS 1) okTy
+            let rOk = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 2) rS rty okTy else emitUnpackFromI64 sym out st (indent + 2) (emitLoadI64Slot out st (indent + 2) rS 1) okTy
+            let okC = emitCompareI64 lOk rOk okTy (indent + 2) sym st out (depth + 1)
+            emitIndent out st (indent + 2)
+            emitStr out st "scf.yield "
+            emitSsa out st okC
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "} else {\n"
+            let lEr = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 2) lS rty errTy else emitUnpackFromI64 sym out st (indent + 2) (emitLoadI64Slot out st (indent + 2) lS 1) errTy
+            let rEr = if uvW > 0 then emitUnboxedVecExtractPayload sym out st (indent + 2) rS rty errTy else emitUnpackFromI64 sym out st (indent + 2) (emitLoadI64Slot out st (indent + 2) rS 1) errTy
+            let erC = emitCompareI64 lEr rEr errTy (indent + 2) sym st out (depth + 1)
+            emitIndent out st (indent + 2)
+            emitStr out st "scf.yield "
+            emitSsa out st erC
+            emitStr out st " : i64\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "}\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st pRes
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st tCmp
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+        elif rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) && not (isBitPackedTy sym rty) && not (isBoundedSingleIntStructTy sym rty) then
+            let recId = rty - (int TypeRange.RecBase)
+            let rfStart = sym.Core.Rec.FldStart.[recId]
+            let fCnt = sym.Core.Rec.FldCnt.[recId]
+            let mutable acc = c1
+            let mutable fi = 0
+            while fi < fCnt do
+                let fTy = sym.Core.RecFld.Ty.[rfStart + fi]
+                let isEq = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isEq
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st acc
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : i64\n"
+                let nxt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st nxt
+                emitStr out st " = scf.if "
+                emitSsa out st isEq
+                emitStr out st " -> (i64) {\n"
+                let lRaw = emitLoadI64Slot out st (indent + 1) lS fi
+                let rRaw = emitLoadI64Slot out st (indent + 1) rS fi
+                let lF = emitUnpackFromI64 sym out st (indent + 1) lRaw fTy
+                let rF = emitUnpackFromI64 sym out st (indent + 1) rRaw fTy
+                let fc = emitCompareI64 lF rF fTy (indent + 1) sym st out (depth + 1)
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st fc
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st acc
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                acc <- nxt
+                fi <- fi + 1
+            acc
+        elif rty >= (int TypeRange.DuBase) && rty < (int TypeRange.TupBase) && not (isTagOnlyDuTy sym rty) then
+            let di = rty - (int TypeRange.DuBase)
+            let cStart = sym.Core.Du.CaseStart.[di]
+            let cCnt = sym.Core.Du.CaseCnt.[di]
+            let uvW = unboxedVecWidth sym rty
+            let lTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent lS rty else emitLoadI64Slot out st indent lS 0
+            let rTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent rS rty else emitLoadI64Slot out st indent rS 0
+            let tCmp = emitCompareI64 lTag rTag (int PrimType.Int) indent sym st out (depth + 1)
+            let tEq = freshSsa st
+            emitIndent out st indent
+            emitSsa out st tEq
+            emitStr out st " = arith.cmpi eq, "
+            emitSsa out st tCmp
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = scf.if "
+            emitSsa out st tEq
+            emitStr out st " -> (i64) {\n"
+            let mutable accD = c1
+            let mutable ci = 0
+            while ci < cCnt do
+                let co = cStart + ci
+                let pCnt = sym.Core.DuCase.PayCnt.[co]
+                if pCnt > 0 then
+                    let tagC = emitConstI64 out st (indent + 1) sym.Core.DuCase.Tag.[co]
+                    let isCase = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st isCase
+                    emitStr out st " = arith.cmpi eq, "
+                    emitSsa out st lTag
+                    emitStr out st ", "
+                    emitSsa out st tagC
+                    emitStr out st " : i64\n"
+                    let nxtD = freshSsa st
+                    emitIndent out st (indent + 1)
+                    emitSsa out st nxtD
+                    emitStr out st " = scf.if "
+                    emitSsa out st isCase
+                    emitStr out st " -> (i64) {\n"
+                    let mutable accP = c1
+                    let mutable pi = 0
+                    while pi < pCnt do
+                        let pTy = phgDuCasePayloadTy sym co pi
+                        let pEq = freshSsa st
+                        emitIndent out st (indent + 2)
+                        emitSsa out st pEq
+                        emitStr out st " = arith.cmpi eq, "
+                        emitSsa out st accP
+                        emitStr out st ", "
+                        emitSsa out st c1
+                        emitStr out st " : i64\n"
+                        let nxtP = freshSsa st
+                        emitIndent out st (indent + 2)
+                        emitSsa out st nxtP
+                        emitStr out st " = scf.if "
+                        emitSsa out st pEq
+                        emitStr out st " -> (i64) {\n"
+                        let lRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 3) lS uvW (pi + 1) else emitLoadI64Slot out st (indent + 3) lS (pi + 1)
+                        let rRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 3) rS uvW (pi + 1) else emitLoadI64Slot out st (indent + 3) rS (pi + 1)
+                        let lP = emitUnpackFromI64 sym out st (indent + 3) lRaw pTy
+                        let rP = emitUnpackFromI64 sym out st (indent + 3) rRaw pTy
+                        let pc = emitCompareI64 lP rP pTy (indent + 3) sym st out (depth + 1)
+                        emitIndent out st (indent + 3)
+                        emitStr out st "scf.yield "
+                        emitSsa out st pc
+                        emitStr out st " : i64\n"
+                        emitIndent out st (indent + 2)
+                        emitStr out st "} else {\n"
+                        emitIndent out st (indent + 3)
+                        emitStr out st "scf.yield "
+                        emitSsa out st accP
+                        emitStr out st " : i64\n"
+                        emitIndent out st (indent + 2)
+                        emitStr out st "}\n"
+                        accP <- nxtP
+                        pi <- pi + 1
+                    emitIndent out st (indent + 2)
+                    emitStr out st "scf.yield "
+                    emitSsa out st accP
+                    emitStr out st " : i64\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "} else {\n"
+                    emitIndent out st (indent + 2)
+                    emitStr out st "scf.yield "
+                    emitSsa out st accD
+                    emitStr out st " : i64\n"
+                    emitIndent out st (indent + 1)
+                    emitStr out st "}\n"
+                    accD <- nxtD
+                ci <- ci + 1
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st accD
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "} else {\n"
+            emitIndent out st (indent + 1)
+            emitStr out st "scf.yield "
+            emitSsa out st tCmp
+            emitStr out st " : i64\n"
+            emitIndent out st indent
+            emitStr out st "}\n"
+            res
+        else
+            let uns = isUnsignedTy sym rty
+            let ltS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st ltS
+            if uns then emitStr out st " = arith.cmpi ult, "
+            else emitStr out st " = arith.cmpi slt, "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st rS
+            emitStr out st " : "
+            emitMlirType sym out st rty
+            emitStr out st "\n"
+            let gtS = freshSsa st
+            emitIndent out st indent
+            emitSsa out st gtS
+            if uns then emitStr out st " = arith.cmpi ugt, "
+            else emitStr out st " = arith.cmpi sgt, "
+            emitSsa out st lS
+            emitStr out st ", "
+            emitSsa out st rS
+            emitStr out st " : "
+            emitMlirType sym out st rty
+            emitStr out st "\n"
+            let p1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st p1
+            emitStr out st " = arith.select "
+            emitSsa out st gtS
+            emitStr out st ", "
+            emitSsa out st c2
+            emitStr out st ", "
+            emitSsa out st c1
+            emitStr out st " : i64\n"
+            let res = freshSsa st
+            emitIndent out st indent
+            emitSsa out st res
+            emitStr out st " = arith.select "
+            emitSsa out st ltS
+            emitStr out st ", "
+            emitSsa out st c0
+            emitStr out st ", "
+            emitSsa out st p1
+            emitStr out st " : i64\n"
+            res
+
 let emitAddIdx (out: int array) (st: int array) (indent: int) (a: int) (b: int) : int =
     let r = freshSsa st
     emitIndent out st indent
@@ -348,7 +893,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 elif vk = VarKind.ConstLit then
                     let cty = ast.Ty.[o].Idx
                     let cval = ast.Aux.[o]
-                    if cty = (int PrimType.Int) || cty = (int PrimType.ParseError) then
+                    if cty = (int PrimType.Int) || cty = (int PrimType.ParseError) || cty = (int PrimType.Comparison) then
                         emitConstI64 out st indent cval
                     elif cty = (int PrimType.Str) then
                         emitStrGlobalRef cval indent sym st out
@@ -1346,6 +1891,19 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             emitSsa out st t1
                             emitStr out st " : i1\n"
                             neS
+                    elif (op = (int TokenKind.Eq) || op = (int TokenKind.Neq)) && (lt >= (int TypeRange.TupBase) && lt < (int TypeRange.OptBase)) then
+                        let cmpS = emitCompareI64 lS rS0 lt indent sym st out 0
+                        let c1Eq = emitConstI64 out st indent 1
+                        let eqRes = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st eqRes
+                        if op = (int TokenKind.Eq) then emitStr out st " = arith.cmpi eq, "
+                        else emitStr out st " = arith.cmpi ne, "
+                        emitSsa out st cmpS
+                        emitStr out st ", "
+                        emitSsa out st c1Eq
+                        emitStr out st " : i64\n"
+                        eqRes
                     else
                         let rS = emitCoerce sym out st indent rS0 rt lt
                         let uns = isUnsignedTy sym lt
@@ -4659,6 +5217,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " : "
                 emitMlirType sym out st aTy
                 emitStr out st "\n"
+            | CallKind.Compare ->
+                let a0Ty = ast.Ty.[ex.[argStart]].Idx
+                let a1Ty = ast.Ty.[ex.[argStart + 1]].Idx
+                let lS = stk.[baseTop]
+                let rS = emitCoerce sym out st indent stk.[baseTop + 1] a1Ty a0Ty
+                res <- emitCompareI64 lS rS a0Ty indent sym st out 0
             | CallKind.Sign ->
                 let aTy = ast.Ty.[ex.[argStart]].Idx
                 let c0 = emitConstI64 out st indent 0

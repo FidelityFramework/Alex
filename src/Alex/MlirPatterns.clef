@@ -985,6 +985,49 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitIndent out st indent
             emitStr out st "}\n"
             res
+    | NodeKind.PatRec ->
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let recId = ast.F4.[o].Idx
+        let mutable needSub = false
+        let mutable ci = 0
+        while ci < pCnt && not needSub do
+            if not (emitPatIsSimple ex.[pStart + ci * 2 + 1] ast) then needSub <- true
+            ci <- ci + 1
+        if not needSub || recId < 0 then
+            emitConstBool out st indent true
+        else
+            let rfStart = sym.Core.Rec.FldStart.[recId]
+            let rty = (int TypeRange.RecBase) + recId
+            let mutable accOk = emitConstBool out st indent true
+            let mutable i = 0
+            while i < pCnt do
+                let fTok = ex.[pStart + i * 2]
+                let sp = ex.[pStart + i * 2 + 1]
+                if fTok >= 0 && not (emitPatIsSimple sp ast) then
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 then
+                        let fTy = sym.Core.RecFld.Ty.[rfStart + fIdx]
+                        let fValS =
+                            if isBoundedSingleIntStructRec sym recId then scrutS
+                            elif isSoaRec sym recId then
+                                let raw = emitLoadI64Slot out st indent scrutS (fIdx + 1)
+                                emitUnpackFromI64 sym out st indent raw fTy
+                            else
+                                let raw = emitLoadI64Slot out st indent scrutS fIdx
+                                emitUnpackFromI64 sym out st indent raw fTy
+                        let pOk = emitPatternTest sp fValS fTy indent src tok ast ex sym st phgNodes out
+                        let nAcc = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st nAcc
+                        emitStr out st " = arith.andi "
+                        emitSsa out st accOk
+                        emitStr out st ", "
+                        emitSsa out st pOk
+                        emitStr out st " : i1\n"
+                        accOk <- nAcc
+                i <- i + 1
+            accOk
     | NodeKind.PatCons ->
         let hPat = ast.F1.[o].Idx
         let tPat = ast.F2.[o].Idx
@@ -1326,6 +1369,30 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                         emitLoadContigElem sym out st indent scrutS scrutTy ciIdx
                 emitPatternBind subP elemS elTy indent src tok ast ex sym st out
             i <- i + 1
+    elif k = (int NodeKind.PatRec) then
+        let pStart = ast.F1.[o].Idx
+        let pCnt = ast.F2.[o].Idx
+        let recId = ast.F4.[o].Idx
+        if recId >= 0 then
+            let rfStart = sym.Core.Rec.FldStart.[recId]
+            let mutable i = 0
+            while i < pCnt do
+                let fTok = ex.[pStart + i * 2]
+                let subP = ex.[pStart + i * 2 + 1]
+                if fTok >= 0 && subP >= 0 && (int ast.Kind.[subP]) <> (int NodeKind.PatWild) then
+                    let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    if fIdx >= 0 then
+                        let fTy = sym.Core.RecFld.Ty.[rfStart + fIdx]
+                        let fValS =
+                            if isBoundedSingleIntStructRec sym recId then scrutS
+                            elif isSoaRec sym recId then
+                                let raw = emitLoadI64Slot out st indent scrutS (fIdx + 1)
+                                emitUnpackFromI64 sym out st indent raw fTy
+                            else
+                                let raw = emitLoadI64Slot out st indent scrutS fIdx
+                                emitUnpackFromI64 sym out st indent raw fTy
+                        emitPatternBind subP fValS fTy indent src tok ast ex sym st out
+                i <- i + 1
     elif k = (int NodeKind.PatCons) then
         let hPat = ast.F1.[o].Idx
         let tPat = ast.F2.[o].Idx

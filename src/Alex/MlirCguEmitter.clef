@@ -1426,6 +1426,14 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
                 if s >= 0 && s + i < ex.Length then
                     mlMarkCguRefs ex.[s + i] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 i <- i + 1
+        | NodeKind.PatRec ->
+            let s = ast.F1.[o].Idx
+            let cnt = ast.F2.[o].Idx
+            let mutable i = 0
+            while i < cnt do
+                if s >= 0 && s + i * 2 + 1 < ex.Length then
+                    mlMarkCguRefs ex.[s + i * 2 + 1] src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
+                i <- i + 1
         | NodeKind.PatCtor ->
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
