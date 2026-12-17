@@ -873,7 +873,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
         emitStr out st " : i64\n"
     emitStr out st "  }\n"
 
-/// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206, rule.entry.stated-by-platform-description@0007
+/// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.entry.stated-by-platform-description@0007
 let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]

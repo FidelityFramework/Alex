@@ -53,7 +53,7 @@ let emitPackToElemWidth (sym: SymStore) (out: int array) (st: int array) (indent
             emitStr out st "\n"
             vn
 
-/// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.index.demand@0062
+/// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.index.demand@0062, rule.string.treated-as-array@0068
 let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) : int =
     let ld = freshSsa st
     emitIndent out st indent
@@ -119,7 +119,7 @@ let emitStoreContigElem (sym: SymStore) (out: int array) (st: int array) (indent
     emitMlirType sym out st at
     emitStr out st "\n"
 
-/// @spec-rule: rule.slice.omitted-bounds@0067, rule.slice.demand@0068
+/// @spec-rule: rule.slice.omitted-bounds@0067, rule.slice.demand@0068, rule.string.slice-gives-string@0068
 let emitClampedBounds (sym: SymStore) (out: int array) (st: int array) (indent: int) (srcS: int) (srcTy: int) (loSOpt: int) (loTy: int) (hiSOpt: int) (hiTy: int) (outPair: int array) : unit =
     let c0Idx = emitConstIdx out st indent 0
     let lenIdx = freshSsa st
@@ -345,6 +345,7 @@ let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int
     emitStr out st "[] : memref<index>\n"
 
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.pattern.union-case.matches@0053, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068
+/// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.or.matches@0042, rule.pattern.enumeration-constant@0057, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
 let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     let _sMatchPlan = sym.Ext.MatchPlan
     let o = pid
@@ -1057,7 +1058,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         emitStr out st " = arith.constant true\n"
         s
 
-/// @spec-rule: rule.pattern.variable.binds@0061, rule.pattern.tuple.matches@0042, rule.pattern.and.matches@0042
+/// @spec-rule: rule.pattern.variable.binds@0061, rule.pattern.variable.takes-value-held@0061, rule.pattern.tuple.matches@0042, rule.pattern.and.matches@0042, rule.pattern.cons.on-string@0068
 let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let o = pid
     let k = (int ast.Kind.[o])

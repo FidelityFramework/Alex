@@ -97,7 +97,7 @@ module MlirByteWriterImpl =
         let rty = mlirRepTy sym ty
         rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
 
-    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.type.representation-fixed@0023
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.type.representation-fixed@0023, rule.type.not-inspected-at-run-time@0023
     let emitMlirValueType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
