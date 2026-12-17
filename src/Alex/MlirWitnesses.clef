@@ -339,7 +339,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 elif vk = VarKind.ConstLit then
                     let cty = ast.Ty.[o].Idx
                     let cval = ast.Aux.[o]
-                    if cty = (int PrimType.Int) then
+                    if cty = (int PrimType.Int) || cty = (int PrimType.ParseError) then
                         emitConstI64 out st indent cval
                     elif cty = (int PrimType.Str) then
                         emitStrGlobalRef cval indent sym st out
@@ -1351,15 +1351,33 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let idxN = ast.F2.[o].Idx
             let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
             let at = ast.Ty.[arrN].Idx
-            let mutable idxI = -1
-            if isConstIntExpr idxN src tok ast sym st then
-                let cv = evalConstIntExpr idxN src tok ast sym st
-                if cv >= 0 then
-                    idxI <- emitConstIdx out st indent cv
-            if idxI < 0 then
-                let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
-                idxI <- emitToIndex sym out st indent idxS ast.Ty.[idxN].Idx
-            let elemS = emitLoadContigElem sym out st indent arrS at idxI
+            let elemS =
+                if at = (int PrimType.Str) then
+                    let idx64 =
+                        if isConstIntExpr idxN src tok ast sym st then
+                            emitConstI64 out st indent (evalConstIntExpr idxN src tok ast sym st)
+                        else
+                            let idxS0 = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
+                            emitCoerce sym out st indent idxS0 ast.Ty.[idxN].Idx (int PrimType.Int)
+                    let chS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st chS
+                    emitStr out st " = func.call @__phg_str_char_at("
+                    emitSsa out st arrS
+                    emitStr out st ", "
+                    emitSsa out st idx64
+                    emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
+                    chS
+                else
+                    let mutable idxI = -1
+                    if isConstIntExpr idxN src tok ast sym st then
+                        let cv = evalConstIntExpr idxN src tok ast sym st
+                        if cv >= 0 then
+                            idxI <- emitConstIdx out st indent cv
+                    if idxI < 0 then
+                        let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
+                        idxI <- emitToIndex sym out st indent idxS ast.Ty.[idxN].Idx
+                    emitLoadContigElem sym out st indent arrS at idxI
             if isFreshOwnedHeapExpr arrN ast sym phgNodes then
                 emitMemrefDealloc sym out st indent arrS at
             elemS
@@ -3748,13 +3766,79 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st ") {alignment = "
                 emitInt out st alignBytes
                 emitStr out st "} : memref<?xi8>\n"
-                let hdr = emitAllocI64Slots out st indent 3
+                let hdr = emitAllocI64Slots out st indent 4
                 let bPack = emitPackToI64 sym out st indent backing (int PrimType.OctetArr)
                 let z64 = emitConstI64 out st indent 0
                 let aBytesC = emitConstI64 out st indent alignBytes
                 emitStoreI64Slot out st indent hdr 0 bPack
                 emitStoreI64Slot out st indent hdr 1 z64
                 emitStoreI64Slot out st indent hdr 2 aBytesC
+                emitStoreI64Slot out st indent hdr 3 z64
+                res <- hdr
+            | CallKind.ArenaCreateWithFloor ->
+                let cap64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
+                let flr64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Int)
+                let c3_64 = emitConstI64 out st indent 3
+                let capBytes64 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st capBytes64
+                emitStr out st " = arith.shli "
+                emitSsa out st cap64
+                emitStr out st ", "
+                emitSsa out st c3_64
+                emitStr out st " : i64\n"
+                let flrBytes64 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st flrBytes64
+                emitStr out st " = arith.shli "
+                emitSsa out st flr64
+                emitStr out st ", "
+                emitSsa out st c3_64
+                emitStr out st " : i64\n"
+                let capBytesI = emitToIndex sym out st indent capBytes64 (int PrimType.Int)
+                let flrBytesI = emitToIndex sym out st indent flrBytes64 (int PrimType.Int)
+                let aMask = ast.Aux.[o]
+                let alignBytes = arenaAlignBytesOfMask aMask
+                let backing = freshSsa st
+                emitIndent out st indent
+                emitSsa out st backing
+                emitStr out st " = memref.alloc("
+                emitSsa out st capBytesI
+                emitStr out st ") {alignment = "
+                emitInt out st alignBytes
+                emitStr out st "} : memref<?xi8>\n"
+                // Zero-initialize offset-0..floor sentinel region
+                let c0F = emitConstIdx out st indent 0
+                let c1F = emitConstIdx out st indent 1
+                let z8F = emitConstZeroElem out st indent 8
+                let ivF = freshSsa st
+                emitIndent out st indent
+                emitStr out st "scf.for "
+                emitSsa out st ivF
+                emitStr out st " = "
+                emitSsa out st c0F
+                emitStr out st " to "
+                emitSsa out st flrBytesI
+                emitStr out st " step "
+                emitSsa out st c1F
+                emitStr out st " {\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "memref.store "
+                emitSsa out st z8F
+                emitStr out st ", "
+                emitSsa out st backing
+                emitStr out st "["
+                emitSsa out st ivF
+                emitStr out st "] : memref<?xi8>\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                let hdr = emitAllocI64Slots out st indent 4
+                let bPack = emitPackToI64 sym out st indent backing (int PrimType.OctetArr)
+                let aBytesC = emitConstI64 out st indent alignBytes
+                emitStoreI64Slot out st indent hdr 0 bPack
+                emitStoreI64Slot out st indent hdr 1 flrBytes64
+                emitStoreI64Slot out st indent hdr 2 aBytesC
+                emitStoreI64Slot out st indent hdr 3 flrBytes64
                 res <- hdr
             | CallKind.ArenaFromArray ->
                 let bufS = stk.[baseTop]
@@ -3797,28 +3881,47 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitSsa out st bytesI
                         emitStr out st ") {alignment = 8} : memref<?xi8>\n"
                         b8
-                let hdr = emitAllocI64Slots out st indent 3
+                let hdr = emitAllocI64Slots out st indent 4
                 let bPack = emitPackToI64 sym out st indent backing (int PrimType.OctetArr)
                 let z64 = emitConstI64 out st indent 0
                 let aBytesC = emitConstI64 out st indent 8
                 emitStoreI64Slot out st indent hdr 0 bPack
                 emitStoreI64Slot out st indent hdr 1 z64
                 emitStoreI64Slot out st indent hdr 2 aBytesC
+                emitStoreI64Slot out st indent hdr 3 z64
                 res <- hdr
             | CallKind.ArenaArray ->
                 res <- if argCnt >= 2 then stk.[baseTop + 1] else emitZero sym out st indent ty
             | CallKind.ViewDisjoint ->
                 res <- emitConstBool out st indent true
-            | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit ->
+            | CallKind.ArenaAlloc | CallKind.ArenaAllocFill | CallKind.ArenaAllocInit | CallKind.ArenaAllocAligned | CallKind.ArenaTryAlloc | CallKind.ArenaTryAllocFill | CallKind.ArenaTryAllocInit | CallKind.ArenaTryAllocAligned ->
+                let isTryAr = ck = (int CallKind.ArenaTryAlloc) || ck = (int CallKind.ArenaTryAllocFill) || ck = (int CallKind.ArenaTryAllocInit) || ck = (int CallKind.ArenaTryAllocAligned)
+                let isAlignedAr = ck = (int CallKind.ArenaAllocAligned) || ck = (int CallKind.ArenaTryAllocAligned)
+                let viewTyAr =
+                    if isTryAr && ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
+                        sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
+                    else ty
                 let arS = stk.[baseTop]
                 let nNode = ex.[argStart + 1]
                 let nI64 = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[nNode].Idx (int PrimType.Int)
-                let nIdx = emitToIndex sym out st indent nI64 (int PrimType.Int)
-                let cb = containerStorageBits sym ty
+                let cb = containerStorageBits sym viewTyAr
                 let wStr = emitIntWidthStr cb
-                let strideB = containerStrideBytes sym ty
+                let strideB = containerStrideBytes sym viewTyAr
                 let curPos = emitLoadI64Slot out st indent arS 1
-                let alignBytesS = emitLoadI64Slot out st indent arS 2
+                let hdrAlign = emitLoadI64Slot out st indent arS 2
+                let alignBytesS =
+                    if isAlignedAr && argCnt >= 3 then
+                        let reqAl = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Int)
+                        let effAl = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st effAl
+                        emitStr out st " = arith.maxsi "
+                        emitSsa out st hdrAlign
+                        emitStr out st ", "
+                        emitSsa out st reqAl
+                        emitStr out st " : i64\n"
+                        effAl
+                    else hdrAlign
                 let c1_64A = emitConstI64 out st indent 1
                 let alignM1 = freshSsa st
                 emitIndent out st indent
@@ -3891,111 +3994,286 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st ", "
                 emitSsa out st alignMask
                 emitStr out st " : i64\n"
-                emitStoreI64Slot out st indent arS 1 nxtPos
-                let posIdx = emitToIndex sym out st indent alignedPos (int PrimType.Int)
                 let bPack = emitLoadI64Slot out st indent arS 0
                 let backing = emitUnpackFromI64 sym out st indent bPack (int PrimType.OctetArr)
-                let rawV = freshSsa st
-                emitIndent out st indent
-                emitSsa out st rawV
-                emitStr out st " = memref.view "
-                emitSsa out st backing
-                emitStr out st "["
-                emitSsa out st posIdx
-                emitStr out st "]["
-                emitSsa out st nIdx
-                emitStr out st "] : memref<?xi8> to memref<?x"
-                emitStr out st wStr
-                emitStr out st ">\n"
-                let viewS = freshSsa st
-                emitIndent out st indent
-                emitSsa out st viewS
-                emitStr out st " = memref.cast "
-                emitSsa out st rawV
-                emitStr out st " : memref<?x"
-                emitStr out st wStr
-                emitStr out st "> to "
-                emitMlirType sym out st ty
-                emitStr out st "\n"
-                let c0 = emitConstIdx out st indent 0
-                let c1 = emitConstIdx out st indent 1
-                if ck = (int CallKind.ArenaAlloc) then
-                    let zElem = emitConstZeroElem out st indent cb
-                    let iv = freshSsa st
+                if isTryAr then
+                    let c0T = emitConstIdx out st indent 0
+                    let capIdxT = freshSsa st
                     emitIndent out st indent
-                    emitStr out st "scf.for "
-                    emitSsa out st iv
-                    emitStr out st " = "
-                    emitSsa out st c0
-                    emitStr out st " to "
-                    emitSsa out st nIdx
-                    emitStr out st " step "
-                    emitSsa out st c1
-                    emitStr out st " {\n"
-                    emitIndent out st (indent + 1)
-                    emitStr out st "memref.store "
-                    emitSsa out st zElem
+                    emitSsa out st capIdxT
+                    emitStr out st " = memref.dim "
+                    emitSsa out st backing
                     emitStr out st ", "
-                    emitSsa out st viewS
-                    emitStr out st "["
-                    emitSsa out st iv
-                    emitStr out st "] : "
-                    emitMlirType sym out st ty
-                    emitStr out st "\n"
+                    emitSsa out st c0T
+                    emitStr out st " : memref<?xi8>\n"
+                    let cap64T = freshSsa st
                     emitIndent out st indent
-                    emitStr out st "}\n"
-                elif ck = (int CallKind.ArenaAllocFill) then
-                    let vNode = ex.[argStart + 2]
-                    let fillVal = emitPackToElemWidth sym out st indent ty stk.[baseTop + 2] ast.Ty.[vNode].Idx
-                    let iv = freshSsa st
-                    emitIndent out st indent
-                    emitStr out st "scf.for "
-                    emitSsa out st iv
-                    emitStr out st " = "
-                    emitSsa out st c0
-                    emitStr out st " to "
-                    emitSsa out st nIdx
-                    emitStr out st " step "
-                    emitSsa out st c1
-                    emitStr out st " {\n"
-                    emitIndent out st (indent + 1)
-                    emitStr out st "memref.store "
-                    emitSsa out st fillVal
-                    emitStr out st ", "
-                    emitSsa out st viewS
-                    emitStr out st "["
-                    emitSsa out st iv
-                    emitStr out st "] : "
-                    emitMlirType sym out st ty
-                    emitStr out st "\n"
-                    emitIndent out st indent
-                    emitStr out st "}\n"
-                else
-                    let fNode = ex.[argStart + 2]
-                    let fTy = ast.Ty.[fNode].Idx
-                    let iv = freshSsa st
-                    emitIndent out st indent
-                    emitStr out st "scf.for "
-                    emitSsa out st iv
-                    emitStr out st " = "
-                    emitSsa out st c0
-                    emitStr out st " to "
-                    emitSsa out st nIdx
-                    emitStr out st " step "
-                    emitSsa out st c1
-                    emitStr out st " {\n"
-                    let i64v = freshSsa st
-                    emitIndent out st (indent + 1)
-                    emitSsa out st i64v
+                    emitSsa out st cap64T
                     emitStr out st " = arith.index_cast "
-                    emitSsa out st iv
+                    emitSsa out st capIdxT
                     emitStr out st " : index to i64\n"
-                    let valS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
-                    let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
-                    emitStoreContigElem sym out st (indent + 1) viewS ty iv valS retElemTy
+                    let z64T = emitConstI64 out st indent 0
+                    let nOkT = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st nOkT
+                    emitStr out st " = arith.cmpi sge, "
+                    emitSsa out st nI64
+                    emitStr out st ", "
+                    emitSsa out st z64T
+                    emitStr out st " : i64\n"
+                    let fitOkT = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st fitOkT
+                    emitStr out st " = arith.cmpi sle, "
+                    emitSsa out st rawEnd
+                    emitStr out st ", "
+                    emitSsa out st cap64T
+                    emitStr out st " : i64\n"
+                    let canAllocT = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st canAllocT
+                    emitStr out st " = arith.andi "
+                    emitSsa out st nOkT
+                    emitStr out st ", "
+                    emitSsa out st fitOkT
+                    emitStr out st " : i1\n"
+                    let optRes = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st optRes
+                    emitStr out st " = scf.if "
+                    emitSsa out st canAllocT
+                    emitStr out st " -> (memref<?xi64>) {\n"
+                    let ind1 = indent + 1
+                    emitStoreI64Slot out st ind1 arS 1 nxtPos
+                    let nIdx = emitToIndex sym out st ind1 nI64 (int PrimType.Int)
+                    let posIdx = emitToIndex sym out st ind1 alignedPos (int PrimType.Int)
+                    let rawV = freshSsa st
+                    emitIndent out st ind1
+                    emitSsa out st rawV
+                    emitStr out st " = memref.view "
+                    emitSsa out st backing
+                    emitStr out st "["
+                    emitSsa out st posIdx
+                    emitStr out st "]["
+                    emitSsa out st nIdx
+                    emitStr out st "] : memref<?xi8> to memref<?x"
+                    emitStr out st wStr
+                    emitStr out st ">\n"
+                    let viewS = freshSsa st
+                    emitIndent out st ind1
+                    emitSsa out st viewS
+                    emitStr out st " = memref.cast "
+                    emitSsa out st rawV
+                    emitStr out st " : memref<?x"
+                    emitStr out st wStr
+                    emitStr out st "> to "
+                    emitMlirType sym out st viewTyAr
+                    emitStr out st "\n"
+                    let c0 = emitConstIdx out st ind1 0
+                    let c1 = emitConstIdx out st ind1 1
+                    if ck = (int CallKind.ArenaTryAlloc) || ck = (int CallKind.ArenaTryAllocAligned) then
+                        let zElem = emitConstZeroElem out st ind1 cb
+                        let iv = freshSsa st
+                        emitIndent out st ind1
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (ind1 + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st zElem
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st viewTyAr
+                        emitStr out st "\n"
+                        emitIndent out st ind1
+                        emitStr out st "}\n"
+                    elif ck = (int CallKind.ArenaTryAllocFill) then
+                        let vNode = ex.[argStart + 2]
+                        let fillVal = emitPackToElemWidth sym out st ind1 viewTyAr stk.[baseTop + 2] ast.Ty.[vNode].Idx
+                        let iv = freshSsa st
+                        emitIndent out st ind1
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (ind1 + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st fillVal
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st viewTyAr
+                        emitStr out st "\n"
+                        emitIndent out st ind1
+                        emitStr out st "}\n"
+                    else
+                        let fNode = ex.[argStart + 2]
+                        let fTy = ast.Ty.[fNode].Idx
+                        let iv = freshSsa st
+                        emitIndent out st ind1
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        let i64v = freshSsa st
+                        emitIndent out st (ind1 + 1)
+                        emitSsa out st i64v
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st iv
+                        emitStr out st " : index to i64\n"
+                        let valS = emitApplyFn1 sym out st (ind1 + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
+                        let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
+                        emitStoreContigElem sym out st (ind1 + 1) viewS viewTyAr iv valS retElemTy
+                        emitIndent out st ind1
+                        emitStr out st "}\n"
+                    let someMem = emitAllocI64Slots out st ind1 2
+                    let t1S = emitConstI64 out st ind1 1
+                    let vPack = emitPackToI64 sym out st ind1 viewS viewTyAr
+                    emitStoreI64Slot out st ind1 someMem 0 t1S
+                    emitStoreI64Slot out st ind1 someMem 1 vPack
+                    emitIndent out st ind1
+                    emitStr out st "scf.yield "
+                    emitSsa out st someMem
+                    emitStr out st " : memref<?xi64>\n"
+                    emitIndent out st indent
+                    emitStr out st "} else {\n"
+                    let noneMem = emitAllocI64Slots out st ind1 2
+                    let t0N = emitConstI64 out st ind1 0
+                    emitStoreI64Slot out st ind1 noneMem 0 t0N
+                    emitStoreI64Slot out st ind1 noneMem 1 t0N
+                    emitIndent out st ind1
+                    emitStr out st "scf.yield "
+                    emitSsa out st noneMem
+                    emitStr out st " : memref<?xi64>\n"
                     emitIndent out st indent
                     emitStr out st "}\n"
-                res <- viewS
+                    res <- optRes
+                else
+                    emitStoreI64Slot out st indent arS 1 nxtPos
+                    let nIdx = emitToIndex sym out st indent nI64 (int PrimType.Int)
+                    let posIdx = emitToIndex sym out st indent alignedPos (int PrimType.Int)
+                    let rawV = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st rawV
+                    emitStr out st " = memref.view "
+                    emitSsa out st backing
+                    emitStr out st "["
+                    emitSsa out st posIdx
+                    emitStr out st "]["
+                    emitSsa out st nIdx
+                    emitStr out st "] : memref<?xi8> to memref<?x"
+                    emitStr out st wStr
+                    emitStr out st ">\n"
+                    let viewS = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st viewS
+                    emitStr out st " = memref.cast "
+                    emitSsa out st rawV
+                    emitStr out st " : memref<?x"
+                    emitStr out st wStr
+                    emitStr out st "> to "
+                    emitMlirType sym out st viewTyAr
+                    emitStr out st "\n"
+                    let c0 = emitConstIdx out st indent 0
+                    let c1 = emitConstIdx out st indent 1
+                    if ck = (int CallKind.ArenaAlloc) || ck = (int CallKind.ArenaAllocAligned) then
+                        let zElem = emitConstZeroElem out st indent cb
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st zElem
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st viewTyAr
+                        emitStr out st "\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    elif ck = (int CallKind.ArenaAllocFill) then
+                        let vNode = ex.[argStart + 2]
+                        let fillVal = emitPackToElemWidth sym out st indent viewTyAr stk.[baseTop + 2] ast.Ty.[vNode].Idx
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        emitIndent out st (indent + 1)
+                        emitStr out st "memref.store "
+                        emitSsa out st fillVal
+                        emitStr out st ", "
+                        emitSsa out st viewS
+                        emitStr out st "["
+                        emitSsa out st iv
+                        emitStr out st "] : "
+                        emitMlirType sym out st viewTyAr
+                        emitStr out st "\n"
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    else
+                        let fNode = ex.[argStart + 2]
+                        let fTy = ast.Ty.[fNode].Idx
+                        let iv = freshSsa st
+                        emitIndent out st indent
+                        emitStr out st "scf.for "
+                        emitSsa out st iv
+                        emitStr out st " = "
+                        emitSsa out st c0
+                        emitStr out st " to "
+                        emitSsa out st nIdx
+                        emitStr out st " step "
+                        emitSsa out st c1
+                        emitStr out st " {\n"
+                        let i64v = freshSsa st
+                        emitIndent out st (indent + 1)
+                        emitSsa out st i64v
+                        emitStr out st " = arith.index_cast "
+                        emitSsa out st iv
+                        emitStr out st " : index to i64\n"
+                        let valS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
+                        let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
+                        emitStoreContigElem sym out st (indent + 1) viewS viewTyAr iv valS retElemTy
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+                    res <- viewS
             | CallKind.ArenaRemaining ->
                 let arS = stk.[baseTop]
                 let bPack = emitLoadI64Slot out st indent arS 0
@@ -4033,10 +4311,22 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st ", "
                 emitSsa out st c3_64
                 emitStr out st " : i64\n"
+            | CallKind.ArenaFloor ->
+                let arS = stk.[baseTop]
+                let flrBytes = emitLoadI64Slot out st indent arS 3
+                let c3_64 = emitConstI64 out st indent 3
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.shrsi "
+                emitSsa out st flrBytes
+                emitStr out st ", "
+                emitSsa out st c3_64
+                emitStr out st " : i64\n"
             | CallKind.ArenaReset ->
                 let arS = stk.[baseTop]
-                let z64 = emitConstI64 out st indent 0
-                emitStoreI64Slot out st indent arS 1 z64
+                let flrBytes = emitLoadI64Slot out st indent arS 3
+                emitStoreI64Slot out st indent arS 1 flrBytes
                 res <- emitZero sym out st indent (int PrimType.Unit)
             | CallKind.ArrCreate ->
                 let nNode = ex.[argStart]
@@ -4486,6 +4776,420 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " : index to i64\n"
                 if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
+            | CallKind.StrCharLen ->
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_str_char_len("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ") : (memref<?xi8>) -> i64\n"
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
+            | CallKind.StrIsEmpty ->
+                let c0 = emitConstIdx out st indent 0
+                let d = freshSsa st
+                emitIndent out st indent
+                emitSsa out st d
+                emitStr out st " = memref.dim "
+                emitSsa out st stk.[baseTop]
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi8>\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st d
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : index\n"
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
+            | CallKind.StrTryFromBytes ->
+                let bBuf = stk.[baseTop]
+                let okV = freshSsa st
+                emitIndent out st indent
+                emitSsa out st okV
+                emitStr out st " = func.call @__phg_str_validate_utf8("
+                emitSsa out st bBuf
+                emitStr out st ") : (memref<?xi64>) -> i1\n"
+                let optS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st optS
+                emitStr out st " = scf.if "
+                emitSsa out st okV
+                emitStr out st " -> (memref<?xi64>) {\n"
+                let ind1 = indent + 1
+                let c0 = emitConstIdx out st ind1 0
+                let c1 = emitConstIdx out st ind1 1
+                let lenI = freshSsa st
+                emitIndent out st ind1
+                emitSsa out st lenI
+                emitStr out st " = memref.dim "
+                emitSsa out st bBuf
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi64>\n"
+                let len1 = freshSsa st
+                emitIndent out st ind1
+                emitSsa out st len1
+                emitStr out st " = arith.addi "
+                emitSsa out st lenI
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : index\n"
+                let dstRaw = freshSsa st
+                emitIndent out st ind1
+                emitSsa out st dstRaw
+                emitStr out st " = memref.alloc("
+                emitSsa out st len1
+                emitStr out st ") : memref<?xi8>\n"
+                let iv = freshSsa st
+                emitIndent out st ind1
+                emitStr out st "scf.for "
+                emitSsa out st iv
+                emitStr out st " = "
+                emitSsa out st c0
+                emitStr out st " to "
+                emitSsa out st lenI
+                emitStr out st " step "
+                emitSsa out st c1
+                emitStr out st " {\n"
+                let v64 = freshSsa st
+                emitIndent out st (ind1 + 1)
+                emitSsa out st v64
+                emitStr out st " = memref.load "
+                emitSsa out st bBuf
+                emitStr out st "["
+                emitSsa out st iv
+                emitStr out st "] : memref<?xi64>\n"
+                let b8 = freshSsa st
+                emitIndent out st (ind1 + 1)
+                emitSsa out st b8
+                emitStr out st " = arith.trunci "
+                emitSsa out st v64
+                emitStr out st " : i64 to i8\n"
+                emitIndent out st (ind1 + 1)
+                emitStr out st "memref.store "
+                emitSsa out st b8
+                emitStr out st ", "
+                emitSsa out st dstRaw
+                emitStr out st "["
+                emitSsa out st iv
+                emitStr out st "] : memref<?xi8>\n"
+                emitIndent out st ind1
+                emitStr out st "}\n"
+                let nulB = emitConstZeroElem out st ind1 8
+                emitIndent out st ind1
+                emitStr out st "memref.store "
+                emitSsa out st nulB
+                emitStr out st ", "
+                emitSsa out st dstRaw
+                emitStr out st "["
+                emitSsa out st lenI
+                emitStr out st "] : memref<?xi8>\n"
+                let dstS = freshSsa st
+                emitIndent out st ind1
+                emitSsa out st dstS
+                emitStr out st " = memref.subview "
+                emitSsa out st dstRaw
+                emitStr out st "[0]["
+                emitSsa out st lenI
+                emitStr out st "][1] : memref<?xi8> to memref<?xi8>\n"
+                let someM = emitAllocI64Slots out st ind1 2
+                let t1 = emitConstI64 out st ind1 1
+                let sPack = emitPackToI64 sym out st ind1 dstS (int PrimType.Str)
+                emitStoreI64Slot out st ind1 someM 0 t1
+                emitStoreI64Slot out st ind1 someM 1 sPack
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st someM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let noneM = emitAllocI64Slots out st ind1 2
+                let t0 = emitConstI64 out st ind1 0
+                emitStoreI64Slot out st ind1 noneM 0 t0
+                emitStoreI64Slot out st ind1 noneM 1 t0
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st noneM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- optS
+            | CallKind.StrTryItem ->
+                let idx64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
+                let sVal = stk.[baseTop + 1]
+                let cLen = freshSsa st
+                emitIndent out st indent
+                emitSsa out st cLen
+                emitStr out st " = func.call @__phg_str_char_len("
+                emitSsa out st sVal
+                emitStr out st ") : (memref<?xi8>) -> i64\n"
+                let z64 = emitConstI64 out st indent 0
+                let ge0 = freshSsa st
+                emitIndent out st indent
+                emitSsa out st ge0
+                emitStr out st " = arith.cmpi sge, "
+                emitSsa out st idx64
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st " : i64\n"
+                let ltL = freshSsa st
+                emitIndent out st indent
+                emitSsa out st ltL
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st idx64
+                emitStr out st ", "
+                emitSsa out st cLen
+                emitStr out st " : i64\n"
+                let inB = freshSsa st
+                emitIndent out st indent
+                emitSsa out st inB
+                emitStr out st " = arith.andi "
+                emitSsa out st ge0
+                emitStr out st ", "
+                emitSsa out st ltL
+                emitStr out st " : i1\n"
+                let optS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st optS
+                emitStr out st " = scf.if "
+                emitSsa out st inB
+                emitStr out st " -> (memref<?xi64>) {\n"
+                let ind1 = indent + 1
+                let chS = freshSsa st
+                emitIndent out st ind1
+                emitSsa out st chS
+                emitStr out st " = func.call @__phg_str_char_at("
+                emitSsa out st sVal
+                emitStr out st ", "
+                emitSsa out st idx64
+                emitStr out st ") : (memref<?xi8>, i64) -> i32\n"
+                let someM = emitAllocI64Slots out st ind1 2
+                let t1 = emitConstI64 out st ind1 1
+                let cPack = emitPackToI64 sym out st ind1 chS (int PrimType.Char)
+                emitStoreI64Slot out st ind1 someM 0 t1
+                emitStoreI64Slot out st ind1 someM 1 cPack
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st someM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let noneM = emitAllocI64Slots out st ind1 2
+                let t0 = emitConstI64 out st ind1 0
+                emitStoreI64Slot out st ind1 noneM 0 t0
+                emitStoreI64Slot out st ind1 noneM 1 t0
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st noneM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- optS
+            | CallKind.StrIndexOf ->
+                let ch32 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Char)
+                let sVal = stk.[baseTop + 1]
+                let idxF = freshSsa st
+                emitIndent out st indent
+                emitSsa out st idxF
+                emitStr out st " = func.call @__phg_str_index_of("
+                emitSsa out st ch32
+                emitStr out st ", "
+                emitSsa out st sVal
+                emitStr out st ") : (i32, memref<?xi8>) -> i64\n"
+                let z64 = emitConstI64 out st indent 0
+                let found = freshSsa st
+                emitIndent out st indent
+                emitSsa out st found
+                emitStr out st " = arith.cmpi sge, "
+                emitSsa out st idxF
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st " : i64\n"
+                let optS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st optS
+                emitStr out st " = scf.if "
+                emitSsa out st found
+                emitStr out st " -> (memref<?xi64>) {\n"
+                let ind1 = indent + 1
+                let someM = emitAllocI64Slots out st ind1 2
+                let t1 = emitConstI64 out st ind1 1
+                emitStoreI64Slot out st ind1 someM 0 t1
+                emitStoreI64Slot out st ind1 someM 1 idxF
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st someM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "} else {\n"
+                let noneM = emitAllocI64Slots out st ind1 2
+                let t0 = emitConstI64 out st ind1 0
+                emitStoreI64Slot out st ind1 noneM 0 t0
+                emitStoreI64Slot out st ind1 noneM 1 t0
+                emitIndent out st ind1
+                emitStr out st "scf.yield "
+                emitSsa out st noneM
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                res <- optS
+            | CallKind.StrOfChars ->
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_str_of_chars("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ") : (memref<?xi32>) -> memref<?xi8>\n"
+            | CallKind.StrToChars ->
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_str_to_chars("
+                emitSsa out st stk.[baseTop]
+                emitStr out st ") : (memref<?xi8>) -> memref<?xi32>\n"
+            | CallKind.IntParse ->
+                let sVal = stk.[baseTop]
+                let outCell = freshSsa st
+                emitIndent out st indent
+                emitSsa out st outCell
+                emitStr out st " = memref.alloca() : memref<1xi64>\n"
+                let stCode = freshSsa st
+                emitIndent out st indent
+                emitSsa out st stCode
+                emitStr out st " = func.call @__phg_int_parse("
+                emitSsa out st sVal
+                emitStr out st ", "
+                emitSsa out st outCell
+                emitStr out st ") : (memref<?xi8>, memref<1xi64>) -> i64\n"
+                let z64 = emitConstI64 out st indent 0
+                let c1_64 = emitConstI64 out st indent 1
+                let isOk = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isOk
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st stCode
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st " : i64\n"
+                let c0I = emitConstIdx out st indent 0
+                let parsedV = freshSsa st
+                emitIndent out st indent
+                emitSsa out st parsedV
+                emitStr out st " = memref.load "
+                emitSsa out st outCell
+                emitStr out st "["
+                emitSsa out st c0I
+                emitStr out st "] : memref<1xi64>\n"
+                let errTag = freshSsa st
+                emitIndent out st indent
+                emitSsa out st errTag
+                emitStr out st " = arith.subi "
+                emitSsa out st stCode
+                emitStr out st ", "
+                emitSsa out st c1_64
+                emitStr out st " : i64\n"
+                let resTag = freshSsa st
+                emitIndent out st indent
+                emitSsa out st resTag
+                emitStr out st " = arith.select "
+                emitSsa out st isOk
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st ", "
+                emitSsa out st c1_64
+                emitStr out st " : i64\n"
+                let resPay = freshSsa st
+                emitIndent out st indent
+                emitSsa out st resPay
+                emitStr out st " = arith.select "
+                emitSsa out st isOk
+                emitStr out st ", "
+                emitSsa out st parsedV
+                emitStr out st ", "
+                emitSsa out st errTag
+                emitStr out st " : i64\n"
+                let uvW = unboxedVecWidth sym ty
+                if uvW > 0 then
+                    res <- emitUnboxedVecPack out st indent uvW resTag resPay (-1)
+                else
+                    let mem = emitAllocI64Slots out st indent 2
+                    emitStoreI64Slot out st indent mem 0 resTag
+                    emitStoreI64Slot out st indent mem 1 resPay
+                    res <- mem
+            | CallKind.FloatParse ->
+                let sVal = stk.[baseTop]
+                let outCell = freshSsa st
+                emitIndent out st indent
+                emitSsa out st outCell
+                emitStr out st " = memref.alloca() : memref<1xf64>\n"
+                let stCode = freshSsa st
+                emitIndent out st indent
+                emitSsa out st stCode
+                emitStr out st " = func.call @__phg_float_parse("
+                emitSsa out st sVal
+                emitStr out st ", "
+                emitSsa out st outCell
+                emitStr out st ") : (memref<?xi8>, memref<1xf64>) -> i64\n"
+                let z64 = emitConstI64 out st indent 0
+                let c1_64 = emitConstI64 out st indent 1
+                let isOk = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isOk
+                emitStr out st " = arith.cmpi eq, "
+                emitSsa out st stCode
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st " : i64\n"
+                let c0I = emitConstIdx out st indent 0
+                let parsedF = freshSsa st
+                emitIndent out st indent
+                emitSsa out st parsedF
+                emitStr out st " = memref.load "
+                emitSsa out st outCell
+                emitStr out st "["
+                emitSsa out st c0I
+                emitStr out st "] : memref<1xf64>\n"
+                let parsedI64 = emitPackToI64 sym out st indent parsedF (int PrimType.Float)
+                let errTag = freshSsa st
+                emitIndent out st indent
+                emitSsa out st errTag
+                emitStr out st " = arith.subi "
+                emitSsa out st stCode
+                emitStr out st ", "
+                emitSsa out st c1_64
+                emitStr out st " : i64\n"
+                let resTag = freshSsa st
+                emitIndent out st indent
+                emitSsa out st resTag
+                emitStr out st " = arith.select "
+                emitSsa out st isOk
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st ", "
+                emitSsa out st c1_64
+                emitStr out st " : i64\n"
+                let resPay = freshSsa st
+                emitIndent out st indent
+                emitSsa out st resPay
+                emitStr out st " = arith.select "
+                emitSsa out st isOk
+                emitStr out st ", "
+                emitSsa out st parsedI64
+                emitStr out st ", "
+                emitSsa out st errTag
+                emitStr out st " : i64\n"
+                let uvW = unboxedVecWidth sym ty
+                if uvW > 0 then
+                    res <- emitUnboxedVecPack out st indent uvW resTag resPay (-1)
+                else
+                    let mem = emitAllocI64Slots out st indent 2
+                    emitStoreI64Slot out st indent mem 0 resTag
+                    emitStoreI64Slot out st indent mem 1 resPay
+                    res <- mem
             | CallKind.StrCat2 ->
                 res <- freshSsa st
                 emitIndent out st indent
@@ -6609,7 +7313,97 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let fMode = forLoopMode rawForMode
             let fSeqP1 = forLoopSeqIdxPlus1 rawForMode
             let bodyN = ast.F5.[o]
-            if fMode = ForLoopMode.ContigIn && fSeqP1 = 0 then
+            if fMode = ForLoopMode.ContigIn && fSeqP1 = 0 && ast.Ty.[loN].Idx = (int PrimType.Str) then
+                // O(n) UTF-8 scalar iteration for `for c in s do body` (Set 0068)
+                let domS = emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out
+                let c0 = emitConstIdx out st indent 0
+                let lenS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st lenS
+                emitStr out st " = memref.dim "
+                emitSsa out st domS
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi8>\n"
+                let posC = freshSsa st
+                emitIndent out st indent
+                emitSsa out st posC
+                emitStr out st " = memref.alloca() : memref<index>\n"
+                let chBuf = freshSsa st
+                emitIndent out st indent
+                emitSsa out st chBuf
+                emitStr out st " = memref.alloca() : memref<1xi32>\n"
+                emitIndent out st indent
+                emitStr out st "memref.store "
+                emitSsa out st c0
+                emitStr out st ", "
+                emitSsa out st posC
+                emitStr out st "[] : memref<index>\n"
+                emitIndent out st indent
+                emitStr out st "scf.while : () -> () {\n"
+                let pCur = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st pCur
+                emitStr out st " = memref.load "
+                emitSsa out st posC
+                emitStr out st "[] : memref<index>\n"
+                let goC = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st goC
+                emitStr out st " = arith.cmpi slt, "
+                emitSsa out st pCur
+                emitStr out st ", "
+                emitSsa out st lenS
+                emitStr out st " : index\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.condition("
+                emitSsa out st goC
+                emitStr out st ")\n"
+                emitIndent out st indent
+                emitStr out st "} do {\n"
+                let pBody = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st pBody
+                emitStr out st " = memref.load "
+                emitSsa out st posC
+                emitStr out st "[] : memref<index>\n"
+                let pNext = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st pNext
+                emitStr out st " = func.call @__phg_str_step_char("
+                emitSsa out st domS
+                emitStr out st ", "
+                emitSsa out st pBody
+                emitStr out st ", "
+                emitSsa out st chBuf
+                emitStr out st ") : (memref<?xi8>, index, memref<1xi32>) -> index\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "memref.store "
+                emitSsa out st pNext
+                emitStr out st ", "
+                emitSsa out st posC
+                emitStr out st "[] : memref<index>\n"
+                let elS = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st elS
+                emitStr out st " = memref.load "
+                emitSsa out st chBuf
+                emitStr out st "["
+                emitSsa out st c0
+                emitStr out st "] : memref<1xi32>\n"
+                let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                if varTok >= 0 then
+                    pushLocal sym st (tokStart tok varTok) (tokLen tok varTok) (int PrimType.Char) elS
+                let _ = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+                if isFreshOwnedHeapExpr loN ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent domS (int PrimType.Str)
+                emitZero sym out st indent (int PrimType.Unit)
+            elif fMode = ForLoopMode.ContigIn && fSeqP1 = 0 then
                 // Direct contiguous `for x in xs do body` (zero-allocation `scf.for`)
                 let domS = emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out
                 let domTy = ast.Ty.[loN].Idx
@@ -7397,27 +8191,66 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let hiN = ast.F3.[o].Idx
             let srcS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
             let srcTy = ast.Ty.[arrN].Idx
-            let loS = if loN >= 0 then emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out else -1
-            let loTy = if loN >= 0 then ast.Ty.[loN].Idx else (int PrimType.Int)
-            let hiS = if hiN >= 0 then emitExpr hiN indent src tok ast ex stk sym strBuf st phgNodes out else -1
-            let hiTy = if hiN >= 0 then ast.Ty.[hiN].Idx else (int PrimType.Int)
-            let bnds : int array = Array.zeroCreate 2
-            emitClampedBounds sym out st indent srcS srcTy loS loTy hiS hiTy bnds
-            let sv = freshSsa st
-            emitIndent out st indent
-            emitSsa out st sv
-            emitStr out st " = memref.subview "
-            emitSsa out st srcS
-            emitStr out st "["
-            emitSsa out st bnds.[0]
-            emitStr out st "]["
-            emitSsa out st bnds.[1]
-            emitStr out st "][1] : "
-            emitMlirType sym out st srcTy
-            emitStr out st " to "
-            emitMlirType sym out st ty
-            emitStr out st "\n"
-            sv
+            if srcTy = (int PrimType.Str) then
+                let lo64 =
+                    if loN >= 0 then
+                        let ls0 = emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out
+                        emitCoerce sym out st indent ls0 ast.Ty.[loN].Idx (int PrimType.Int)
+                    else emitConstI64 out st indent 0
+                let hi64 =
+                    if hiN >= 0 then
+                        let hs0 = emitExpr hiN indent src tok ast ex stk sym strBuf st phgNodes out
+                        emitCoerce sym out st indent hs0 ast.Ty.[hiN].Idx (int PrimType.Int)
+                    else
+                        let cl = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st cl
+                        emitStr out st " = func.call @__phg_str_char_len("
+                        emitSsa out st srcS
+                        emitStr out st ") : (memref<?xi8>) -> i64\n"
+                        let c1_64 = emitConstI64 out st indent 1
+                        let clm1 = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st clm1
+                        emitStr out st " = arith.subi "
+                        emitSsa out st cl
+                        emitStr out st ", "
+                        emitSsa out st c1_64
+                        emitStr out st " : i64\n"
+                        clm1
+                let svS = freshSsa st
+                emitIndent out st indent
+                emitSsa out st svS
+                emitStr out st " = func.call @__phg_str_slice("
+                emitSsa out st srcS
+                emitStr out st ", "
+                emitSsa out st lo64
+                emitStr out st ", "
+                emitSsa out st hi64
+                emitStr out st ") : (memref<?xi8>, i64, i64) -> memref<?xi8>\n"
+                svS
+            else
+                let loS = if loN >= 0 then emitExpr loN indent src tok ast ex stk sym strBuf st phgNodes out else -1
+                let loTy = if loN >= 0 then ast.Ty.[loN].Idx else (int PrimType.Int)
+                let hiS = if hiN >= 0 then emitExpr hiN indent src tok ast ex stk sym strBuf st phgNodes out else -1
+                let hiTy = if hiN >= 0 then ast.Ty.[hiN].Idx else (int PrimType.Int)
+                let bnds : int array = Array.zeroCreate 2
+                emitClampedBounds sym out st indent srcS srcTy loS loTy hiS hiTy bnds
+                let sv = freshSsa st
+                emitIndent out st indent
+                emitSsa out st sv
+                emitStr out st " = memref.subview "
+                emitSsa out st srcS
+                emitStr out st "["
+                emitSsa out st bnds.[0]
+                emitStr out st "]["
+                emitSsa out st bnds.[1]
+                emitStr out st "][1] : "
+                emitMlirType sym out st srcTy
+                emitStr out st " to "
+                emitMlirType sym out st ty
+                emitStr out st "\n"
+                sv
         | NodeKind.ArrComp ->
             let exS = ast.F1.[o].Idx
             let compKind = toArrCompKind ast.F2.[o].Idx
