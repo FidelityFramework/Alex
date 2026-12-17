@@ -423,7 +423,7 @@ let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     let retAbi = externRetAbiOf flags
     let cArgCnt = if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit) then 0 else pCnt
     emitStr out st "  func.func private @"
-    emitSlice out st src (tokStart tok cSymTok + 1) (tokLen tok cSymTok - 2)
+    emitExternTargetSymName src (tokStart tok cSymTok + 1) (tokLen tok cSymTok - 2) cArgCnt pStart retAbi _sFn.RetTy.[fo] ast ex sym out st
     emitStr out st "("
     let mutable pi = 0
     while pi < cArgCnt do
@@ -1021,13 +1021,18 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     emitRuntimeHelpers sym st out
     // Emit deduplicated extern C function declarations (BUG-061)
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let mutable needBzeroDecl = false
     let mutable fi = 0
     while fi < fnCnt do
         let flags = _sFn.Flags.[fi]
         if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.JsExtern) && not (hasFnFlag flags FnFlag.JsBridge) then
+            if externNeedsExplicitBzero fi ast ex sym then
+                needBzeroDecl <- true
             if findCanonicalExternFi fi src tok sym = fi then
                 emitExternCDecl fi src tok ast ex sym st out
         fi <- fi + 1
+    if needBzeroDecl then
+        emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
     // Emit deduplicated NUL-terminated string globals
     let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
     let mutable si = 0
@@ -1490,11 +1495,14 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         emitRuntimeHelpersMode isRtCgu isRtCgu sym st out
         // Extern C declarations: Runtime/Entry CGU declares ALL reachable externs (so platform stubs emit once);
         // File CGUs declare only externs whose wrappers live in this CGU.
+        let mutable needCguBzero = false
         if isRtCgu then
             let mutable ei = 0
             while ei < externCnt && ei < externFns.Length do
                 let efi = externFns.[ei]
                 if efi >= 0 && efi < fnCnt then
+                    if externNeedsExplicitBzero efi ast ex sym then
+                        needCguBzero <- true
                     if findCanonicalExternFi efi src tok sym = efi then
                         emitExternCDecl efi src tok ast ex sym st out
                 ei <- ei + 1
@@ -1502,6 +1510,8 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
             let mutable curE = cguHead.[cguIdx]
             while curE >= 0 && curE < cguNext.Length do
                 if curE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[curE] FnFlag.Extern then
+                    if externNeedsExplicitBzero curE ast ex sym then
+                        needCguBzero <- true
                     let cFi = findCanonicalExternFi curE src tok sym
                     let mutable dupPrev = false
                     let mutable scanE = cguHead.[cguIdx]
@@ -1514,6 +1524,8 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                         emitExternCDecl cFi src tok ast ex sym st out
                 let nxtE = cguNext.[curE]
                 curE <- if nxtE > curE then nxtE else -1
+        if needCguBzero then
+            emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
         let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
         let mpCnt = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]

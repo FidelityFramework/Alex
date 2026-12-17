@@ -65,6 +65,55 @@ let findCanonicalExternFi (fi: int) (src: int array) (tok: TokenSoA) (sym: SymSt
         j <- j + 1
     found
 
+let externNeedsExplicitBzero (fi: int) (ast: AstSoA) (ex: int array) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    if fi < 0 || fi >= _sFn.ParamStart.Length || fi >= _sFn.ParamCnt.Length then false
+    else
+        let pStart = _sFn.ParamStart.[fi]
+        let pCnt = _sFn.ParamCnt.[fi]
+        if pCnt <= 0 then false
+        else
+            let mutable need = false
+            let mutable mi = 0
+            while mi < pCnt && not need do
+                invariant (mi >= 0 && mi <= pCnt)
+                decreases (pCnt - mi)
+                if pStart + mi >= 0 && pStart + mi < ex.Length then
+                    let pn = ex.[pStart + mi]
+                    if pn >= 0 && pn < ast.Ty.Length then
+                        let ptyRaw = ast.Ty.[pn].Idx
+                        let pty = if isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
+                        let aFlags = ast.F3.[pn].Idx
+                        let abiTag = (aFlags >>> 4) &&& 15
+                        if not (hasArrFlag aFlags ArrFlag.Mut) && hasArrFlag aFlags ArrFlag.Pipe && not (isAnyViewTy (mlirRepTy sym pty)) && pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
+                            need <- true
+                mi <- mi + 1
+            need
+
+let isPtrSizedExternArg (sym: SymStore) (pty: int) (aFlags: int) : bool =
+    let abiTag = (aFlags >>> 4) &&& 15
+    let rty = mlirRepTy sym pty
+    (aFlags &&& 3) <> 0
+    || isNullableCHandleOptTy sym pty
+    || abiTag = 3
+    || abiTag = 4
+    || (abiTag = 0 && (rty = (int PrimType.Int) || isCHandleTy rty || isNicheOptCHandleTy sym rty))
+
+let emitExternTargetSymName (src: int array) (off: int) (len: int) (cArgCnt: int) (sigPStart: int) (retAbi: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
+    if cArgCnt = 1 && sigPStart >= 0 && sigPStart < ex.Length then
+        let pn0 = ex.[sigPStart]
+        let ptrArg = pn0 >= 0 && pn0 < ast.Ty.Length && isPtrSizedExternArg sym ast.Ty.[pn0].Idx ast.F3.[pn0].Idx
+        if ptrArg && len = 4 && bytesEqLit src off len "free" && retAbi = (int AbiRetKind.Void) then
+            emitStr out st "__phg_c_free"
+        elif ptrArg && len = 4 && bytesEqLit src off len "free" && (retAbi = (int AbiRetKind.I64) || retAbi = (int AbiRetKind.None)) && not (isExternMemRefRet sym retAbi retTy) then
+            emitStr out st "__phg_c_free_u"
+        elif ptrArg && len = 6 && bytesEqLit src off len "malloc" && (retAbi = (int AbiRetKind.I64) || retAbi = (int AbiRetKind.None)) && not (isExternMemRefRet sym retAbi retTy) then
+            emitStr out st "__phg_c_malloc"
+        else
+            emitSlice out st src off len
+    else
+        emitSlice out st src off len
+
 let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let mutable wi = 0
     while wi < pCnt do
@@ -96,23 +145,23 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
                     emitSsa out st pSsa
                     emitStr out st "[] : memref<i64, strided<[], offset: ?>>\n"
             else
+                let c0 = freshSsa st
+                emitStr out st "    "
+                emitSsa out st c0
+                emitStr out st " = arith.constant 0 : index\n"
+                let lenI = freshSsa st
+                emitStr out st "    "
+                emitSsa out st lenI
+                emitStr out st " = memref.dim "
+                emitSsa out st tmpS
+                emitStr out st ", "
+                emitSsa out st c0
+                emitStr out st " : memref<?xi8>\n"
                 if not (hasArrFlag aFlags ArrFlag.ConstFlash) then
-                    let c0 = freshSsa st
-                    emitStr out st "    "
-                    emitSsa out st c0
-                    emitStr out st " = arith.constant 0 : index\n"
                     let c1 = freshSsa st
                     emitStr out st "    "
                     emitSsa out st c1
                     emitStr out st " = arith.constant 1 : index\n"
-                    let lenI = freshSsa st
-                    emitStr out st "    "
-                    emitSsa out st lenI
-                    emitStr out st " = memref.dim "
-                    emitSsa out st pSsa
-                    emitStr out st ", "
-                    emitSsa out st c0
-                    emitStr out st " : memref<?xi64>\n"
                     let iv = freshSsa st
                     emitStr out st "    scf.for "
                     emitSsa out st iv
@@ -146,6 +195,11 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
                     emitSsa out st iv
                     emitStr out st "] : memref<?xi64>\n"
                     emitStr out st "    }\n"
+                emitStr out st "    func.call @__phg_explicit_bzero_bytes("
+                emitSsa out st tmpS
+                emitStr out st ", "
+                emitSsa out st lenI
+                emitStr out st ") : (memref<?xi8>, index) -> ()\n"
                 emitStr out st "    memref.dealloc "
                 emitSsa out st tmpS
                 emitStr out st " : memref<?xi8>\n"
@@ -578,9 +632,10 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             ki <- ki + 1
     let sigPStart = if useCanon then canonPStart else pStart
     let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then externRetAbiOf _sFn.Flags.[canonFi] else retAbi
+    let effRetTy = if useCanon && canonFi >= 0 && canonFi < _sFn.RetTy.Length then _sFn.RetTy.[canonFi] else retTy
     if effRetAbi = (int AbiRetKind.Void) then
         emitStr out st "    func.call @"
-        emitSlice out st src cNameOff cNameLen
+        emitExternTargetSymName src cNameOff cNameLen cArgCnt sigPStart effRetAbi effRetTy ast ex sym out st
         emitStr out st "("
         let mutable ci = 0
         while ci < cArgCnt do
@@ -607,7 +662,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         emitStr out st "    "
         emitSsa out st rawR
         emitStr out st " = func.call @"
-        emitSlice out st src cNameOff cNameLen
+        emitExternTargetSymName src cNameOff cNameLen cArgCnt sigPStart effRetAbi effRetTy ast ex sym out st
         emitStr out st "("
         let mutable ci = 0
         while ci < cArgCnt do
