@@ -8,6 +8,7 @@ open Fidelity.PHG.PhgCsrGraph
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.platform-bindings.backend-independent@0201
 let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
     let abiTag = (attrFlags >>> 4) &&& 15
     if (attrFlags &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym pty) && abiTag <> 0) then
@@ -150,6 +151,7 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
                 emitStr out st " : memref<?xi8>\n"
         wi <- wi + 1
 
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ffi.uncounted-string-staging@0172, rule.access-kind.passing-types@0145
 let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
@@ -906,6 +908,7 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "\n"
         emitStr out st "  }\n"
 
+/// @spec-rule: rule.atomic.supplied@0177, rule.atomic.portable-ordering@0177
 let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: int array) : unit =
     let fnHdr = if isPublic then "  func.func @" else "  func.func private @"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0 then
@@ -1650,6 +1653,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         emitStr out st "}\n"
         res
 
+/// @spec-rule: rule.closure.flat-and-non-null@0217
 let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int array) (filterSigs: bool) (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sFnSig = sym.Core.FnSig

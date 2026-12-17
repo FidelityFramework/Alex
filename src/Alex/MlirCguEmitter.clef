@@ -300,6 +300,7 @@ let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: TokenSoA) (ast: A
             st.[(stSlotIdx StateSlot.C1I64)] <- p1
             st.[(stSlotIdx StateSlot.C2I64)] <- p2
 
+/// @spec-rule: rule.placement.general-four-point-lattice@0225
 let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
@@ -411,6 +412,7 @@ let emitConstFlashArrGlobals (nid: int) (src: int array) (tok: TokenSoA) (ast: A
     require (0 <= depth && depth <= 64)
     emitConstFlashArrGlobalsMode nid false src tok ast ex sym st out depth
 
+/// @spec-rule: rule.platform-bindings.backend-independent@0201
 let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
@@ -484,6 +486,7 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
     emitMlirType sym out st retTy
     emitStr out st "\n"
 
+/// @spec-rule: rule.closure.flat-and-non-null@0217, rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225
 let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
@@ -745,6 +748,7 @@ let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
 
 /// Passive witness emitting an unmangled portable MLIR C-ABI forwarding wrapper `@<cSymName>`
 /// for a Baker-settled `FnFlag.CExport` function. Uses only `func` and `arith` dialects.
+/// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ntu.coeffects-preserved@0232
 let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let flags = _sFn.Flags.[fi]
@@ -869,6 +873,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
         emitStr out st " : i64\n"
     emitStr out st "  }\n"
 
+/// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206, rule.entry.stated-by-platform-description@0007
 let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
@@ -995,6 +1000,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         emitStr out st "    func.return %c0_script : i32\n"
         emitStr out st "  }\n"
 
+/// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.exact-accumulation.no-unproved-reassociation@0226, rule.arithmetic.not-fused@0108, rule.phase.design-time-fact-not-recomputed@0008
 let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str

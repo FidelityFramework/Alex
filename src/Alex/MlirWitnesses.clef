@@ -128,6 +128,7 @@ let emitVec4Store (out: int array) (st: int array) (indent: int) (vec: int) (mem
     emitStr out st memType
     emitStr out st ", vector<4xi64>\n"
 
+/// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.closure.flat-and-non-null@0217, rule.dcont.supplied@0228, rule.dcont.vc-state@0228, rule.atomic.supplied@0177, rule.atomic.portable-ordering@0177, rule.atomic.fetch-add-sub-modular@0234, rule.arena.supplied@0167, rule.arena.backing-alignment@0167, rule.view.same-elements@0060, rule.view.operations.supplied@0216, rule.struct-of-arrays.columnar-record@0154, rule.check.elided-gives-then-branch@0034, rule.enforcement.hybrid.proved.guard-elided@0013
 let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     require (indent >= 0)
     let _sConst = sym.Core.Const

@@ -97,6 +97,7 @@ module MlirByteWriterImpl =
         let rty = mlirRepTy sym ty
         rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
 
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.type.representation-fixed@0023
     let emitMlirValueType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
@@ -123,6 +124,7 @@ module MlirByteWriterImpl =
         elif isI64MemRefTy sym rty then emitStr out st "memref<?xi64>"
         else emitStr out st "i64"
 
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.access-kind.passing-types@0145
     let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if isPassingRefTy rty then
@@ -693,6 +695,7 @@ module MlirByteWriterImpl =
         mem
 
     /// Stack-allocated flat buffer (`memref.alloca` -> `memref<?x<w>>`) for scope-bounded arrays, closures & cells (`spec/memory-regions.md §Stack`).
+    /// @spec-rule: rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225
     let emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int =
         let safeCnt = if cnt > 0 then cnt else 1
         let wStr = emitIntWidthStr cb
@@ -722,6 +725,7 @@ module MlirByteWriterImpl =
         emitStackAllocSlots out st indent cnt 64
 
     /// Deterministic scope-exit / rvalue heap reclamation (`memref.dealloc`).
+    /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
     let emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
         emitIndent out st indent
         emitStr out st "memref.dealloc "
@@ -746,6 +750,7 @@ module MlirByteWriterImpl =
         else
             emitMlirType sym out st cTy
 
+    /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217, rule.placement.general-four-point-lattice@0225
     let emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int =
         let _sLoc = sym.Core.Loc
         let _sCap = sym.Ext.Cap
@@ -839,6 +844,7 @@ module MlirByteWriterImpl =
         emitStr out st "] : memref<?xi64>\n"
         ld
 
+    /// @spec-rule: rule.ffi.null-confined-to-boundary@0172
     let emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int =
         let c0 = emitConstI64 out st indent 0
         let nz = freshSsa st
