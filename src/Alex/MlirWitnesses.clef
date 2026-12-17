@@ -264,9 +264,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         ld
             else
                 if vk = VarKind.OptionNone then
-                    // None (Option tag 0); niche Option<CHandle<'T>> uses NULL (0 : i64) with zero allocation
+                    // None (Option tag 0); niche Option<CHandle<'T>> uses NULL (0 : i64), unboxed Option<'T> uses vector<{2|4}xi64> with zero allocation
                     if isNicheOptCHandleTy sym ty then
                         emitConstI64 out st indent 0
+                    elif unboxedVecWidth sym ty > 0 then
+                        let t0 = emitConstI64 out st indent 0
+                        emitUnboxedVecPack out st indent (unboxedVecWidth sym ty) t0 (-1) (-1)
                     else
                         let mem = emitAllocI64Slots out st indent 2
                         let z = emitZero sym out st indent (int PrimType.Int)
@@ -542,7 +545,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitUnpackFromI64 sym out st indent raw ty
                 else
                     let raw = emitLoadI64Slot out st indent lhsS fIdx
-                    emitUnpackFromI64 sym out st indent raw ty
+                    let fRes = emitUnpackFromI64 sym out st indent raw ty
+                    let fldLhsN = ast.F1.[o].Idx
+                    if isFreshOwnedHeapExpr fldLhsN ast sym phgNodes && isPhgEscLocal fldLhsN sym phgNodes then
+                        emitMemrefDealloc sym out st indent lhsS recvTy
+                    fRes
         | NodeKind.EnumCast ->
             let argN = ast.F3.[o].Idx
             let aS = emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -1180,9 +1187,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st ", "
                         emitSsa out st rS0
                         emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> memref<?xi8>\n"
-                        if isFreshOwnedHeapExpr lhsN ast sym phgNodes then
+                        if isFreshOwnedHeapExpr lhsN ast sym phgNodes && isPhgEscLocal lhsN sym phgNodes then
                             emitMemrefDealloc sym out st indent lS (int PrimType.Str)
-                        if isFreshOwnedHeapExpr rhsN ast sym phgNodes then
+                        if isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
                             emitMemrefDealloc sym out st indent rS0 (int PrimType.Str)
                         catS
                     elif isFloatTy lt then
@@ -1231,9 +1238,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st ", "
                         emitSsa out st rS0
                         emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> i1\n"
-                        if isFreshOwnedHeapExpr lhsN ast sym phgNodes then
+                        if isFreshOwnedHeapExpr lhsN ast sym phgNodes && isPhgEscLocal lhsN sym phgNodes then
                             emitMemrefDealloc sym out st indent lS (int PrimType.Str)
-                        if isFreshOwnedHeapExpr rhsN ast sym phgNodes then
+                        if isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
                             emitMemrefDealloc sym out st indent rS0 (int PrimType.Str)
                         if op = (int TokenKind.Eq) then
                             eqS
@@ -1378,7 +1385,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
                         idxI <- emitToIndex sym out st indent idxS ast.Ty.[idxN].Idx
                     emitLoadContigElem sym out st indent arrS at idxI
-            if isFreshOwnedHeapExpr arrN ast sym phgNodes then
+            if isFreshOwnedHeapExpr arrN ast sym phgNodes && isPhgEscLocal arrN sym phgNodes then
                 emitMemrefDealloc sym out st indent arrS at
             elemS
         | NodeKind.ArrLength ->
@@ -1410,7 +1417,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " = arith.index_cast "
                 emitSsa out st d
                 emitStr out st " : index to i64\n"
-                if isFreshOwnedHeapExpr tgtN ast sym phgNodes then
+                if isFreshOwnedHeapExpr tgtN ast sym phgNodes && isPhgEscLocal tgtN sym phgNodes then
                     emitMemrefDealloc sym out st indent tgtS tt
                 len64
         | NodeKind.Call ->
@@ -1602,7 +1609,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 handledViewBack <- true
                         if not handledViewBack then
                             aS <- emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
-                            if ck = (int CallKind.User) && argDeallocCnt < 60 && isFreshOwnedHeapExpr argN ast sym phgNodes && isPhgEscLocal argN sym phgNodes then
+                            if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && argDeallocCnt < 60 && isFreshOwnedHeapExpr argN ast sym phgNodes && isPhgEscLocal argN sym phgNodes then
                                 argDeallocSsa.[argDeallocCnt] <- aS
                                 argDeallocTy.[argDeallocCnt] <- ast.Ty.[argN].Idx
                                 argDeallocCnt <- argDeallocCnt + 1
@@ -1828,8 +1835,22 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
             | CallKind.CtorSome ->
+                let uvW = unboxedVecWidth sym ty
                 if isNicheOptCHandleTy sym ty then
                     res <- stk.[baseTop]
+                elif uvW > 0 then
+                    let oi = (mlirRepTy sym ty) - (int TypeRange.OptBase)
+                    let elemTy = sym.Raw.[(symSlot SymRegion.OptBase) + oi]
+                    let aTy = ast.Ty.[ex.[argStart]].Idx
+                    let cS = emitCoerce sym out st indent stk.[baseTop] aTy elemTy
+                    let t1 = emitConstI64 out st indent 1
+                    if isUnboxedScalarDuTy sym elemTy then
+                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
+                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
+                        res <- emitUnboxedVecPack out st indent uvW t1 l0 l1
+                    else
+                        let pS = emitPackToI64 sym out st indent cS elemTy
+                        res <- emitUnboxedVecPack out st indent uvW t1 pS (-1)
                 else
                     let mem = emitAllocI64Slots out st indent 2
                     let t1 = emitConstI64 out st indent 1
@@ -1965,6 +1986,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st ", "
                     emitSsa out st wt
                     emitStr out st " : i64\n"
+                    if unboxedVecWidth sym optArgTy = 0 && argCnt >= 1 && isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
+                        emitMemrefDealloc sym out st indent stk.[baseTop] optArgTy
             | CallKind.OptDefault ->
                 let defS = stk.[baseTop]
                 let optS = stk.[baseTop + 1]
@@ -1990,7 +2013,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitSsa out st defS
                     emitStr out st " : i64\n"
                 else
-                    let tagS = emitLoadI64Slot out st indent optS 0
+                    let isUvOpt = unboxedVecWidth sym optArgTy > 0
+                    let tagS =
+                        if isUvOpt then emitUnboxedVecTagI64 sym out st indent optS optArgTy
+                        else emitLoadI64Slot out st indent optS 0
                     let c1 = emitConstI64 out st indent 1
                     let isSome = freshSsa st
                     emitIndent out st indent
@@ -2008,8 +2034,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st " -> ("
                     emitMlirType sym out st ty
                     emitStr out st ") {\n"
-                    let raw = emitLoadI64Slot out st (indent + 1) optS 1
-                    let unp = emitUnpackFromI64 sym out st (indent + 1) raw ty
+                    let unp =
+                        if isUvOpt then
+                            emitUnboxedVecExtractPayload sym out st (indent + 1) optS optArgTy ty
+                        else
+                            let raw = emitLoadI64Slot out st (indent + 1) optS 1
+                            emitUnpackFromI64 sym out st (indent + 1) raw ty
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.yield "
                     emitSsa out st unp
@@ -2026,6 +2056,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "\n"
                     emitIndent out st indent
                     emitStr out st "}\n"
+                    if not isUvOpt && argCnt >= 2 && isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes && isPhgEscLocal ex.[argStart + 1] sym phgNodes then
+                        emitMemrefDealloc sym out st indent optS optArgTy
             | CallKind.Fst | CallKind.Snd ->
                 let slotIdx = if ck = (int CallKind.Fst) then 0 else 1
                 let raw = emitLoadI64Slot out st indent stk.[baseTop] slotIdx
@@ -2035,7 +2067,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let aTy = ast.Ty.[aNode].Idx
                 res <- emitCoerce sym out st indent stk.[baseTop] aTy ty
             | CallKind.Ignore ->
-                if argCnt >= 1 && isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if argCnt >= 1 && isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx
                 res <- emitZero sym out st indent (int PrimType.Unit)
             | CallKind.Id ->
@@ -3128,9 +3160,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent srcS srcTy
-                if isFreshOwnedHeapExpr ex.[argStart + 2] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart + 2] ast sym phgNodes && isPhgEscLocal ex.[argStart + 2] sym phgNodes then
                     emitMemrefDealloc sym out st indent dstS dstTy
                 res <- emitZero sym out st indent (int PrimType.Unit)
             | CallKind.ArrLen | CallKind.ViewLength ->
@@ -3153,7 +3185,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " = arith.index_cast "
                 emitSsa out st d
                 emitStr out st " : index to i64\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent arrS arrTy
             | CallKind.ViewOfArray | CallKind.ViewAsRo ->
                 let srcS = stk.[baseTop]
@@ -3275,7 +3307,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ArrSlice ->
@@ -3342,7 +3374,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart + 2] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart + 2] ast sym phgNodes && isPhgEscLocal ex.[argStart + 2] sym phgNodes then
                     emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ArrTake ->
@@ -3435,7 +3467,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes && isPhgEscLocal ex.[argStart + 1] sym phgNodes then
                     emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ArrSkip ->
@@ -3550,7 +3582,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st "\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes && isPhgEscLocal ex.[argStart + 1] sym phgNodes then
                     emitMemrefDealloc sym out st indent srcS srcTy
                 res <- outS
             | CallKind.ListOf ->
@@ -4375,19 +4407,19 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 res <- arrS
             | CallKind.ConWriteln ->
                 res <- emitWriteStream out st indent stk.[baseTop] true false
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
             | CallKind.ConWrite ->
                 res <- emitWriteStream out st indent stk.[baseTop] false false
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
             | CallKind.ConEwriteln ->
                 res <- emitWriteStream out st indent stk.[baseTop] true true
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
             | CallKind.ConEwrite ->
                 res <- emitWriteStream out st indent stk.[baseTop] false true
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
             | CallKind.FmtInt ->
                 let v64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
@@ -4678,7 +4710,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "] : memref<?xi64>\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent sBuf (int PrimType.Str)
                 res <- dst
             | CallKind.StrFrombytes ->
@@ -4755,7 +4787,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "] : memref<?xi8>\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent sBuf srcTy
                 res <- dst
             | CallKind.StrLen ->
@@ -4774,7 +4806,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " = arith.index_cast "
                 emitSsa out st d
                 emitStr out st " : index to i64\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
             | CallKind.StrCharLen ->
                 res <- freshSsa st
@@ -5199,9 +5231,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st ", "
                 emitSsa out st stk.[baseTop + 1]
                 emitStr out st ") : (memref<?xi8>, memref<?xi8>) -> memref<?xi8>\n"
-                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart] ast sym phgNodes && isPhgEscLocal ex.[argStart] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop] (int PrimType.Str)
-                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes then
+                if isFreshOwnedHeapExpr ex.[argStart + 1] ast sym phgNodes && isPhgEscLocal ex.[argStart + 1] sym phgNodes then
                     emitMemrefDealloc sym out st indent stk.[baseTop + 1] (int PrimType.Str)
             | CallKind.BitsShrU | CallKind.BitsDivU | CallKind.BitsRemU | CallKind.BitsLtU | CallKind.BitsLeU | CallKind.BitsGtU | CallKind.BitsGeU ->
                 let l64 = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Int)
@@ -6263,7 +6295,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         ast.Aux.[rhsN] <- sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlot]
                 let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                 let rhsS = emitCoerce sym out st indent rhsS0 ast.Ty.[rhsN].Idx varTy
-                if nameTok = -1 && isFreshOwnedHeapExpr rhsN ast sym phgNodes then
+                if nameTok = -1 && isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
                     emitMemrefDealloc sym out st indent rhsS0 ast.Ty.[rhsN].Idx
                 if nameTok <> -1 then
                     let nStart = if nameTok >= 0 then tokStart tok nameTok else nameTok
@@ -6333,6 +6365,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let elemS = emitUnpackFromI64 sym out st indent raw eTy
                     pushLocal sym st (if nt >= 0 then tokStart tok nt else nt) (if nt >= 0 then tokLen tok nt else 0) eTy elemS
                 i <- i + 1
+            if isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
+                emitMemrefDealloc sym out st indent rhsS tupTy
             emitZero sym out st indent (int PrimType.Unit)
         | NodeKind.AssignVar ->
             let ti = ast.F1.[o].Idx
@@ -6589,6 +6623,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let scrutTy = ast.Ty.[scrutN].Idx
             let dp = phgGetDispatchPlan phgNodes (nid + 1)
             let pSlot = phgGetPlanSlot phgNodes (nid + 1)
+            let mutable matchRes = -1
             if dp = (int DispatchPlanKind.LutO1) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && (ty = (int PrimType.Int) || isEnumTy ty) then
                 // Passive O(1) static constant LUT load (0 branches, 0 allocas, exact even at LLVMCodeGenLevelNone!)
                 let po = pSlot
@@ -6664,7 +6699,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " : i64\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                res
+                matchRes <- res
             elif dp = (int DispatchPlanKind.IndexSwitch) && armCnt >= 2 then
                 // Passive O(1) `scf.index_switch` (0 memref.alloca, works for 50+ arms, 0 arm-body duplication!)
                 let useArmLut = pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && (_sMatchPlan.Aux.[pSlot] &&& (int MatchPlanFlag.ArmLut)) <> 0
@@ -6836,7 +6871,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 st.[(stSlotIdx StateSlot.LocCnt)] <- savedLast
                 emitIndent out st indent
                 emitStr out st "}\n"
-                if ty = (int PrimType.Unit) then emitZero sym out st indent (int PrimType.Unit) else swRes
+                matchRes <- if ty = (int PrimType.Unit) then emitZero sym out st indent (int PrimType.Unit) else swRes
             elif dp = (int DispatchPlanKind.BranchlessSelect) && (st.[(stSlotIdx StateSlot.T4Flags)] &&& 2) = 0 && armCnt = 2 && ty <> (int PrimType.Unit) && not (isMemRefTy sym ty) then
                 // Pure 2-arm scalar match -> branchless `arith.select` (outside T4 branchless regions)
                 let arm0 = ex.[armStart]
@@ -6858,7 +6893,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " : "
                 emitMlirType sym out st ty
                 emitStr out st "\n"
-                sel
+                matchRes <- sel
             elif dp = (int DispatchPlanKind.DirectChain) && armCnt >= 1 && armCnt <= 16 then
                 // Direct alloca-free `scf.if / else` chain for unguarded exhaustive matches (0 allocas, 0 load/store!).
                 let resSsa : int array = Array.zeroCreate 16
@@ -6933,9 +6968,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitMlirType sym out st ty
                         emitStr out st "\n"
                     ci <- ci - 1
-                if ty = (int PrimType.Unit) then emitZero sym out st indent (int PrimType.Unit)
-                elif armCnt = 1 then singleRes
-                else resSsa.[0]
+                if ty = (int PrimType.Unit) then matchRes <- emitZero sym out st indent (int PrimType.Unit)
+                elif armCnt = 1 then matchRes <- singleRes
+                else matchRes <- resSsa.[0]
             else
                 let matchedSlot = freshSsa st
                 emitIndent out st indent
@@ -7068,7 +7103,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "}\n"
                     ai <- ai + 1
                 if ty = (int PrimType.Unit) then
-                    emitZero sym out st indent (int PrimType.Unit)
+                    matchRes <- emitZero sym out st indent (int PrimType.Unit)
                 else
                     let outV = freshSsa st
                     emitIndent out st indent
@@ -7085,7 +7120,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st "[] : memref<"
                         emitMlirType sym out st ty
                         emitStr out st ">\n"
-                    outV
+                    matchRes <- outV
+            if isFreshOwnedHeapExpr scrutN ast sym phgNodes && isPhgEscLocal scrutN sym phgNodes then
+                emitMemrefDealloc sym out st indent scrutS scrutTy
+            matchRes
         | NodeKind.While ->
             let wBodyN = ast.F2.[o].Idx
             // PHG-inferred byte-scan SIMD prelude (`DP_LOOP_SIMD4` with non-zero `planIdx1` -> 32/16-wide vector scan + scalar tail)
@@ -7578,7 +7616,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                     emitIndent out st indent
                     emitStr out st "}\n"
-                if isFreshOwnedHeapExpr loN ast sym phgNodes then
+                if isFreshOwnedHeapExpr loN ast sym phgNodes && isPhgEscLocal loN sym phgNodes then
                     emitMemrefDealloc sym out st indent domS domTy
                 emitZero sym out st indent (int PrimType.Unit)
             elif fMode = ForLoopMode.ContigIn && fSeqP1 > 0 then
@@ -8489,10 +8527,96 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     outS
                 elif compKind = ArrCompKind.ForIn then
                     // `[ for x in xs [if cond] -> body ]`
+                    // clef#248: Passively witness post-loop `memref.dealloc` on Baker-classified `EscapeKind.Local`
+                    // anonymous scalar-element domains (direct or view-wrapped).
                     let xsN = ex.[exS]
                     let condN = ex.[exS + 1]
                     let bodyN = ex.[exS + 2]
-                    let xsS = emitExpr xsN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let domChain : int array = Array.zeroCreate 8
+                    let domLoS : int array = Array.zeroCreate 8
+                    let domHiS : int array = Array.zeroCreate 8
+                    let domBnds : int array = Array.zeroCreate 2
+                    let mutable domDeallocSsa = -1
+                    let mutable domDeallocTy = -1
+                    let mutable xsS = -1
+                    if xsN >= 0 && (int ast.Kind.[xsN]) = (int NodeKind.Call) then
+                        let mutable vLen = 0
+                        let mutable curN = xsN
+                        let mutable keepWalk = true
+                        while keepWalk && vLen < 8 && curN >= 0 && curN < ast.Kind.Length && (int ast.Kind.[curN]) = (int NodeKind.Call) do
+                            let vck = ast.F4.[curN].Idx
+                            let vaS = ast.F2.[curN].Idx
+                            let vaC = ast.F3.[curN].Idx
+                            if ((vck = (int CallKind.ViewOfArray) || vck = (int CallKind.ViewAsRo)) && vaC >= 1) then
+                                domChain.[vLen] <- curN
+                                vLen <- vLen + 1
+                                curN <- ex.[vaS]
+                            elif vck = (int CallKind.ViewSlice) && vaC >= 3 then
+                                domChain.[vLen] <- curN
+                                vLen <- vLen + 1
+                                curN <- ex.[vaS + 2]
+                            else
+                                keepWalk <- false
+                        if vLen > 0 && curN >= 0 && isFreshOwnedHeapExpr curN ast sym phgNodes && isPhgEscLocal curN sym phgNodes then
+                            let mutable d0 = 0
+                            while d0 < vLen do
+                                let vn = domChain.[d0]
+                                if ast.F4.[vn].Idx = (int CallKind.ViewSlice) then
+                                    let vsS = ast.F2.[vn].Idx
+                                    domLoS.[d0] <- emitExpr ex.[vsS] indent src tok ast ex stk sym strBuf st phgNodes out
+                                    domHiS.[d0] <- emitExpr ex.[vsS + 1] indent src tok ast ex stk sym strBuf st phgNodes out
+                                d0 <- d0 + 1
+                            let backS = emitExpr curN indent src tok ast ex stk sym strBuf st phgNodes out
+                            domDeallocSsa <- backS
+                            domDeallocTy <- ast.Ty.[curN].Idx
+                            let mutable curS = backS
+                            let mutable curTy = ast.Ty.[curN].Idx
+                            let mutable d1 = vLen - 1
+                            while d1 >= 0 do
+                                let vn = domChain.[d1]
+                                let vck = ast.F4.[vn].Idx
+                                let vTy = ast.Ty.[vn].Idx
+                                let vaS = ast.F2.[vn].Idx
+                                if vck = (int CallKind.ViewOfArray) || vck = (int CallKind.ViewAsRo) then
+                                    if not (isAnyViewTy curTy) && isAnyViewTy vTy then
+                                        let cS = freshSsa st
+                                        emitIndent out st indent
+                                        emitSsa out st cS
+                                        emitStr out st " = memref.cast "
+                                        emitSsa out st curS
+                                        emitStr out st " : "
+                                        emitMlirType sym out st curTy
+                                        emitStr out st " to "
+                                        emitMlirType sym out st vTy
+                                        emitStr out st "\n"
+                                        curS <- cS
+                                elif vck = (int CallKind.ViewSlice) then
+                                    let loTy = ast.Ty.[ex.[vaS]].Idx
+                                    let hiTy = ast.Ty.[ex.[vaS + 1]].Idx
+                                    emitClampedBounds sym out st indent curS curTy domLoS.[d1] loTy domHiS.[d1] hiTy domBnds
+                                    let svS = freshSsa st
+                                    emitIndent out st indent
+                                    emitSsa out st svS
+                                    emitStr out st " = memref.subview "
+                                    emitSsa out st curS
+                                    emitStr out st "["
+                                    emitSsa out st domBnds.[0]
+                                    emitStr out st "]["
+                                    emitSsa out st domBnds.[1]
+                                    emitStr out st "][1] : "
+                                    emitMlirType sym out st curTy
+                                    emitStr out st " to "
+                                    emitMlirType sym out st vTy
+                                    emitStr out st "\n"
+                                    curS <- svS
+                                curTy <- vTy
+                                d1 <- d1 - 1
+                            xsS <- curS
+                    if xsS < 0 then
+                        xsS <- emitExpr xsN indent src tok ast ex stk sym strBuf st phgNodes out
+                        if isFreshOwnedHeapExpr xsN ast sym phgNodes && isPhgEscLocal xsN sym phgNodes then
+                            domDeallocSsa <- xsS
+                            domDeallocTy <- ast.Ty.[xsN].Idx
                     let xsTy = ast.Ty.[xsN].Idx
                     let domElTy = contiguousElemTy sym xsTy
                     let lenI = freshSsa st
@@ -8513,93 +8637,97 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st ") : "
                     emitMlirType sym out st ty
                     emitStr out st "\n"
-                    if condN < 0 then
-                        let iv = freshSsa st
-                        emitIndent out st indent
-                        emitStr out st "scf.for "
-                        emitSsa out st iv
-                        emitStr out st " = "
-                        emitSsa out st c0
-                        emitStr out st " to "
-                        emitSsa out st lenI
-                        emitStr out st " step "
-                        emitSsa out st c1
-                        emitStr out st " {\n"
-                        let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-                        let elS = emitLoadContigElem sym out st (indent + 1) xsS xsTy iv
-                        if varTokOrCnt >= 0 then
-                            pushLocal sym st (tokStart tok varTokOrCnt) (tokLen tok varTokOrCnt) domElTy elS
-                        let bS = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
-                        emitStoreContigElem sym out st (indent + 1) outS ty iv bS ast.Ty.[bodyN].Idx
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
-                        emitIndent out st indent
-                        emitStr out st "}\n"
-                        outS
-                    else
-                        let wSlot = freshSsa st
-                        emitIndent out st indent
-                        emitSsa out st wSlot
-                        emitStr out st " = memref.alloca() : memref<index>\n"
-                        emitIndent out st indent
-                        emitStr out st "memref.store "
-                        emitSsa out st c0
-                        emitStr out st ", "
-                        emitSsa out st wSlot
-                        emitStr out st "[] : memref<index>\n"
-                        let iv = freshSsa st
-                        emitIndent out st indent
-                        emitStr out st "scf.for "
-                        emitSsa out st iv
-                        emitStr out st " = "
-                        emitSsa out st c0
-                        emitStr out st " to "
-                        emitSsa out st lenI
-                        emitStr out st " step "
-                        emitSsa out st c1
-                        emitStr out st " {\n"
-                        let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
-                        let elS = emitLoadContigElem sym out st (indent + 1) xsS xsTy iv
-                        if varTokOrCnt >= 0 then
-                            pushLocal sym st (tokStart tok varTokOrCnt) (tokLen tok varTokOrCnt) domElTy elS
-                        let cS = emitExpr condN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
-                        emitIndent out st (indent + 1)
-                        emitStr out st "scf.if "
-                        emitSsa out st cS
-                        emitStr out st " {\n"
-                        let bS = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
-                        let wPos = freshSsa st
-                        emitIndent out st (indent + 2)
-                        emitSsa out st wPos
-                        emitStr out st " = memref.load "
-                        emitSsa out st wSlot
-                        emitStr out st "[] : memref<index>\n"
-                        emitStoreContigElem sym out st (indent + 2) outS ty wPos bS ast.Ty.[bodyN].Idx
-                        let wNxt = freshSsa st
-                        emitIndent out st (indent + 2)
-                        emitSsa out st wNxt
-                        emitStr out st " = arith.addi "
-                        emitSsa out st wPos
-                        emitStr out st ", "
-                        emitSsa out st c1
-                        emitStr out st " : index\n"
-                        emitIndent out st (indent + 2)
-                        emitStr out st "memref.store "
-                        emitSsa out st wNxt
-                        emitStr out st ", "
-                        emitSsa out st wSlot
-                        emitStr out st "[] : memref<index>\n"
-                        emitIndent out st (indent + 1)
-                        emitStr out st "}\n"
-                        st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
-                        emitIndent out st indent
-                        emitStr out st "}\n"
-                        let finCnt = freshSsa st
-                        emitIndent out st indent
-                        emitSsa out st finCnt
-                        emitStr out st " = memref.load "
-                        emitSsa out st wSlot
-                        emitStr out st "[] : memref<index>\n"
-                        emitCompTrimOwned sym out st indent arenaS outS finCnt ty
+                    let compRes =
+                        if condN < 0 then
+                            let iv = freshSsa st
+                            emitIndent out st indent
+                            emitStr out st "scf.for "
+                            emitSsa out st iv
+                            emitStr out st " = "
+                            emitSsa out st c0
+                            emitStr out st " to "
+                            emitSsa out st lenI
+                            emitStr out st " step "
+                            emitSsa out st c1
+                            emitStr out st " {\n"
+                            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                            let elS = emitLoadContigElem sym out st (indent + 1) xsS xsTy iv
+                            if varTokOrCnt >= 0 then
+                                pushLocal sym st (tokStart tok varTokOrCnt) (tokLen tok varTokOrCnt) domElTy elS
+                            let bS = emitExpr bodyN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                            emitStoreContigElem sym out st (indent + 1) outS ty iv bS ast.Ty.[bodyN].Idx
+                            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+                            outS
+                        else
+                            let wSlot = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st wSlot
+                            emitStr out st " = memref.alloca() : memref<index>\n"
+                            emitIndent out st indent
+                            emitStr out st "memref.store "
+                            emitSsa out st c0
+                            emitStr out st ", "
+                            emitSsa out st wSlot
+                            emitStr out st "[] : memref<index>\n"
+                            let iv = freshSsa st
+                            emitIndent out st indent
+                            emitStr out st "scf.for "
+                            emitSsa out st iv
+                            emitStr out st " = "
+                            emitSsa out st c0
+                            emitStr out st " to "
+                            emitSsa out st lenI
+                            emitStr out st " step "
+                            emitSsa out st c1
+                            emitStr out st " {\n"
+                            let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
+                            let elS = emitLoadContigElem sym out st (indent + 1) xsS xsTy iv
+                            if varTokOrCnt >= 0 then
+                                pushLocal sym st (tokStart tok varTokOrCnt) (tokLen tok varTokOrCnt) domElTy elS
+                            let cS = emitExpr condN (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                            emitIndent out st (indent + 1)
+                            emitStr out st "scf.if "
+                            emitSsa out st cS
+                            emitStr out st " {\n"
+                            let bS = emitExpr bodyN (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                            let wPos = freshSsa st
+                            emitIndent out st (indent + 2)
+                            emitSsa out st wPos
+                            emitStr out st " = memref.load "
+                            emitSsa out st wSlot
+                            emitStr out st "[] : memref<index>\n"
+                            emitStoreContigElem sym out st (indent + 2) outS ty wPos bS ast.Ty.[bodyN].Idx
+                            let wNxt = freshSsa st
+                            emitIndent out st (indent + 2)
+                            emitSsa out st wNxt
+                            emitStr out st " = arith.addi "
+                            emitSsa out st wPos
+                            emitStr out st ", "
+                            emitSsa out st c1
+                            emitStr out st " : index\n"
+                            emitIndent out st (indent + 2)
+                            emitStr out st "memref.store "
+                            emitSsa out st wNxt
+                            emitStr out st ", "
+                            emitSsa out st wSlot
+                            emitStr out st "[] : memref<index>\n"
+                            emitIndent out st (indent + 1)
+                            emitStr out st "}\n"
+                            st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+                            let finCnt = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st finCnt
+                            emitStr out st " = memref.load "
+                            emitSsa out st wSlot
+                            emitStr out st "[] : memref<index>\n"
+                            emitCompTrimOwned sym out st indent arenaS outS finCnt ty
+                    if domDeallocSsa >= 0 then
+                        emitMemrefDealloc sym out st indent domDeallocSsa domDeallocTy
+                    compRes
                 elif compKind = ArrCompKind.ForRange then
                     // `[ for i in lo .. hi [if cond] -> body ]`
                     let loS = emitCoerce sym out st indent (emitExpr ex.[exS] indent src tok ast ex stk sym strBuf st phgNodes out) ast.Ty.[ex.[exS]].Idx (int PrimType.Int)

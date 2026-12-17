@@ -89,7 +89,7 @@ module MlirByteWriterImpl =
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
         let rty = mlirRepTy sym ty
-        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty then false
+        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty || isUnboxedOptTy sym rty then false
         elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
         else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
 
