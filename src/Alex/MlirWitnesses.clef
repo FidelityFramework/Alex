@@ -339,6 +339,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitMlirType sym out st retTy
                     emitStr out st "\n"
                     s
+                elif vk = VarKind.BuiltinPi then
+                    let s = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st s
+                    emitStr out st " = arith.constant 3.14159265358979323846 : f64\n"
+                    s
                 elif vk = VarKind.ConstLit then
                     let cty = ast.Ty.[o].Idx
                     let cval = ast.Aux.[o]
@@ -1192,6 +1198,36 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         if isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
                             emitMemrefDealloc sym out st indent rS0 (int PrimType.Str)
                         catS
+                    elif op = (int TokenKind.Pow) then
+                        let res = freshSsa st
+                        if isFloatTy lt && isFloatTy rt then
+                            emitIndent out st indent
+                            emitSsa out st res
+                            emitStr out st " = func.call @__phg_fpowf("
+                            emitSsa out st lS
+                            emitStr out st ", "
+                            emitSsa out st rS0
+                            emitStr out st ") : (f64, f64) -> f64\n"
+                        elif isFloatTy lt then
+                            let rI = emitCoerce sym out st indent rS0 rt (int PrimType.Int)
+                            emitIndent out st indent
+                            emitSsa out st res
+                            emitStr out st " = func.call @__phg_fpowi("
+                            emitSsa out st lS
+                            emitStr out st ", "
+                            emitSsa out st rI
+                            emitStr out st ") : (f64, i64) -> f64\n"
+                        else
+                            let lI = emitCoerce sym out st indent lS lt (int PrimType.Int)
+                            let rI = emitCoerce sym out st indent rS0 rt (int PrimType.Int)
+                            emitIndent out st indent
+                            emitSsa out st res
+                            emitStr out st " = func.call @__phg_ipow("
+                            emitSsa out st lI
+                            emitStr out st ", "
+                            emitSsa out st rI
+                            emitStr out st ") : (i64, i64) -> i64\n"
+                        res
                     elif isFloatTy lt then
                         let res = freshSsa st
                         emitIndent out st indent
@@ -4489,18 +4525,108 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " = arith.fptosi "
                 emitSsa out st fRes
                 emitStr out st " : f64 to i64\n"
-            | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
+            | CallKind.Sin | CallKind.Cos | CallKind.Tan | CallKind.Exp | CallKind.Log | CallKind.Log10 | CallKind.Sqrt | CallKind.Asin | CallKind.Acos | CallKind.Atan | CallKind.Sinh | CallKind.Cosh | CallKind.Tanh ->
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
                 res <- freshSsa st
                 emitIndent out st indent
                 emitSsa out st res
-                if ck = (int CallKind.Sin) then emitStr out st " = math.sin "
-                elif ck = (int CallKind.Cos) then emitStr out st " = math.cos "
-                elif ck = (int CallKind.Exp) then emitStr out st " = math.exp "
-                elif ck = (int CallKind.Log) then emitStr out st " = math.log "
-                else emitStr out st " = math.sqrt "
+                match toCallKind ck with
+                | CallKind.Sin -> emitStr out st " = math.sin "
+                | CallKind.Cos -> emitStr out st " = math.cos "
+                | CallKind.Tan -> emitStr out st " = math.tan "
+                | CallKind.Exp -> emitStr out st " = math.exp "
+                | CallKind.Log -> emitStr out st " = math.log "
+                | CallKind.Log10 -> emitStr out st " = math.log10 "
+                | CallKind.Asin -> emitStr out st " = math.asin "
+                | CallKind.Acos -> emitStr out st " = math.acos "
+                | CallKind.Atan -> emitStr out st " = math.atan "
+                | CallKind.Sinh -> emitStr out st " = math.sinh "
+                | CallKind.Cosh -> emitStr out st " = math.cosh "
+                | CallKind.Tanh -> emitStr out st " = math.tanh "
+                | _ -> emitStr out st " = math.sqrt "
                 emitSsa out st xS
                 emitStr out st " : f64\n"
+            | CallKind.Atan2 ->
+                let yS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
+                let xS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Float)
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = math.atan2 "
+                emitSsa out st yS
+                emitStr out st ", "
+                emitSsa out st xS
+                emitStr out st " : f64\n"
+            | CallKind.Fma ->
+                let aS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
+                let bS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Float)
+                let cS = emitCoerce sym out st indent stk.[baseTop + 2] ast.Ty.[ex.[argStart + 2]].Idx (int PrimType.Float)
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = math.fma "
+                emitSsa out st aS
+                emitStr out st ", "
+                emitSsa out st bS
+                emitStr out st ", "
+                emitSsa out st cS
+                emitStr out st " : f64\n"
+            | CallKind.SinPi | CallKind.CosPi | CallKind.TanPi | CallKind.AsinPi | CallKind.AcosPi | CallKind.AtanPi ->
+                let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                match toCallKind ck with
+                | CallKind.SinPi -> emitStr out st " = func.call @__phg_sin_pi("
+                | CallKind.CosPi -> emitStr out st " = func.call @__phg_cos_pi("
+                | CallKind.TanPi -> emitStr out st " = func.call @__phg_tan_pi("
+                | CallKind.AsinPi -> emitStr out st " = func.call @__phg_asin_pi("
+                | CallKind.AcosPi -> emitStr out st " = func.call @__phg_acos_pi("
+                | _ -> emitStr out st " = func.call @__phg_atan_pi("
+                emitSsa out st xS
+                emitStr out st ") : (f64) -> f64\n"
+            | CallKind.Atan2Pi ->
+                let yS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
+                let xS = emitCoerce sym out st indent stk.[baseTop + 1] ast.Ty.[ex.[argStart + 1]].Idx (int PrimType.Float)
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_atan2_pi("
+                emitSsa out st yS
+                emitStr out st ", "
+                emitSsa out st xS
+                emitStr out st ") : (f64, f64) -> f64\n"
+            | CallKind.Dot ->
+                let aTy = ast.Ty.[ex.[argStart]].Idx
+                let bTy = ast.Ty.[ex.[argStart + 1]].Idx
+                let aS =
+                    if isAnyViewTy aTy then stk.[baseTop]
+                    else
+                        let vA = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st vA
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop]
+                        emitStr out st " : memref<?xi64> to memref<?xi64, strided<[1], offset: ?>>\n"
+                        vA
+                let bS =
+                    if isAnyViewTy bTy then stk.[baseTop + 1]
+                    else
+                        let vB = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st vB
+                        emitStr out st " = memref.cast "
+                        emitSsa out st stk.[baseTop + 1]
+                        emitStr out st " : memref<?xi64> to memref<?xi64, strided<[1], offset: ?>>\n"
+                        vB
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = func.call @__phg_dot_exact("
+                emitSsa out st aS
+                emitStr out st ", "
+                emitSsa out st bS
+                emitStr out st ") : (memref<?xi64, strided<[1], offset: ?>>, memref<?xi64, strided<[1], offset: ?>>) -> f64\n"
             | CallKind.Min | CallKind.Max ->
                 let aTy = ast.Ty.[ex.[argStart]].Idx
                 let rTy = mlirRepTy sym aTy
