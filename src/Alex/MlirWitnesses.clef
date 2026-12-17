@@ -211,10 +211,27 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let slotInfo = _sLoc.SlotInfo.[lo]
                 let ssa = slotInfo &&& 268435455
                 let isMut = (slotInfo >>> 28) &&& 1
+                let isStridedRef = (slotInfo >>> 29) &&& 1
                 let isBoxCell = (slotInfo >>> 30) &&& 1
                 let isSsaMut = (slotInfo >>> 31) &&& 1
                 if isMut = 0 || isSsaMut <> 0 then
                     ssa
+                elif isPassingRefTy ty && isBoxCell = 0 && not (isMemRefTy sym _sLoc.Ty.[lo]) then
+                    let lty = _sLoc.Ty.[lo]
+                    if isStridedRef <> 0 then
+                        ssa
+                    else
+                        let castS = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st castS
+                        emitStr out st " = memref.cast "
+                        emitSsa out st ssa
+                        emitStr out st " : memref<"
+                        emitMlirType sym out st lty
+                        emitStr out st "> to memref<"
+                        emitMlirType sym out st lty
+                        emitStr out st ", strided<[], offset: ?>>\n"
+                        castS
                 elif isBoxCell <> 0 then
                     let lty = _sLoc.Ty.[lo]
                     let raw = emitLoadI64Slot out st indent ssa 0
@@ -242,7 +259,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitSsa out st ssa
                         emitStr out st "[] : memref<"
                         emitMlirType sym out st lty
-                        emitStr out st ">\n"
+                        if isStridedRef <> 0 then emitStr out st ", strided<[], offset: ?>>\n"
+                        else emitStr out st ">\n"
                         ld
             else
                 if vk = VarKind.OptionNone then
@@ -781,17 +799,35 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 if liA >= 0 then
                     let sInfoA = _sLoc.SlotInfo.[liA]
                     let isMutA = (sInfoA >>> 28) &&& 1
+                    let isStridedA = (sInfoA >>> 29) &&& 1
                     let isBoxA = (sInfoA >>> 30) &&& 1
                     let isSsaA = (sInfoA >>> 31) &&& 1
-                    if isMutA <> 0 && isBoxA = 0 && isSsaA = 0 then
-                        sInfoA &&& 268435455
+                    if isMutA <> 0 && isBoxA = 0 && isSsaA = 0 && not (isMemRefTy sym _sLoc.Ty.[liA]) then
+                        let rawSlotA = sInfoA &&& 268435455
+                        if isStridedA <> 0 then
+                            rawSlotA
+                        else
+                            let cSlotA = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st cSlotA
+                            emitStr out st " = memref.cast "
+                            emitSsa out st rawSlotA
+                            emitStr out st " : memref<"
+                            emitMlirType sym out st _sLoc.Ty.[liA]
+                            emitStr out st "> to memref<"
+                            emitMlirType sym out st _sLoc.Ty.[liA]
+                            emitStr out st ", strided<[], offset: ?>>\n"
+                            cSlotA
                     elif isMutA <> 0 && isBoxA <> 0 && isPassingRefTy ty && (let ra = mlirRepTy sym (passingRefElemTy sym ty) in ra = (int PrimType.Int) || isCHandleTy ra || isFnPtrTy ra || isNicheOptCHandleTy sym ra) then
+                        let c0B = emitConstIdx out st indent 0
                         let svB = freshSsa st
                         emitIndent out st indent
                         emitSsa out st svB
                         emitStr out st " = memref.subview "
                         emitSsa out st (sInfoA &&& 268435455)
-                        emitStr out st "[0] [1] [1] : memref<?xi64> to memref<i64>\n"
+                        emitStr out st "["
+                        emitSsa out st c0B
+                        emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
                         svB
                     elif isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
                         let valA = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -810,11 +846,58 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st "[] : memref<"
                         emitMlirType sym out st elemA
                         emitStr out st ">\n"
-                        slotA
+                        let castA = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st castA
+                        emitStr out st " = memref.cast "
+                        emitSsa out st slotA
+                        emitStr out st " : memref<"
+                        emitMlirType sym out st elemA
+                        emitStr out st "> to memref<"
+                        emitMlirType sym out st elemA
+                        emitStr out st ", strided<[], offset: ?>>\n"
+                        castA
                     else
                         emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
                 else
                     emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
+            elif op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Field) && toFieldKind ast.F4.[subN].Idx = FieldKind.RecordField && isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
+                let recvN = ast.F1.[subN].Idx
+                let recvS = emitExpr recvN indent src tok ast ex stk sym strBuf st phgNodes out
+                let fIdxS = emitConstIdx out st indent ast.F5.[subN]
+                let svF = freshSsa st
+                emitIndent out st indent
+                emitSsa out st svF
+                emitStr out st " = memref.subview "
+                emitSsa out st recvS
+                emitStr out st "["
+                emitSsa out st fIdxS
+                emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
+                svF
+            elif op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Index) && isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
+                let arrN = ast.F1.[subN].Idx
+                let idxN = ast.F2.[subN].Idx
+                let arrS = emitExpr arrN indent src tok ast ex stk sym strBuf st phgNodes out
+                let arrTy = ast.Ty.[arrN].Idx
+                let idxI =
+                    if isConstIntExpr idxN src tok ast sym st && evalConstIntExpr idxN src tok ast sym st >= 0 then
+                        emitConstIdx out st indent (evalConstIntExpr idxN src tok ast sym st)
+                    else
+                        let idxS = emitExpr idxN indent src tok ast ex stk sym strBuf st phgNodes out
+                        emitToIndex sym out st indent idxS ast.Ty.[idxN].Idx
+                let svI = freshSsa st
+                emitIndent out st indent
+                emitSsa out st svI
+                emitStr out st " = memref.subview "
+                emitSsa out st arrS
+                emitStr out st "["
+                emitSsa out st idxI
+                emitStr out st "] [1] [1] : "
+                emitMlirType sym out st arrTy
+                emitStr out st " to "
+                emitMlirType sym out st ty
+                emitStr out st "\n"
+                svI
             else
                 let subS = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
                 let subTy = ast.Ty.[subN].Idx
@@ -1358,15 +1441,32 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             let liR = if tiR <> -1 then findLocal src sym st nsR nlR else -1
                             if liR >= 0 then
                                 let sInfoR = _sLoc.SlotInfo.[liR]
-                                if ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) = 0 && ((sInfoR >>> 31) &&& 1) = 0 then
-                                    refSlotS <- sInfoR &&& 268435455
+                                if ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) = 0 && ((sInfoR >>> 31) &&& 1) = 0 && not (isMemRefTy sym _sLoc.Ty.[liR]) then
+                                    let rawSlotR = sInfoR &&& 268435455
+                                    if ((sInfoR >>> 29) &&& 1) <> 0 then
+                                        refSlotS <- rawSlotR
+                                    else
+                                        let castR = freshSsa st
+                                        emitIndent out st indent
+                                        emitSsa out st castR
+                                        emitStr out st " = memref.cast "
+                                        emitSsa out st rawSlotR
+                                        emitStr out st " : memref<"
+                                        emitMlirType sym out st _sLoc.Ty.[liR]
+                                        emitStr out st "> to memref<"
+                                        emitMlirType sym out st _sLoc.Ty.[liR]
+                                        emitStr out st ", strided<[], offset: ?>>\n"
+                                        refSlotS <- castR
                                 elif ((sInfoR >>> 28) &&& 1) <> 0 && ((sInfoR >>> 30) &&& 1) <> 0 && (let rr = mlirRepTy sym _sLoc.Ty.[liR] in rr = (int PrimType.Int) || isCHandleTy rr || isFnPtrTy rr || isNicheOptCHandleTy sym rr) then
+                                    let c0R = emitConstIdx out st indent 0
                                     let svR = freshSsa st
                                     emitIndent out st indent
                                     emitSsa out st svR
                                     emitStr out st " = memref.subview "
                                     emitSsa out st (sInfoR &&& 268435455)
-                                    emitStr out st "[0] [1] [1] : memref<?xi64> to memref<i64>\n"
+                                    emitStr out st "["
+                                    emitSsa out st c0R
+                                    emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
                                     refSlotS <- svR
                     let aS =
                         if refSlotS >= 0 then refSlotS
@@ -1413,7 +1513,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         if pnt >= 0 then
                             if isPassingRefTy pty then
                                 let elem = passingRefElemTy sym pty
-                                let sInfo = if isMemRefTy sym elem then stk.[baseTop + pi] else stk.[baseTop + pi] ||| (1 <<< 28)
+                                let sInfo = if isMemRefTy sym elem then stk.[baseTop + pi] else stk.[baseTop + pi] ||| (1 <<< 28) ||| (1 <<< 29)
                                 pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) elem sInfo
                             else
                                 pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty stk.[baseTop + pi]
@@ -2970,6 +3070,27 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " to "
                 emitMlirType sym out st ty
                 emitStr out st "\n"
+            | CallKind.ViewItemRef ->
+                let vS = stk.[baseTop]
+                let vTy = ast.Ty.[ex.[argStart]].Idx
+                let idxS = stk.[baseTop + 1]
+                let idxI = emitToIndex sym out st indent idxS ast.Ty.[ex.[argStart + 1]].Idx
+                let elemIR = passingRefElemTy sym ty
+                if isMemRefTy sym elemIR then
+                    res <- emitLoadContigElem sym out st indent vS vTy idxI
+                else
+                    res <- freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st res
+                    emitStr out st " = memref.subview "
+                    emitSsa out st vS
+                    emitStr out st "["
+                    emitSsa out st idxI
+                    emitStr out st "] [1] [1] : "
+                    emitMlirType sym out st vTy
+                    emitStr out st " to "
+                    emitMlirType sym out st ty
+                    emitStr out st "\n"
             | CallKind.ViewToArray | CallKind.ArrCopy ->
                 let srcS = stk.[baseTop]
                 let srcTy = ast.Ty.[ex.[argStart]].Idx
@@ -3925,15 +4046,21 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st " : i64 to f64\n"
             | CallKind.FloatFloor | CallKind.FloatCeil | CallKind.FloatRound | CallKind.FloatTrunc ->
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
-                res <- freshSsa st
+                let fRes = freshSsa st
                 emitIndent out st indent
-                emitSsa out st res
+                emitSsa out st fRes
                 if ck = (int CallKind.FloatFloor) then emitStr out st " = math.floor "
                 elif ck = (int CallKind.FloatCeil) then emitStr out st " = math.ceil "
-                elif ck = (int CallKind.FloatRound) then emitStr out st " = math.round "
+                elif ck = (int CallKind.FloatRound) then emitStr out st " = math.roundeven "
                 else emitStr out st " = math.trunc "
                 emitSsa out st xS
                 emitStr out st " : f64\n"
+                res <- freshSsa st
+                emitIndent out st indent
+                emitSsa out st res
+                emitStr out st " = arith.fptosi "
+                emitSsa out st fRes
+                emitStr out st " : f64 to i64\n"
             | CallKind.Sin | CallKind.Cos | CallKind.Exp | CallKind.Log | CallKind.Sqrt ->
                 let xS = emitCoerce sym out st indent stk.[baseTop] ast.Ty.[ex.[argStart]].Idx (int PrimType.Float)
                 res <- freshSsa st
@@ -5022,7 +5149,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st symName
                 emitStr out st "("
                 emitSsa out st stk.[baseTop]
-                emitStr out st ") : (memref<i64>) -> i64\n"
+                emitStr out st ") : (memref<i64, strided<[], offset: ?>>) -> i64\n"
             | CallKind.AtomicStore ->
                 let ord = ast.F5.[o]
                 let symName =
@@ -5037,7 +5164,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st stk.[baseTop]
                 emitStr out st ", "
                 emitSsa out st valS
-                emitStr out st ") : (memref<i64>, i64) -> ()\n"
+                emitStr out st ") : (memref<i64, strided<[], offset: ?>>, i64) -> ()\n"
                 res <- emitZero sym out st indent (int PrimType.Unit)
             | CallKind.AtomicFetchAdd | CallKind.AtomicExchange ->
                 let ord = ast.F5.[o]
@@ -5061,7 +5188,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st stk.[baseTop]
                 emitStr out st ", "
                 emitSsa out st valS
-                emitStr out st ") : (memref<i64>, i64) -> i64\n"
+                emitStr out st ") : (memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
             | CallKind.AtomicFence ->
                 let ord = ast.F5.[o]
                 let symName =
@@ -5328,8 +5455,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let nStart = if nameTok >= 0 then tokStart tok nameTok else nameTok
                     let nLen = if nameTok >= 0 then tokLen tok nameTok else 0
                     if isMut = 0 then
-                        let nnBit = if varTy = (int PrimType.Int) && isNonNegIntExpr rhsN src tok ast ex sym st 0 then (1 <<< 29) else 0
-                        pushLocal sym st nStart nLen varTy (rhsS ||| nnBit)
+                        if isPassingRefTy varTy then
+                            let elemL = passingRefElemTy sym varTy
+                            let sInfoL = if isMemRefTy sym elemL then rhsS else rhsS ||| (1 <<< 28) ||| (1 <<< 29)
+                            pushLocal sym st nStart nLen elemL sInfoL
+                        else
+                            let nnBit = if varTy = (int PrimType.Int) && isNonNegIntExpr rhsN src tok ast ex sym st 0 then (1 <<< 29) else 0
+                            pushLocal sym st nStart nLen varTy (rhsS ||| nnBit)
                     elif (ast.Aux.[o] &&& 1) <> 0 then
                         // Mutable local captured by first-class closure: 1-slot memref<?xi64> cell (stack if non-escaping, heap if escaping)
                         let cell =
@@ -5398,6 +5530,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let varTy = _sLoc.Ty.[lo]
                 let slotInfo = _sLoc.SlotInfo.[lo]
                 let slot = slotInfo &&& 268435455
+                let isStridedRef = (slotInfo >>> 29) &&& 1
                 let isBoxCell = (slotInfo >>> 30) &&& 1
                 let isSsaMut = (slotInfo >>> 31) &&& 1
                 let rhsS = emitCoerce sym out st indent rhsS0 ast.Ty.[rhsN].Idx varTy
@@ -5426,7 +5559,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitSsa out st slot
                     emitStr out st "[] : memref<"
                     emitMlirType sym out st varTy
-                    emitStr out st ">\n"
+                    if isStridedRef <> 0 then emitStr out st ", strided<[], offset: ?>>\n"
+                    else emitStr out st ">\n"
             emitZero sym out st indent (int PrimType.Unit)
         | NodeKind.AssignIdx ->
             let arrN = ast.F1.[o].Idx

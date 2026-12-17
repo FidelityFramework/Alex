@@ -134,7 +134,7 @@ module MlirByteWriterImpl =
             else
                 emitStr out st "memref<"
                 emitMlirValueType sym out st elem
-                emitStr out st ">"
+                emitStr out st ", strided<[], offset: ?>>"
         else
             emitMlirValueType sym out st rty
 

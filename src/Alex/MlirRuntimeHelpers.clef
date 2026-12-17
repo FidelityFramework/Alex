@@ -94,7 +94,7 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
                     emitSsa out st v64
                     emitStr out st ", "
                     emitSsa out st pSsa
-                    emitStr out st "[] : memref<i64>\n"
+                    emitStr out st "[] : memref<i64, strided<[], offset: ?>>\n"
             else
                 if not (hasArrFlag aFlags ArrFlag.ConstFlash) then
                     let c0 = freshSsa st
@@ -370,7 +370,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     emitSsa out st v64
                     emitStr out st " = memref.load "
                     emitSsa out st pSsa
-                    emitStr out st "[] : memref<i64>\n"
+                    emitStr out st "[] : memref<i64, strided<[], offset: ?>>\n"
                     let v32 = freshSsa st
                     emitStr out st "    "
                     emitSsa out st v32
@@ -465,6 +465,56 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " : memref<?xi8> -> index\n"
                 stk.[tBase + mi] <- tmp
                 pushStk stk st pIdx
+            elif isPassingRefTy ptyRaw && not (isMemRefTy sym pty) then
+                let sBase = freshSsa st
+                let sOff = freshSsa st
+                emitStr out st "    "
+                emitSsa out st sBase
+                emitStr out st ", "
+                emitSsa out st sOff
+                emitStr out st " = memref.extract_strided_metadata "
+                emitSsa out st pSsa
+                emitStr out st " : "
+                emitMlirType sym out st ptyRaw
+                emitStr out st " -> memref<"
+                emitMlirType sym out st pty
+                emitStr out st ">, index\n"
+                let bPtr = freshSsa st
+                emitStr out st "    "
+                emitSsa out st bPtr
+                emitStr out st " = memref.extract_aligned_pointer_as_index "
+                emitSsa out st sBase
+                emitStr out st " : memref<"
+                emitMlirType sym out st pty
+                emitStr out st "> -> index\n"
+                let eBytes = if pty = (int PrimType.Bool) then 1 elif pty = (int PrimType.Char) || pty = (int PrimType.Unit) then 4 else 8
+                let byteOff =
+                    if eBytes <= 1 then sOff
+                    else
+                        let cStep = freshSsa st
+                        emitStr out st "    "
+                        emitSsa out st cStep
+                        emitStr out st " = arith.constant "
+                        emitInt out st eBytes
+                        emitStr out st " : index\n"
+                        let scaled = freshSsa st
+                        emitStr out st "    "
+                        emitSsa out st scaled
+                        emitStr out st " = arith.muli "
+                        emitSsa out st sOff
+                        emitStr out st ", "
+                        emitSsa out st cStep
+                        emitStr out st " : index\n"
+                        scaled
+                let effPtr = freshSsa st
+                emitStr out st "    "
+                emitSsa out st effPtr
+                emitStr out st " = arith.addi "
+                emitSsa out st bPtr
+                emitStr out st ", "
+                emitSsa out st byteOff
+                emitStr out st " : index\n"
+                pushStk stk st effPtr
             else
                 let pIdx = freshSsa st
                 emitStr out st "    "
@@ -618,7 +668,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                             lenSsa <- v64L
                         else
                             let ldLen = freshSsa st
-                            emitStr out st "    "; emitSsa out st ldLen; emitStr out st " = memref.load "; emitSsa out st pLenSsa; emitStr out st "[] : memref<i64>\n"
+                            emitStr out st "    "; emitSsa out st ldLen; emitStr out st " = memref.load "; emitSsa out st pLenSsa; emitStr out st "[] : memref<i64, strided<[], offset: ?>>\n"
                             lenSsa <- ldLen
                     elif lAbi = 1 || lAbi = 2 then
                         let v64L = freshSsa st
@@ -962,18 +1012,18 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         if hasAnyBoxDef then rawAm ||| 524288 ||| 33554432
         else rawAm
     if am <> 0 then
-        if (am &&& 1) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_relaxed_ref_i64(memref<i64>) -> i64\n"
-        if (am &&& 2) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_acquire_ref_i64(memref<i64>) -> i64\n"
-        if (am &&& 4) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_seqcst_ref_i64(memref<i64>) -> i64\n"
-        if (am &&& 8) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_relaxed_ref_i64(memref<i64>, i64) -> ()\n"
-        if (am &&& 16) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_release_ref_i64(memref<i64>, i64) -> ()\n"
-        if (am &&& 32) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_seqcst_ref_i64(memref<i64>, i64) -> ()\n"
-        if (am &&& 64) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_relaxed_ref_i64(memref<i64>, i64) -> i64\n"
-        if (am &&& 128) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_acqrel_ref_i64(memref<i64>, i64) -> i64\n"
-        if (am &&& 256) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_seqcst_ref_i64(memref<i64>, i64) -> i64\n"
-        if (am &&& 512) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_relaxed_ref_i64(memref<i64>, i64) -> i64\n"
-        if (am &&& 1024) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_acqrel_ref_i64(memref<i64>, i64) -> i64\n"
-        if (am &&& 2048) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_seqcst_ref_i64(memref<i64>, i64) -> i64\n"
+        if (am &&& 1) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_relaxed_ref_i64(memref<i64, strided<[], offset: ?>>) -> i64\n"
+        if (am &&& 2) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_acquire_ref_i64(memref<i64, strided<[], offset: ?>>) -> i64\n"
+        if (am &&& 4) <> 0 then emitStr out st "  func.func private @__clef_atomic_load_seqcst_ref_i64(memref<i64, strided<[], offset: ?>>) -> i64\n"
+        if (am &&& 8) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_relaxed_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> ()\n"
+        if (am &&& 16) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_release_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> ()\n"
+        if (am &&& 32) <> 0 then emitStr out st "  func.func private @__clef_atomic_store_seqcst_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> ()\n"
+        if (am &&& 64) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_relaxed_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
+        if (am &&& 128) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_acqrel_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
+        if (am &&& 256) <> 0 then emitStr out st "  func.func private @__clef_atomic_fetch_add_seqcst_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
+        if (am &&& 512) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_relaxed_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
+        if (am &&& 1024) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_acqrel_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
+        if (am &&& 2048) <> 0 then emitStr out st "  func.func private @__clef_atomic_xchg_seqcst_ref_i64(memref<i64, strided<[], offset: ?>>, i64) -> i64\n"
         if (am &&& 4096) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_acquire() -> ()\n"
         if (am &&& 8192) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_release() -> ()\n"
         if (am &&& 16384) <> 0 then emitStr out st "  func.func private @__clef_atomic_fence_seqcst() -> ()\n"
