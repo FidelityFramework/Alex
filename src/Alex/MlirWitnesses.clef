@@ -7297,7 +7297,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let ti = ast.F1.[o].Idx
             let rhsN = ast.F2.[o].Idx
             let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
-            let li = findLocal src sym st (tokStart tok ti) (tokLen tok ti)
+            let nsA = if ti >= 0 then tokStart tok ti else ti
+            let nlA = if ti >= 0 then tokLen tok ti else 0
+            let li = findLocal src sym st nsA nlA
             if li >= 0 then
                 let lo = li
                 let varTy = _sLoc.Ty.[lo]

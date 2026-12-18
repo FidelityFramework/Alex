@@ -558,13 +558,15 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
         emitSsa out st ps
         emitStr out st ": "
         emitMlirType sym out st pty
-        if pnt >= 0 then
+        if pnt >= 0 || pnt <= -2 then
+            let pOff = if pnt >= 0 then tokStart tok pnt else pnt
+            let pLen = if pnt >= 0 then tokLen tok pnt else 0
             if isPassingRefTy pty then
                 let elem = passingRefElemTy sym pty
                 let sInfo = if isMemRefTy sym elem then ps else ps ||| (1 <<< 28) ||| (1 <<< 29)
-                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) elem sInfo
+                pushLocal sym st pOff pLen elem sInfo
             else
-                pushLocal sym st (tokStart tok pnt) (tokLen tok pnt) pty ps
+                pushLocal sym st pOff pLen pty ps
         paramEmitted <- paramEmitted + 1
         pi <- pi + 1
     emitStr out st ") -> "
