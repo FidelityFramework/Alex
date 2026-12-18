@@ -936,26 +936,34 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 s
         | NodeKind.Float ->
             let ti = ast.F1.[o].Idx
-            let fs = tokStart tok ti
-            let fl = tokLen tok ti
             let s = freshSsa st
             emitIndent out st indent
             emitSsa out st s
             emitStr out st " = arith.constant "
-            let mutable hasDot = false
-            let mutable ePos = -1
-            let mutable fi2 = 0
-            while fi2 < fl do
-                let ch = src.[fs + fi2]
-                if ch = 46 then hasDot <- true
-                elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
-                fi2 <- fi2 + 1
-            if not hasDot && ePos >= 0 then
-                emitSlice out st src fs ePos
-                emitStr out st ".0"
-                emitSlice out st src (fs + ePos) (fl - ePos)
+            if ti <= -2 then
+                let sid = -2 - ti
+                let _sStrF = sym.Core.Str
+                if sid >= 0 && sid < _sStrF.Off.Length then
+                    emitSlice out st strBuf _sStrF.Off.[sid] _sStrF.Len.[sid]
+                else
+                    emitStr out st "0.0"
             else
-                emitSlice out st src fs fl
+                let fs = tokStart tok ti
+                let fl = tokLen tok ti
+                let mutable hasDot = false
+                let mutable ePos = -1
+                let mutable fi2 = 0
+                while fi2 < fl do
+                    let ch = src.[fs + fi2]
+                    if ch = 46 then hasDot <- true
+                    elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                    fi2 <- fi2 + 1
+                if not hasDot && ePos >= 0 then
+                    emitSlice out st src fs ePos
+                    emitStr out st ".0"
+                    emitSlice out st src (fs + ePos) (fl - ePos)
+                else
+                    emitSlice out st src fs fl
             emitStr out st " : f64\n"
             s
         | NodeKind.Bool ->
@@ -1117,29 +1125,37 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     elif cty = (int PrimType.Str) then
                         emitStrGlobalRef cval indent sym st out
                     elif cty = (int PrimType.Float) then
-                        let isNegF = cval < 0
-                        let fti = if isNegF then -(cval + 1) else cval
-                        let fs = tokStart tok fti
-                        let fl = tokLen tok fti
                         let s = freshSsa st
                         emitIndent out st indent
                         emitSsa out st s
                         emitStr out st " = arith.constant "
-                        if isNegF then emitStr out st "-"
-                        let mutable hasDot = false
-                        let mutable ePos = -1
-                        let mutable fi2 = 0
-                        while fi2 < fl do
-                            let ch = src.[fs + fi2]
-                            if ch = 46 then hasDot <- true
-                            elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
-                            fi2 <- fi2 + 1
-                        if not hasDot && ePos >= 0 then
-                            emitSlice out st src fs ePos
-                            emitStr out st ".0"
-                            emitSlice out st src (fs + ePos) (fl - ePos)
+                        if cval <= -1000000 then
+                            let sid = -1000000 - cval
+                            let _sStrF = sym.Core.Str
+                            if sid >= 0 && sid < _sStrF.Off.Length then
+                                emitSlice out st strBuf _sStrF.Off.[sid] _sStrF.Len.[sid]
+                            else
+                                emitStr out st "0.0"
                         else
-                            emitSlice out st src fs fl
+                            let isNegF = cval < 0
+                            let fti = if isNegF then -(cval + 1) else cval
+                            let fs = tokStart tok fti
+                            let fl = tokLen tok fti
+                            if isNegF then emitStr out st "-"
+                            let mutable hasDot = false
+                            let mutable ePos = -1
+                            let mutable fi2 = 0
+                            while fi2 < fl do
+                                let ch = src.[fs + fi2]
+                                if ch = 46 then hasDot <- true
+                                elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                                fi2 <- fi2 + 1
+                            if not hasDot && ePos >= 0 then
+                                emitSlice out st src fs ePos
+                                emitStr out st ".0"
+                                emitSlice out st src (fs + ePos) (fl - ePos)
+                            else
+                                emitSlice out st src fs fl
                         emitStr out st " : f64\n"
                         s
                     else
@@ -1163,29 +1179,37 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         elif cty = (int PrimType.Str) then
                             emitStrGlobalRef cval indent sym st out
                         elif cty = (int PrimType.Float) then
-                            let isNegF = cval < 0
-                            let fti = if isNegF then -(cval + 1) else cval
-                            let fs = tokStart tok fti
-                            let fl = tokLen tok fti
                             let s = freshSsa st
                             emitIndent out st indent
                             emitSsa out st s
                             emitStr out st " = arith.constant "
-                            if isNegF then emitStr out st "-"
-                            let mutable hasDot = false
-                            let mutable ePos = -1
-                            let mutable fi2 = 0
-                            while fi2 < fl do
-                                let ch = src.[fs + fi2]
-                                if ch = 46 then hasDot <- true
-                                elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
-                                fi2 <- fi2 + 1
-                            if not hasDot && ePos >= 0 then
-                                emitSlice out st src fs ePos
-                                emitStr out st ".0"
-                                emitSlice out st src (fs + ePos) (fl - ePos)
+                            if cval <= -1000000 then
+                                let sid = -1000000 - cval
+                                let _sStrF = sym.Core.Str
+                                if sid >= 0 && sid < _sStrF.Off.Length then
+                                    emitSlice out st strBuf _sStrF.Off.[sid] _sStrF.Len.[sid]
+                                else
+                                    emitStr out st "0.0"
                             else
-                                emitSlice out st src fs fl
+                                let isNegF = cval < 0
+                                let fti = if isNegF then -(cval + 1) else cval
+                                let fs = tokStart tok fti
+                                let fl = tokLen tok fti
+                                if isNegF then emitStr out st "-"
+                                let mutable hasDot = false
+                                let mutable ePos = -1
+                                let mutable fi2 = 0
+                                while fi2 < fl do
+                                    let ch = src.[fs + fi2]
+                                    if ch = 46 then hasDot <- true
+                                    elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
+                                    fi2 <- fi2 + 1
+                                if not hasDot && ePos >= 0 then
+                                    emitSlice out st src fs ePos
+                                    emitStr out st ".0"
+                                    emitSlice out st src (fs + ePos) (fl - ePos)
+                                else
+                                    emitSlice out st src fs fl
                             emitStr out st " : f64\n"
                             s
                         else
