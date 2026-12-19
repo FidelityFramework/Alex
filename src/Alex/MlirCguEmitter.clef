@@ -781,7 +781,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
     while pi < cParamCnt do
         if pi > 0 then emitStr out st ", "
         let pn = ex.[pStart + pi]
-        let abiTag = (ast.F3.[pn].Idx >>> 4) &&& 15
+        let abiTag = paramAbiTag ast.F3.[pn].Idx
         let ps = freshSsa st
         paramSsas.[pi] <- ps
         paramTags.[pi] <- abiTag
