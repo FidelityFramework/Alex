@@ -52,6 +52,10 @@ signature
     val emitStoreI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) (valI64: int) : unit
     val emitLoadI64Slot (out: int array) (st: int array) (indent: int) (memSsa: int) (slotIdx: int) : int
     val emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int
+    val emitUnboxedVecLaneI64 (out: int array) (st: int array) (indent: int) (vecS: int) (vecW: int) (lane: int) : int
+    val emitUnboxedVecTagI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (vecS: int) (ty: int) : int
+    val emitUnboxedVecPack (out: int array) (st: int array) (indent: int) (vecW: int) (tagS: int) (p0S: int) (p1S: int) : int
+    val emitUnboxedVecExtractPayload (sym: SymStore) (out: int array) (st: int array) (indent: int) (scrutS: int) (scrutTy: int) (subTy: int) : int
     val emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit
     val emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int
     val emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int
@@ -85,7 +89,7 @@ module MlirByteWriterImpl =
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
         let rty = mlirRepTy sym ty
-        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty then false
+        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty || isUnboxedOptTy sym rty then false
         elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
         else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
 
@@ -93,6 +97,7 @@ module MlirByteWriterImpl =
         let rty = mlirRepTy sym ty
         rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty || isI64MemRefTy sym rty
 
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.type.representation-fixed@0023, rule.type.not-inspected-at-run-time@0023
     let emitMlirValueType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
@@ -102,6 +107,10 @@ module MlirByteWriterImpl =
         elif isBitPackedTy sym rty then
             let cb = recLayoutCarrierBits sym (rty - (int TypeRange.RecBase))
             emitStr out st (emitIntWidthStr cb)
+        elif unboxedVecWidth sym rty > 0 then
+            emitStr out st "vector<"
+            emitInt out st (unboxedVecWidth sym rty)
+            emitStr out st "xi64>"
         elif isAnyViewTy rty then
             let cb = containerStorageBits sym rty
             emitStr out st "memref<?x"
@@ -115,6 +124,7 @@ module MlirByteWriterImpl =
         elif isI64MemRefTy sym rty then emitStr out st "memref<?xi64>"
         else emitStr out st "i64"
 
+    /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.access-kind.passing-types@0145
     let emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
         if isPassingRefTy rty then
@@ -124,7 +134,7 @@ module MlirByteWriterImpl =
             else
                 emitStr out st "memref<"
                 emitMlirValueType sym out st elem
-                emitStr out st ">"
+                emitStr out st ", strided<[], offset: ?>>"
         else
             emitMlirValueType sym out st rty
 
@@ -166,7 +176,7 @@ module MlirByteWriterImpl =
         else
             let packed = if bucket < 12 then st.[(stSlotIdx StateSlot.C1I64)] else st.[(stSlotIdx StateSlot.C2I64)]
             let bitPos = (if bucket < 12 then bucket else bucket - 12) * 5
-            let off1 = (packed >>> bitPos) &&& 31
+            let off1 = if bitPos >= 0 && bitPos < 64 then (packed >>> bitPos) &&& 31 else 0
             if off1 > 0 then (base1 - 1) + (off1 - 1) else -1
 
     let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
@@ -306,6 +316,14 @@ module MlirByteWriterImpl =
             emitConstI64 out st indent 0
         elif ty = (int PrimType.Bool) then
             emitConstBool out st indent false
+        elif unboxedVecWidth sym rty0 > 0 then
+            let s = freshSsa st
+            emitIndent out st indent
+            emitSsa out st s
+            emitStr out st " = arith.constant dense<0> : vector<"
+            emitInt out st (unboxedVecWidth sym rty0)
+            emitStr out st "xi64>\n"
+            s
         else
             let s = freshSsa st
             emitIndent out st indent
@@ -337,7 +355,7 @@ module MlirByteWriterImpl =
             emitStr out st "\n"
             r
         elif isPassingRefTy rSrc || isPassingRefTy rDst then ssa
-        elif isMemRefTy sym rSrc || isMemRefTy sym rDst then ssa
+        elif isMemRefTy sym rSrc || isMemRefTy sym rDst || unboxedVecWidth sym rSrc > 0 || unboxedVecWidth sym rDst > 0 then ssa
         elif isFloatTy rSrc && not (isFloatTy rDst) then
             let r = freshSsa st
             emitIndent out st indent
@@ -433,6 +451,44 @@ module MlirByteWriterImpl =
             emitSsa out st r
             emitStr out st " = func.call @__phg_box_i64ref("
             emitSsa out st ssa
+            emitStr out st ") : (memref<?xi64>) -> i64\n"
+            r
+        elif unboxedVecWidth sym rty > 0 then
+            let w = unboxedVecWidth sym rty
+            let nS = emitConstIdx out st indent w
+            let mem = freshSsa st
+            emitIndent out st indent
+            emitSsa out st mem
+            emitStr out st " = memref.alloc("
+            emitSsa out st nS
+            emitStr out st ") : memref<?xi64>\n"
+            let mutable li = 0
+            while li < w do
+                let lane = freshSsa st
+                emitIndent out st indent
+                emitSsa out st lane
+                emitStr out st " = vector.extract "
+                emitSsa out st ssa
+                emitStr out st "["
+                emitInt out st li
+                emitStr out st "] : i64 from vector<"
+                emitInt out st w
+                emitStr out st "xi64>\n"
+                let idxS = emitConstIdx out st indent li
+                emitIndent out st indent
+                emitStr out st "memref.store "
+                emitSsa out st lane
+                emitStr out st ", "
+                emitSsa out st mem
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>\n"
+                li <- li + 1
+            let r = freshSsa st
+            emitIndent out st indent
+            emitSsa out st r
+            emitStr out st " = func.call @__phg_box_i64ref("
+            emitSsa out st mem
             emitStr out st ") : (memref<?xi64>) -> i64\n"
             r
         elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
@@ -535,6 +591,41 @@ module MlirByteWriterImpl =
             else emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
         elif isI64MemRefTy sym rty then
             emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
+        elif unboxedVecWidth sym rty > 0 then
+            let w = unboxedVecWidth sym rty
+            let mem = emitInlineUnbox "i64" "memref<?xi64>" out st indent ssa
+            let mutable cur = freshSsa st
+            emitIndent out st indent
+            emitSsa out st cur
+            emitStr out st " = arith.constant dense<0> : vector<"
+            emitInt out st w
+            emitStr out st "xi64>\n"
+            let mutable li = 0
+            while li < w do
+                let idxS = emitConstIdx out st indent li
+                let lane = freshSsa st
+                emitIndent out st indent
+                emitSsa out st lane
+                emitStr out st " = memref.load "
+                emitSsa out st mem
+                emitStr out st "["
+                emitSsa out st idxS
+                emitStr out st "] : memref<?xi64>\n"
+                let nxt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st nxt
+                emitStr out st " = vector.insert "
+                emitSsa out st lane
+                emitStr out st ", "
+                emitSsa out st cur
+                emitStr out st " ["
+                emitInt out st li
+                emitStr out st "] : i64 into vector<"
+                emitInt out st w
+                emitStr out st "xi64>\n"
+                cur <- nxt
+                li <- li + 1
+            cur
         elif rty = (int PrimType.Bool) || rty = (int PrimType.Unit) || rty = (int PrimType.Char) || (isBitPackedTy sym rty && recLayoutCarrierBits sym (rty - (int TypeRange.RecBase)) < 64) then
             let r = freshSsa st
             emitIndent out st indent
@@ -550,7 +641,7 @@ module MlirByteWriterImpl =
 
     let isBoxedElemRepTy (sym: SymStore) (et: int) : bool =
         let rty = mlirRepTy sym et
-        isAnyViewTy rty || rty = (int PrimType.Str) || isAnyArrTyPhg rty || isI64MemRefTy sym rty
+        isAnyViewTy rty || rty = (int PrimType.Str) || isAnyArrTyPhg rty || isI64MemRefTy sym rty || unboxedVecWidth sym rty > 0
 
     let isBoxedContainerElem (sym: SymStore) (arrTy: int) : bool =
         if arrTy = (int PrimType.StrArr) then true
@@ -604,6 +695,7 @@ module MlirByteWriterImpl =
         mem
 
     /// Stack-allocated flat buffer (`memref.alloca` -> `memref<?x<w>>`) for scope-bounded arrays, closures & cells (`spec/memory-regions.md §Stack`).
+    /// @spec-rule: rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225
     let emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int =
         let safeCnt = if cnt > 0 then cnt else 1
         let wStr = emitIntWidthStr cb
@@ -633,6 +725,7 @@ module MlirByteWriterImpl =
         emitStackAllocSlots out st indent cnt 64
 
     /// Deterministic scope-exit / rvalue heap reclamation (`memref.dealloc`).
+    /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
     let emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
         emitIndent out st indent
         emitStr out st "memref.dealloc "
@@ -657,6 +750,7 @@ module MlirByteWriterImpl =
         else
             emitMlirType sym out st cTy
 
+    /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.closure.immutable-and-ref-capture@0217, rule.closure.mutable-capture@0217, rule.placement.general-four-point-lattice@0225
     let emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int =
         let _sLoc = sym.Core.Loc
         let _sCap = sym.Ext.Cap
@@ -682,7 +776,7 @@ module MlirByteWriterImpl =
             let cLen = _sCap.Len.[co]
             let cTy = _sCap.Ty.[co]
             let cFl = _sCap.Flags.[co]
-            let li = findLocal src sym st cOff cLen
+            let li = findCapturedLocal sym st cOff cLen
             let packS =
                 if li >= 0 then
                     let lo = li
@@ -722,7 +816,9 @@ module MlirByteWriterImpl =
                         emitStr out st ">\n"
                         emitPackToI64 sym out st indent ld cTy
                 else
-                    emitConstI64 out st indent 0
+                    st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                    Console.ewriteln "Alex: missing resolved closure capture"
+                    -1
             emitStoreI64Slot out st indent env (1 + ci) packS
             ci <- ci + 1
         env
@@ -750,6 +846,7 @@ module MlirByteWriterImpl =
         emitStr out st "] : memref<?xi64>\n"
         ld
 
+    /// @spec-rule: rule.ffi.null-confined-to-boundary@0172
     let emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int =
         let c0 = emitConstI64 out st indent 0
         let nz = freshSsa st
@@ -767,6 +864,101 @@ module MlirByteWriterImpl =
         emitSsa out st nz
         emitStr out st " : i1 to i64\n"
         r
+
+    let emitUnboxedVecLaneI64 (out: int array) (st: int array) (indent: int) (vecS: int) (vecW: int) (lane: int) : int =
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = vector.extract "
+        emitSsa out st vecS
+        emitStr out st "["
+        emitInt out st lane
+        emitStr out st "] : i64 from vector<"
+        emitInt out st vecW
+        emitStr out st "xi64>\n"
+        r
+
+    let emitUnboxedVecTagI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (vecS: int) (ty: int) : int =
+        let w = unboxedVecWidth sym ty
+        emitUnboxedVecLaneI64 out st indent vecS (if w > 0 then w else 2) 0
+
+    let emitUnboxedVecPack (out: int array) (st: int array) (indent: int) (vecW: int) (tagS: int) (p0S: int) (p1S: int) : int =
+        let z = freshSsa st
+        emitIndent out st indent
+        emitSsa out st z
+        emitStr out st " = arith.constant dense<0> : vector<"
+        emitInt out st vecW
+        emitStr out st "xi64>\n"
+        let v0 = freshSsa st
+        emitIndent out st indent
+        emitSsa out st v0
+        emitStr out st " = vector.insert "
+        emitSsa out st tagS
+        emitStr out st ", "
+        emitSsa out st z
+        emitStr out st " [0] : i64 into vector<"
+        emitInt out st vecW
+        emitStr out st "xi64>\n"
+        let mutable cur = v0
+        if p0S >= 0 then
+            let v1 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st v1
+            emitStr out st " = vector.insert "
+            emitSsa out st p0S
+            emitStr out st ", "
+            emitSsa out st cur
+            emitStr out st " [1] : i64 into vector<"
+            emitInt out st vecW
+            emitStr out st "xi64>\n"
+            cur <- v1
+        if p1S >= 0 && vecW >= 4 then
+            let v2 = freshSsa st
+            emitIndent out st indent
+            emitSsa out st v2
+            emitStr out st " = vector.insert "
+            emitSsa out st p1S
+            emitStr out st ", "
+            emitSsa out st cur
+            emitStr out st " [2] : i64 into vector<"
+            emitInt out st vecW
+            emitStr out st "xi64>\n"
+            cur <- v2
+        cur
+
+    let emitUnboxedVecExtractPayload (sym: SymStore) (out: int array) (st: int array) (indent: int) (scrutS: int) (scrutTy: int) (subTy: int) : int =
+        let w = unboxedVecWidth sym scrutTy
+        let effW = if w > 0 then w else 2
+        if isUnboxedScalarDuTy sym subTy && effW >= 4 then
+            let l0 = emitUnboxedVecLaneI64 out st indent scrutS effW 1
+            let l1 = emitUnboxedVecLaneI64 out st indent scrutS effW 2
+            emitUnboxedVecPack out st indent 2 l0 l1 (-1)
+        else
+            let raw = emitUnboxedVecLaneI64 out st indent scrutS effW 1
+            emitUnpackFromI64 sym out st indent raw subTy
+
+    let emitMlirSafeIdentSlice (out: int array) (st: int array) (src: int array) (off: int) (len: int) : unit =
+        let mutable needsMangle = false
+        let mutable k = 0
+        while k < len && not needsMangle do
+            let c = src.[off + k]
+            let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95
+            if not ok then needsMangle <- true
+            k <- k + 1
+        if not needsMangle then
+            emitSlice out st src off len
+        else
+            emitStr out st "__sym_"
+            let mutable j = 0
+            while j < len do
+                let c = src.[off + j]
+                let ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+                if ok then emitOctet out st c
+                else
+                    emitStr out st "_c"
+                    emitInt out st c
+                    emitStr out st "_"
+                j <- j + 1
 
     let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
         let _sFn = sym.Core.Fn
@@ -787,10 +979,10 @@ module MlirByteWriterImpl =
                 emitStr out st "@clef_m"
                 emitInt out st (ownerTag - 1)
                 emitStr out st "_"
-                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitMlirSafeIdentSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             else
                 emitStr out st "@clef_"
-                emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
+                emitMlirSafeIdentSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
             if _sFn.Aux.[fo] >= 0 && (_sFn.Aux.[fo] &&& (int FnAuxFlag.MonoTag)) <> 0 then
                 emitStr out st "_m"
                 emitInt out st (_sFn.Aux.[fo] &&& 65535)
