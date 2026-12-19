@@ -2226,9 +2226,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             if ck = (int CallKind.FnIndirect) then
                 calleeValS <- emitExpr calleeN indent src tok ast ex stk sym strBuf st phgNodes out
             let baseTop = st.[(stSlotIdx StateSlot.StkTop)]
-            // Constant stack-promoted post-call backing-buffer tables (60 matches Baker's 60-param fnEscMask limit; 0 heap allocs per call).
-            let argDeallocSsa : int array = Array.zeroCreate 60
-            let argDeallocTy : int array = Array.zeroCreate 60
+            // Each argument can enqueue at most one post-call release.
+            let argDeallocSsa : int array = Array.zeroCreate (max 0 argCnt)
+            let argDeallocTy : int array = Array.zeroCreate (max 0 argCnt)
             let vbChain : int array = Array.zeroCreate 8
             let vbLoS : int array = Array.zeroCreate 8
             let vbHiS : int array = Array.zeroCreate 8
@@ -2308,7 +2308,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         // Alex#76: Passively witness post-call backing-buffer memref.dealloc for Baker-classified
                         // EscapeKind.Local / PlacementKind.Heap anonymous view-wrapped call arguments (User + non-escaping builtins).
                         let mutable handledViewBack = false
-                        if isViewBackConsumerCk && argDeallocCnt < 60 && argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Call) then
+                        if isViewBackConsumerCk && argN >= 0 && (int ast.Kind.[argN]) = (int NodeKind.Call) then
                             let mutable vLen = 0
                             let mutable curN = argN
                             let mutable keepWalk = true
@@ -2406,7 +2406,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 handledViewBack <- true
                         if not handledViewBack then
                             aS <- emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
-                            if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && argDeallocCnt < 60 && isFreshOwnedHeapExpr argN ast sym phgNodes && isPhgEscLocal argN sym phgNodes then
+                            if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && isFreshOwnedHeapExpr argN ast sym phgNodes && isPhgEscLocal argN sym phgNodes then
                                 argDeallocSsa.[argDeallocCnt] <- aS
                                 argDeallocTy.[argDeallocCnt] <- ast.Ty.[argN].Idx
                                 argDeallocCnt <- argDeallocCnt + 1
@@ -2476,7 +2476,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             let cLen = _sCap.Len.[co]
                             let cTy = _sCap.Ty.[co]
                             let cFl = _sCap.Flags.[co]
-                            let li = findLocal src sym st cOff cLen
+                            let li = findCapturedLocal sym st cOff cLen
                             if li >= 0 then
                                 let lo = li
                                 let slotInfo = _sLoc.SlotInfo.[lo]
@@ -2516,7 +2516,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                     emitStr out st ">\n"
                                     capSsas.[ci] <- ld
                             else
-                                capSsas.[ci] <- emitZero sym out st indent cTy
+                                st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                                Console.ewriteln "Alex: missing resolved closure capture"
+                                capSsas.[ci] <- -1
                             ci <- ci + 1
                         res <- freshSsa st
                         emitIndent out st indent
@@ -10117,15 +10119,17 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
             let bStart = ast.F1.[o].Idx
             let bCnt = ast.F2.[o].Idx
-            let deallocSsas : int array = Array.zeroCreate 240
-            let deallocTys : int array = Array.zeroCreate 240
+            // Each statement can enqueue at most one cleanup of each kind.
+            // @spec-rule: rule.use.demand-and-dispose@0144, rule.saturation.unbounded@0239
+            let deallocSsas : int array = Array.zeroCreate (max 0 bCnt)
+            let deallocTys : int array = Array.zeroCreate (max 0 bCnt)
             let mutable deallocCnt = 0
-            let boxArrSsas : int array = Array.zeroCreate 16
-            let boxArrCnts : int array = Array.zeroCreate 16
+            let boxArrSsas : int array = Array.zeroCreate (max 0 bCnt)
+            let boxArrCnts : int array = Array.zeroCreate (max 0 bCnt)
             let mutable boxArrCnt = 0
-            let useSsas : int array = Array.zeroCreate 16
-            let useTys : int array = Array.zeroCreate 16
-            let useDisps : int array = Array.zeroCreate 16
+            let useSsas : int array = Array.zeroCreate (max 0 bCnt)
+            let useTys : int array = Array.zeroCreate (max 0 bCnt)
+            let useDisps : int array = Array.zeroCreate (max 0 bCnt)
             let mutable useCnt = 0
             let mutable lastS = -1
             let mutable i = 0
@@ -10146,11 +10150,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let uS = emitCoerce sym out st indent uS0 ast.Ty.[rhsU].Idx uTy
                     if uTok >= 0 then
                         pushLocal sym st (tokStart tok uTok) (tokLen tok uTok) uTy uS
-                    if useCnt < 16 then
-                        useSsas.[useCnt] <- uS
-                        useTys.[useCnt] <- uTy
-                        useDisps.[useCnt] <- dispTag
-                        useCnt <- useCnt + 1
+                    useSsas.[useCnt] <- uS
+                    useTys.[useCnt] <- uTy
+                    useDisps.[useCnt] <- dispTag
+                    useCnt <- useCnt + 1
                     lastS <- -1
                     i <- i + 1
                 else
@@ -10160,11 +10163,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let rhsN = ast.F4.[so].Idx
                         let varTy = ast.F5.[so]
                         let locSsa = _sLoc.SlotInfo.[preLocCnt] &&& 268435455
-                        if varTy = (int PrimType.StrArr) && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLit) && ast.F2.[rhsN].Idx > 0 && boxArrCnt < 16 then
+                        if varTy = (int PrimType.StrArr) && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLit) && ast.F2.[rhsN].Idx > 0 then
                             boxArrSsas.[boxArrCnt] <- locSsa
                             boxArrCnts.[boxArrCnt] <- ast.F2.[rhsN].Idx
                             boxArrCnt <- boxArrCnt + 1
-                        if rhsN >= 0 && mlirRepTy sym ast.Ty.[rhsN].Idx = mlirRepTy sym varTy && isFreshOwnedHeapExpr rhsN ast sym phgNodes && deallocCnt < 240 then
+                        if rhsN >= 0 && mlirRepTy sym ast.Ty.[rhsN].Idx = mlirRepTy sym varTy && isFreshOwnedHeapExpr rhsN ast sym phgNodes then
                             deallocSsas.[deallocCnt] <- locSsa
                             deallocTys.[deallocCnt] <- varTy
                             deallocCnt <- deallocCnt + 1

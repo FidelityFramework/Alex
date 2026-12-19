@@ -176,7 +176,7 @@ module MlirByteWriterImpl =
         else
             let packed = if bucket < 12 then st.[(stSlotIdx StateSlot.C1I64)] else st.[(stSlotIdx StateSlot.C2I64)]
             let bitPos = (if bucket < 12 then bucket else bucket - 12) * 5
-            let off1 = (packed >>> bitPos) &&& 31
+            let off1 = if bitPos >= 0 && bitPos < 64 then (packed >>> bitPos) &&& 31 else 0
             if off1 > 0 then (base1 - 1) + (off1 - 1) else -1
 
     let emitConstI64 (out: int array) (st: int array) (indent: int) (v: int) : int =
@@ -776,7 +776,7 @@ module MlirByteWriterImpl =
             let cLen = _sCap.Len.[co]
             let cTy = _sCap.Ty.[co]
             let cFl = _sCap.Flags.[co]
-            let li = findLocal src sym st cOff cLen
+            let li = findCapturedLocal sym st cOff cLen
             let packS =
                 if li >= 0 then
                     let lo = li
@@ -816,7 +816,9 @@ module MlirByteWriterImpl =
                         emitStr out st ">\n"
                         emitPackToI64 sym out st indent ld cTy
                 else
-                    emitConstI64 out st indent 0
+                    st.[stSlotIdx StateSlot.ErrCnt] <- st.[stSlotIdx StateSlot.ErrCnt] + 1
+                    Console.ewriteln "Alex: missing resolved closure capture"
+                    -1
             emitStoreI64Slot out st indent env (1 + ci) packS
             ci <- ci + 1
         env

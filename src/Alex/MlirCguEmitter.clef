@@ -1331,7 +1331,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
                     let fStart = fileSpans.Start.[rawF].Pos
                     let fEnd = fileSpans.End.[rawF].Pos
                     let span = if fEnd > fStart then fEnd - fStart else 1
-                    let rawS = if off >= fStart && off < fEnd then ((off - fStart) * shCnt) / span else 0
+                    let rawS = if span > 0 && off >= fStart && off < fEnd then ((off - fStart) * shCnt) / span else 0
                     let sh = if rawS < 0 then 0 elif rawS >= shCnt then shCnt - 1 else rawS
                     let cand = fileBaseCgu.[rawF] + sh
                     if cand >= 0 && cand <= rtCgu then cand else rtCgu
