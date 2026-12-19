@@ -4889,20 +4889,44 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st " = arith.index_cast "
                     emitSsa out st capIdxT
                     emitStr out st " : index to i64\n"
-                    let z64T = emitConstI64 out st indent 0
+                    // Compare counts before scaling. A wrapped byte end cannot
+                    // establish that the request fits. Unsigned comparison
+                    // also excludes negative counts and cursor overflow.
+                    // @spec-rule: rule.arena.try-alloc-supplied@0223
+                    let remainingT = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st remainingT
+                    emitStr out st " = arith.subi "
+                    emitSsa out st cap64T
+                    emitStr out st ", "
+                    emitSsa out st alignedPos
+                    emitStr out st " : i64\n"
+                    let elementLimit =
+                        if strideB = 1 then remainingT
+                        else
+                            let shiftT = emitConstI64 out st indent (if strideB = 2 then 1 elif strideB = 4 then 2 else 3)
+                            let limitT = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st limitT
+                            emitStr out st " = arith.shrui "
+                            emitSsa out st remainingT
+                            emitStr out st ", "
+                            emitSsa out st shiftT
+                            emitStr out st " : i64\n"
+                            limitT
                     let nOkT = freshSsa st
                     emitIndent out st indent
                     emitSsa out st nOkT
-                    emitStr out st " = arith.cmpi sge, "
+                    emitStr out st " = arith.cmpi ule, "
                     emitSsa out st nI64
                     emitStr out st ", "
-                    emitSsa out st z64T
+                    emitSsa out st elementLimit
                     emitStr out st " : i64\n"
                     let fitOkT = freshSsa st
                     emitIndent out st indent
                     emitSsa out st fitOkT
-                    emitStr out st " = arith.cmpi sle, "
-                    emitSsa out st rawEnd
+                    emitStr out st " = arith.cmpi ule, "
+                    emitSsa out st alignedPos
                     emitStr out st ", "
                     emitSsa out st cap64T
                     emitStr out st " : i64\n"
@@ -7222,10 +7246,6 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 // Non-escaping nested named function (§8.2): zero runtime allocation, direct calls only!
                 emitZero sym out st indent (int PrimType.Unit)
             else
-                if nameTok >= 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Call) && ast.F4.[rhsN].Idx = (int CallKind.ArenaCreate) then
-                    let aSlot = arenaAlignSlot (hashSlice src (tokStart tok nameTok) (tokLen tok nameTok) 1)
-                    if (symSlot SymRegion.ArenaAlignMaskBase) + aSlot < sym.Raw.Length then
-                        ast.Aux.[rhsN] <- sym.Raw.[(symSlot SymRegion.ArenaAlignMaskBase) + aSlot]
                 let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
                 let rhsS1 = emitCoerce sym out st indent rhsS0 ast.Ty.[rhsN].Idx varTy
                 let rhsS =
