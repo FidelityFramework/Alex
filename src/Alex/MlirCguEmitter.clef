@@ -486,6 +486,88 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
     emitMlirType sym out st retTy
     emitStr out st "\n"
 
+/// The initial edge uses the function arguments. A back edge uses the complete
+/// tuple of next values, so swapping arguments never overwrites a live operand.
+/// @spec-rule: rule.application.is-match@0036, rule.rec.names-in-bodies@0037
+let emitTailEdge (initial: bool) (baseTop: int) (pCnt: int) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+    require (pCnt >= 0)
+    let loc = sym.Core.Loc
+    emitStr out st "    cf.br ^tail("
+    let mutable pos = 0
+    while pos < pCnt do
+        invariant (0 <= pos && pos <= pCnt)
+        decreases (pCnt - pos)
+        if pos > 0 then emitStr out st ", "
+        emitSsa out st (if initial then loc.SlotInfo.[pos] else stk.[baseTop + pos])
+        pos <- pos + 1
+    emitStr out st " : "
+    pos <- 0
+    while pos < pCnt do
+        invariant (0 <= pos && pos <= pCnt)
+        decreases (pCnt - pos)
+        if pos > 0 then emitStr out st ", "
+        emitMlirType sym out st loc.Ty.[pos]
+        pos <- pos + 1
+    emitStr out st ")\n"
+    if initial then
+        emitStr out st "  ^tail("
+        pos <- 0
+        while pos < pCnt do
+            invariant (0 <= pos && pos <= pCnt)
+            decreases (pCnt - pos)
+            if pos > 0 then emitStr out st ", "
+            let arg = freshSsa st
+            loc.SlotInfo.[pos] <- arg
+            emitSsa out st arg
+            emitStr out st ": "
+            emitMlirType sym out st loc.Ty.[pos]
+            pos <- pos + 1
+        emitStr out st "):\n"
+
+/// @spec-rule: rule.saturation.projection@0239, rule.match.other-arms-not-evaluated@0030, rule.rec.names-in-bodies@0037
+let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) (depth: int) : unit =
+    require (pCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if pCnt = 0 || depth >= ast.Kind.Length || phgGetDispatchPlan phgNodes (nid + 1) <> int DispatchPlanKind.SelfTail then
+        let raw = emitExpr nid 2 src tok ast ex stk sym strBuf st phgNodes out
+        let value = emitCoerce sym out st 2 raw ast.Ty.[nid].Idx retTy
+        emitStr out st "    func.return "
+        emitSsa out st value
+        emitStr out st " : "
+        emitMlirType sym out st retTy
+        emitStr out st "\n"
+    elif ast.Kind.[nid] = NodeKind.Block then
+        let last = ast.F1.[nid].Idx + ast.F2.[nid].Idx - 1
+        emitTailResult ex.[last] pCnt retTy src tok ast ex stk sym strBuf st phgNodes out (depth + 1)
+    elif ast.Kind.[nid] = NodeKind.If then
+        let cond = emitExpr ast.F1.[nid].Idx 2 src tok ast ex stk sym strBuf st phgNodes out
+        emitStr out st "    cf.cond_br "
+        emitSsa out st cond
+        emitStr out st ", ^then"
+        emitInt out st nid
+        emitStr out st ", ^else"
+        emitInt out st nid
+        emitStr out st "\n  ^then"
+        emitInt out st nid
+        emitStr out st ":\n"
+        emitTailResult ast.F2.[nid].Idx pCnt retTy src tok ast ex stk sym strBuf st phgNodes out (depth + 1)
+        emitStr out st "  ^else"
+        emitInt out st nid
+        emitStr out st ":\n"
+        emitTailResult ast.F3.[nid].Idx pCnt retTy src tok ast ex stk sym strBuf st phgNodes out (depth + 1)
+    else
+        let baseTop = st.[stSlotIdx StateSlot.StkTop]
+        let args = ast.F2.[nid].Idx
+        let mutable pos = 0
+        while pos < pCnt do
+            invariant (0 <= pos && pos <= pCnt)
+            decreases (pCnt - pos)
+            let arg = emitExpr ex.[args + pos] 2 src tok ast ex stk sym strBuf st phgNodes out
+            pushStk stk st arg
+            pos <- pos + 1
+        emitTailEdge false baseTop pCnt stk sym st out
+        st.[stSlotIdx StateSlot.StkTop] <- baseTop
+
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225
 let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
@@ -720,14 +802,11 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st " : "
             emitMlirType sym out st retTy
             emitStr out st "\n"
+        elif isLam = 0 && pCnt > 0 && pCnt = st.[stSlotIdx StateSlot.LocCnt] && phgGetDispatchPlan phgNodes (bodyN + 1) = int DispatchPlanKind.SelfTail then
+            emitTailEdge true 0 pCnt stk sym st out
+            emitTailResult bodyN pCnt retTy src tok ast ex stk sym strBuf st phgNodes out 0
         else
-            let bS0 = emitExpr bodyN 2 src tok ast ex stk sym strBuf st phgNodes out
-            let bS = emitCoerce sym out st 2 bS0 ast.Ty.[bodyN].Idx retTy
-            emitStr out st "    func.return "
-            emitSsa out st bS
-            emitStr out st " : "
-            emitMlirType sym out st retTy
-            emitStr out st "\n"
+            emitTailResult bodyN 0 retTy src tok ast ex stk sym strBuf st phgNodes out 0
     emitStr out st "  }\n"
     st.[(stSlotIdx StateSlot.C0I64)] <- 0
     st.[(stSlotIdx StateSlot.C1I64)] <- 0
