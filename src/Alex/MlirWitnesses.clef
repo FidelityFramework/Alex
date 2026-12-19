@@ -898,6 +898,7 @@ let emitVec4Store (out: int array) (st: int array) (indent: int) (vec: int) (mem
 /// @spec-rule: rule.mutable-variable.initial-value@0040, rule.assignment.demand@0040, rule.mutable-storage.read@0040, rule.while.is-conditional@0041, rule.for.range.demand@0041, rule.for.sequence@0090, rule.sequence-expression.deferred@0090, rule.sequence.iteration.elements@0090, rule.sequence.iteration.independent@0090, rule.sequence.iteration.on-demand@0090, rule.yield.delegation@0090
 /// @spec-rule: rule.arithmetic.demand@0044, rule.arithmetic.integer-exact@0044, rule.division.integer-value@0044, rule.remainder.integer-value@0044, rule.remainder.real-value@0086, rule.comparison.integer-value@0044, rule.equality.same-value@0048, rule.ordering.boolean@0048, rule.ordering.character@0048, rule.not.value@0080, rule.min.value@0082, rule.max.value@0082, rule.clamp.value@0082, rule.sqrt.value@0083, rule.sqrt.zero-included@0185, rule.bitwise.demand@0050, rule.bits.ctz.value@0140, rule.bits.popcount.value@0140, rule.bits.select.value@0140, rule.conversion.float-value@0049, rule.conversion.floor-value@0049, rule.conversion.ceiling-value@0049, rule.conversion.truncate-value@0049
 /// @spec-rule: rule.field-access.demand@0051, rule.copy-and-update.is-record-expression@0051, rule.mutable-field.initial-value@0055, rule.mutable-field.not-copied@0139, rule.field-assignment.demand@0055, rule.record-copy.makes-new-record@0056, rule.record-copy.evaluates-no-field@0056, rule.enumeration.from-integer@0057, rule.enumeration.to-integer@0072, rule.equality.enumeration@0057, rule.ordering.enumeration@0057, rule.enumeration.bitwise@0076, rule.cons.is-case-expression@0059, rule.cons.tail-evaluated@0065, rule.array-expression.makes@0060, rule.mutable-array.initial-values@0061, rule.mutable-array.not-copied@0061, rule.string.treated-as-array@0068, rule.string.slice-gives-string@0068, rule.array-comprehension.is-array-expression@0069, rule.array-comprehension.yield-is-array-expression@0091, rule.concatenation.value@0078
+/// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222, rule.array.operations.supplied@0216
 let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     require (indent >= 0)
     let _sConst = sym.Core.Const
@@ -2224,6 +2225,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let argStart = ast.F2.[o].Idx
             let argCnt = ast.F3.[o].Idx
             let ck = ast.F4.[o].Idx
+            let callback = arrayCallbackOperand ck
+            let callbackFi = if callback >= 0 && argCnt = 2 then phgArrayCallbackTarget ast sym ex.[argStart + callback] else -1
             let mutable calleeValS = -1
             if ck = (int CallKind.FnIndirect) then
                 calleeValS <- emitExpr calleeN indent src tok ast ex stk sym strBuf st phgNodes out
@@ -2304,7 +2307,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                     emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
                                     refSlotS <- svR
                     let mutable aS = -1
-                    if refSlotS >= 0 then
+                    if i = callback && callbackFi >= 0 then
+                        if ast.Kind.[argN] = NodeKind.Lambda then
+                            let lid = _sFn.Aux.[callbackFi]
+                            if lid >= 0 && lid < SYM_LAM_META_CAP && _sLamMeta.CapCnt.[lid] > 0 then
+                                aS <- emitClosureEnv callbackFi lid indent src sym st out
+                    elif refSlotS >= 0 then
                         aS <- refSlotS
                     else
                         // Alex#76: Passively witness post-call backing-buffer memref.dealloc for Baker-classified
@@ -2968,7 +2976,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " = arith.index_cast "
                 emitSsa out st iv
                 emitStr out st " : index to i64\n"
-                let valS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop + 1] fTy i64v (int PrimType.Int)
+                let valS = emitApplyFn1 src callbackFi sym out st (indent + 1) stk.[baseTop + 1] fTy i64v (int PrimType.Int)
                 let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
                 emitStoreArrElem sym out st (indent + 1) arrS ty iv valS retElemTy
                 emitIndent out st indent
@@ -3013,7 +3021,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st c1
                 emitStr out st " {\n"
                 let elemS = emitLoadArrElem sym out st (indent + 1) stk.[baseTop + 1] xsTy iv
-                let mappedS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop] fTy elemS inElemTy
+                let mappedS = emitApplyFn1 src callbackFi sym out st (indent + 1) stk.[baseTop] fTy elemS inElemTy
                 emitStoreArrElem sym out st (indent + 1) arrS ty iv mappedS outElemTy
                 emitIndent out st indent
                 emitStr out st "}\n"
@@ -3066,7 +3074,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitSsa out st c1
                 emitStr out st " {\n"
                 let elemS = emitLoadArrElem sym out st (indent + 1) stk.[baseTop + 1] xsTy iv
-                let keepS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop] pTy elemS elemTy
+                let keepS = emitApplyFn1 src callbackFi sym out st (indent + 1) stk.[baseTop] pTy elemS elemTy
                 emitIndent out st (indent + 1)
                 emitStr out st "scf.if "
                 emitSsa out st keepS
@@ -3125,6 +3133,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStoreArrElem sym out st (indent + 1) outArr ty iv2 cpV elemTy
                 emitIndent out st indent
                 emitStr out st "}\n"
+                emitMemrefDealloc sym out st indent tmpArr ty
                 res <- outArr
             | CallKind.ArrExists ->
                 let pNode = ex.[argStart]
@@ -3144,78 +3153,79 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 emitStr out st " : "
                 emitMlirType sym out st xsTy
                 emitStr out st "\n"
-                let cFalse = freshSsa st
+                let cFalse = emitConstBool out st indent false
+                let endIdx = freshSsa st
+                let found = freshSsa st
+                let pos = freshSsa st
+                let hit = freshSsa st
                 emitIndent out st indent
-                emitSsa out st cFalse
-                emitStr out st " = arith.constant false\n"
-                let cTrue = freshSsa st
-                emitIndent out st indent
-                emitSsa out st cTrue
-                emitStr out st " = arith.constant true\n"
-                let foundSlot = freshSsa st
-                emitIndent out st indent
-                emitSsa out st foundSlot
-                emitStr out st " = memref.alloca() : memref<i1>\n"
-                emitIndent out st indent
-                emitStr out st "memref.store "
-                emitSsa out st cFalse
+                emitSsa out st endIdx
                 emitStr out st ", "
-                emitSsa out st foundSlot
-                emitStr out st "[] : memref<i1>\n"
-                let iv = freshSsa st
-                emitIndent out st indent
-                emitStr out st "scf.for "
-                emitSsa out st iv
+                emitSsa out st found
+                emitStr out st " = scf.while ("
+                emitSsa out st pos
                 emitStr out st " = "
                 emitSsa out st c0
-                emitStr out st " to "
-                emitSsa out st lenIdx
-                emitStr out st " step "
-                emitSsa out st c1
-                emitStr out st " {\n"
-                let alreadyF = freshSsa st
-                emitIndent out st (indent + 1)
-                emitSsa out st alreadyF
-                emitStr out st " = memref.load "
-                emitSsa out st foundSlot
-                emitStr out st "[] : memref<i1>\n"
-                let notFound = freshSsa st
-                emitIndent out st (indent + 1)
-                emitSsa out st notFound
-                emitStr out st " = arith.xori "
-                emitSsa out st alreadyF
                 emitStr out st ", "
-                emitSsa out st cTrue
+                emitSsa out st hit
+                emitStr out st " = "
+                emitSsa out st cFalse
+                emitStr out st ") : (index, i1) -> (index, i1) {\n"
+                let inRange = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st inRange
+                emitStr out st " = arith.cmpi ult, "
+                emitSsa out st pos
+                emitStr out st ", "
+                emitSsa out st lenIdx
+                emitStr out st " : index\n"
+                let more = freshSsa st
+                emitIndent out st (indent + 1)
+                emitSsa out st more
+                emitStr out st " = arith.select "
+                emitSsa out st hit
+                emitStr out st ", "
+                emitSsa out st cFalse
+                emitStr out st ", "
+                emitSsa out st inRange
                 emitStr out st " : i1\n"
                 emitIndent out st (indent + 1)
-                emitStr out st "scf.if "
-                emitSsa out st notFound
-                emitStr out st " {\n"
-                let elemS = emitLoadArrElem sym out st (indent + 2) stk.[baseTop + 1] xsTy iv
-                let keepS = emitApplyFn1 sym out st (indent + 2) stk.[baseTop] pTy elemS elemTy
-                emitIndent out st (indent + 2)
-                emitStr out st "scf.if "
-                emitSsa out st keepS
-                emitStr out st " {\n"
-                emitIndent out st (indent + 3)
-                emitStr out st "memref.store "
-                emitSsa out st cTrue
+                emitStr out st "scf.condition("
+                emitSsa out st more
+                emitStr out st ") "
+                emitSsa out st pos
                 emitStr out st ", "
-                emitSsa out st foundSlot
-                emitStr out st "[] : memref<i1>\n"
-                emitIndent out st (indent + 2)
-                emitStr out st "}\n"
+                emitSsa out st hit
+                emitStr out st " : index, i1\n"
+                emitIndent out st indent
+                emitStr out st "} do {\n"
+                let iv = freshSsa st
+                let prior = freshSsa st
+                emitIndent out st indent
+                emitStr out st "^bb0("
+                emitSsa out st iv
+                emitStr out st ": index, "
+                emitSsa out st prior
+                emitStr out st ": i1):\n"
+                let elemS = emitLoadArrElem sym out st (indent + 1) stk.[baseTop + 1] xsTy iv
+                let keepS = emitApplyFn1 src callbackFi sym out st (indent + 1) stk.[baseTop] pTy elemS elemTy
+                let next = freshSsa st
                 emitIndent out st (indent + 1)
-                emitStr out st "}\n"
+                emitSsa out st next
+                emitStr out st " = arith.addi "
+                emitSsa out st iv
+                emitStr out st ", "
+                emitSsa out st c1
+                emitStr out st " : index\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "scf.yield "
+                emitSsa out st next
+                emitStr out st ", "
+                emitSsa out st keepS
+                emitStr out st " : index, i1\n"
                 emitIndent out st indent
                 emitStr out st "}\n"
-                let outB = freshSsa st
-                emitIndent out st indent
-                emitSsa out st outB
-                emitStr out st " = memref.load "
-                emitSsa out st foundSlot
-                emitStr out st "[] : memref<i1>\n"
-                res <- outB
+                res <- found
             | CallKind.ListExists ->
                 let fnNode = ex.[argStart]
                 let xsNode = ex.[argStart + 1]
@@ -3328,7 +3338,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "["
                     emitSsa out st c0
                     emitStr out st "] : memref<1xmemref<?xi64>>\n"
-                    let keepS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
+                    let keepS = emitApplyFn1 src (-1) sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
                     emitIndent out st (indent + 1)
                     emitStr out st "scf.if "
                     emitSsa out st keepS
@@ -3448,7 +3458,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitSsa out st c0
                     emitStr out st "] : memref<1xmemref<?xi64>>\n"
                     if ck = (int CallKind.ListFilter) then
-                        let keepS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
+                        let keepS = emitApplyFn1 src (-1) sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
                         emitIndent out st (indent + 1)
                         emitStr out st "scf.if "
                         emitSsa out st keepS
@@ -3477,7 +3487,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitIndent out st (indent + 1)
                         emitStr out st "}\n"
                     else
-                        let mappedV = emitApplyFn1 sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
+                        let mappedV = emitApplyFn1 src (-1) sym out st (indent + 1) stk.[baseTop] fnTy headV inElemTy
                         let oldRev = freshSsa st
                         emitIndent out st (indent + 1)
                         emitSsa out st oldRev
@@ -5022,7 +5032,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st " = arith.index_cast "
                         emitSsa out st iv
                         emitStr out st " : index to i64\n"
-                        let valS = emitApplyFn1 sym out st (ind1 + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
+                        let valS = emitApplyFn1 src (-1) sym out st (ind1 + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
                         let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
                         emitStoreContigElem sym out st (ind1 + 1) viewS viewTyAr iv valS retElemTy
                         emitIndent out st ind1
@@ -5125,7 +5135,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitStr out st " = arith.index_cast "
                         emitSsa out st iv
                         emitStr out st " : index to i64\n"
-                        let valS = emitApplyFn1 sym out st (indent + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
+                        let valS = emitApplyFn1 src (-1) sym out st (indent + 1) stk.[baseTop + 2] fTy i64v (int PrimType.Int)
                         let retElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
                         emitStoreContigElem sym out st (indent + 1) viewS viewTyAr iv valS retElemTy
                         emitIndent out st indent
@@ -7227,6 +7237,28 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             | _ ->
                 st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 res <- emitZero sym out st indent ty
+            // Immediate callbacks own the descriptor IDs created for their flat environment.
+            if callbackFi >= 0 && stk.[baseTop + callback] >= 0 then
+                let lid = _sFn.Aux.[callbackFi]
+                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                    let mutable ci = 0
+                    while ci < _sLamMeta.CapCnt.[lid] do
+                        let co = _sLamMeta.CapStart.[lid] + ci
+                        let capTy = if (_sCap.Flags.[co] &&& 1) <> 0 then int PrimType.IntArr else mlirRepTy sym _sCap.Ty.[co]
+                        if isMemRefTy sym capTy then
+                            let id = emitLoadI64Slot out st indent stk.[baseTop + callback] (ci + 1)
+                            let bits = containerStorageBits sym capTy
+                            emitIndent out st indent
+                            emitStr out st "func.call @__phg_free_box_"
+                            if isAnyViewTy capTy then
+                                emitStr out st (if bits = 8 then "oview" elif bits = 16 then "v16" elif bits = 32 then "v32" else "view")
+                            elif isAnyArrTyPhg capTy || capTy = int PrimType.Str then
+                                emitStr out st (if bits = 8 then "ref" elif bits = 16 then "i16ref" elif bits = 32 then "i32ref" else "i64ref")
+                            else emitStr out st "i64ref"
+                            emitStr out st "("
+                            emitSsa out st id
+                            emitStr out st ") : (i64) -> ()\n"
+                        ci <- ci + 1
             let mutable dj = argDeallocCnt - 1
             while dj >= 0 do
                 emitMemrefDealloc sym out st indent argDeallocSsa.[dj] argDeallocTy.[dj]
@@ -10193,16 +10225,30 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 else
                     let preLocCnt = st.[(stSlotIdx StateSlot.LocCnt)]
                     lastS <- emitExpr stmtN indent src tok ast ex stk sym strBuf st phgNodes out
-                    if sk = (int NodeKind.Let) && ast.F2.[so].Idx = 0 && ast.F1.[so].Idx >= 0 && st.[(stSlotIdx StateSlot.LocCnt)] = preLocCnt + 1 && isPhgEscLocal stmtN sym phgNodes then
+                    if sk = (int NodeKind.Let) && ast.F1.[so].Idx >= 0 && st.[(stSlotIdx StateSlot.LocCnt)] = preLocCnt + 1 && isPhgEscLocal stmtN sym phgNodes then
                         let rhsN = ast.F4.[so].Idx
                         let varTy = ast.F5.[so]
                         let locSsa = _sLoc.SlotInfo.[preLocCnt] &&& 268435455
-                        if varTy = (int PrimType.StrArr) && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLit) && ast.F2.[rhsN].Idx > 0 then
+                        let immutable = ast.F2.[so].Idx = 0
+                        if immutable && varTy = (int PrimType.StrArr) && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.ArrLit) && ast.F2.[rhsN].Idx > 0 then
                             boxArrSsas.[boxArrCnt] <- locSsa
                             boxArrCnts.[boxArrCnt] <- ast.F2.[rhsN].Idx
                             boxArrCnt <- boxArrCnt + 1
-                        if rhsN >= 0 && mlirRepTy sym ast.Ty.[rhsN].Idx = mlirRepTy sym varTy && isFreshOwnedHeapExpr rhsN ast sym phgNodes then
-                            deallocSsas.[deallocCnt] <- locSsa
+                        if (immutable || (isAnyArrTyPhg varTy && (ast.Aux.[so] &&& 1) = 0)) && rhsN >= 0 && mlirRepTy sym ast.Ty.[rhsN].Idx = mlirRepTy sym varTy && isFreshOwnedHeapExpr rhsN ast sym phgNodes then
+                            let mutable owner = locSsa
+                            if not immutable then
+                                let idx = emitConstIdx out st indent 0
+                                owner <- freshSsa st
+                                emitIndent out st indent
+                                emitSsa out st owner
+                                emitStr out st " = memref.load "
+                                emitSsa out st locSsa
+                                emitStr out st "["
+                                emitSsa out st idx
+                                emitStr out st "] : memref<1x"
+                                emitMlirType sym out st varTy
+                                emitStr out st ">\n"
+                            deallocSsas.[deallocCnt] <- owner
                             deallocTys.[deallocCnt] <- varTy
                             deallocCnt <- deallocCnt + 1
                     i <- i + 1

@@ -60,7 +60,7 @@ signature
     val emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int
     val emitToIndex (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (srcTy: int) : int
     val emitWriteStream (out: int array) (st: int array) (indent: int) (strSsa: int) (addNl: bool) (isErr: bool) : int
-    val emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int
+    val emitApplyFn1 (src: int array) (target: int) (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int
         require (indent >= 0)
 end
 module MlirByteWriterImpl =
@@ -1081,7 +1081,8 @@ module MlirByteWriterImpl =
         else
             rc
 
-    let emitApplyFn1 (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int =
+    /// @spec-rule: rule.application.is-match@0036, rule.closure.flat-and-non-null@0217
+    let emitApplyFn1 (src: int array) (target: int) (sym: SymStore) (out: int array) (st: int array) (indent: int) (fnS: int) (fnTy: int) (argS: int) (argTy: int) : int =
         require (indent >= 0)
         let _sFnSig = sym.Core.FnSig
         if fnTy < (int TypeRange.FnBase) || fnTy >= (int TypeRange.TvarBase) then emitZero sym out st indent (int PrimType.Int)
@@ -1094,13 +1095,18 @@ module MlirByteWriterImpl =
             let r = freshSsa st
             emitIndent out st indent
             emitSsa out st r
-            emitStr out st " = func.call @__clef_apply_"
-            emitInt out st sigId
+            emitStr out st " = func.call "
+            if target >= 0 then emitFnSymName target src sym out st
+            else
+                emitStr out st "@__clef_apply_"
+                emitInt out st sigId
             emitStr out st "("
-            emitSsa out st fnS
-            emitStr out st ", "
+            if target < 0 || fnS >= 0 then
+                emitSsa out st fnS
+                emitStr out st ", "
             emitSsa out st cArg
-            emitStr out st ") : (memref<?xi64>, "
+            emitStr out st ") : ("
+            if target < 0 || fnS >= 0 then emitStr out st "memref<?xi64>, "
             emitMlirType sym out st p0Ty
             emitStr out st ") -> "
             emitMlirType sym out st retTy
