@@ -1082,13 +1082,13 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         else
             emitStr out st "    func.return %rc : i32\n"
         emitStr out st "  }\n"
-    elif entryFi = -2 then
+    elif entryFi = -2 || entryFi = ENTRY_IMPLICIT_NATIVE then
         st.[(stSlotIdx StateSlot.Ssa)] <- 0
         let scriptFns : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
         let mutable scriptCnt = collectEagerGlobalsSorted sym st scriptFns
         let skipScriptBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.Eager)
         let mutable afi = 0
-        while afi < fnCnt && scriptCnt < scriptFns.Length do
+        while entryFi = -2 && afi < fnCnt && scriptCnt < scriptFns.Length do
             let afl = _sFn.Flags.[afi]
             if _sFn.ParamCnt.[afi] = 0 && (afl &&& skipScriptBits) = 0 && _sFn.NameLen.[afi] = 1 && bytesEqLit src _sFn.NameOff.[afi] 1 "_" then
                 scriptFns.[scriptCnt] <- afi
