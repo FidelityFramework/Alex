@@ -569,6 +569,7 @@ let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok
         st.[stSlotIdx StateSlot.StkTop] <- baseTop
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225
+/// @spec-rule: rule.saturation.projection@0239, rule.placement.general-four-point-lattice@0225, rule.startup.lazy-by-default@0206
 let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
@@ -720,6 +721,15 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st " = memref.get_global @__clef_memo_val_"
             emitInt out st fi2
             emitStr out st " : memref<1xi64>\n"
+            let staticCell = bodyN >= 0 && bodyN + 1 < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[bodyN + 1] = PlacementKind.Static && ast.Kind.[bodyN] = NodeKind.Record
+            let mutable cell = -1
+            if staticCell then
+                cell <- freshSsa st
+                emitIndent out st 2
+                emitSsa out st cell
+                emitStr out st " = memref.cast "
+                emitSsa out st gVal
+                emitStr out st " : memref<1xi64> to memref<?xi64>\n"
             let c0Idx = emitConstIdx out st 2 0
             let stByte = freshSsa st
             emitIndent out st 2
@@ -749,15 +759,18 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st " -> ("
             emitMlirType sym out st retTy
             emitStr out st ") {\n"
-            let rawCached = freshSsa st
-            emitIndent out st 3
-            emitSsa out st rawCached
-            emitStr out st " = memref.load "
-            emitSsa out st gVal
-            emitStr out st "["
-            emitSsa out st c0Idx
-            emitStr out st "] : memref<1xi64>\n"
-            let unpacked = emitUnpackFromI64 sym out st 3 rawCached retTy
+            let unpacked =
+                if staticCell then cell
+                else
+                    let rawCached = freshSsa st
+                    emitIndent out st 3
+                    emitSsa out st rawCached
+                    emitStr out st " = memref.load "
+                    emitSsa out st gVal
+                    emitStr out st "["
+                    emitSsa out st c0Idx
+                    emitStr out st "] : memref<1xi64>\n"
+                    emitUnpackFromI64 sym out st 3 rawCached retTy
             emitIndent out st 3
             emitStr out st "scf.yield "
             emitSsa out st unpacked
@@ -766,9 +779,11 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st "\n"
             emitIndent out st 2
             emitStr out st "} else {\n"
-            let bS0 = emitExpr bodyN 3 src tok ast ex stk sym strBuf st phgNodes out
-            let bS = emitCoerce sym out st 3 bS0 ast.Ty.[bodyN].Idx retTy
-            let packed = emitPackToI64 sym out st 3 bS retTy
+            let initN = if staticCell then ex.[ast.F2.[bodyN].Idx + 1] else bodyN
+            let initTy = if staticCell then ast.Ty.[initN].Idx else retTy
+            let bS0 = emitExpr initN 3 src tok ast ex stk sym strBuf st phgNodes out
+            let bS = emitCoerce sym out st 3 bS0 ast.Ty.[initN].Idx initTy
+            let packed = emitPackToI64 sym out st 3 bS initTy
             emitIndent out st 3
             emitStr out st "memref.store "
             emitSsa out st packed
@@ -791,7 +806,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st "] : memref<1xi8>\n"
             emitIndent out st 3
             emitStr out st "scf.yield "
-            emitSsa out st bS
+            emitSsa out st (if staticCell then cell else bS)
             emitStr out st " : "
             emitMlirType sym out st retTy
             emitStr out st "\n"
