@@ -2053,7 +2053,9 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         elif op = (int TokenKind.Slash) then emitStr out st " = arith.divf "
                         elif op = (int TokenKind.Mod) then emitStr out st " = arith.remf "
                         elif op = (int TokenKind.Eq) then emitStr out st " = arith.cmpf oeq, "
-                        elif op = (int TokenKind.Neq) then emitStr out st " = arith.cmpf one, "
+                        elif op = (int TokenKind.Neq) then
+                            // Equality and inequality are complements even for unordered operands (§7.14.10/1).
+                            emitStr out st " = arith.cmpf une, "
                         elif op = (int TokenKind.Lt) then emitStr out st " = arith.cmpf olt, "
                         elif op = (int TokenKind.Le) then emitStr out st " = arith.cmpf ole, "
                         elif op = (int TokenKind.Gt) then emitStr out st " = arith.cmpf ogt, "
