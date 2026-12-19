@@ -8104,7 +8104,8 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             // PHG-inferred byte-scan SIMD prelude (`DP_LOOP_SIMD4` with non-zero `planIdx1` -> 32/16-wide vector scan + scalar tail)
             let wDp = phgGetDispatchPlan phgNodes (nid + 1)
             let wPlanSlot = phgGetPlanSlot phgNodes (nid + 1)
-            if wDp = (int DispatchPlanKind.LoopSimd4) && wPlanSlot >= 0 && wPlanSlot < SYM_MATCH_PLAN_CAP then
+            // The deepest scan block adds four levels of two spaces each.
+            if wDp = (int DispatchPlanKind.LoopSimd4) && wPlanSlot >= 0 && wPlanSlot < SYM_MATCH_PLAN_CAP && indent <= 9223372036854775807 / 2 - 4 then
                 let po = wPlanSlot
                 let bufN = _sMatchPlan.MinTag.[po]
                 let ltN = _sMatchPlan.Mask.[po]
@@ -8128,6 +8129,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 let endS = emitCoerce sym out st indent endS0 ast.Ty.[endN].Idx (int PrimType.Int)
                                 emitByteScanSimdPrelude pSlot pIsBox bufS endS ltN condN indent src tok ast sym st out
             let wrapAlloca = exprHasStackDu wBodyN ast ex sym phgNodes 0
+            let wrapCond = exprHasStackDu ast.F1.[o].Idx ast ex sym phgNodes 0
             let pLocs : int array = Array.zeroCreate ML_PROMO_MAX
             let pCnt = mlCollectLoopPromo ast.F1.[o].Idx wBodyN src tok ast ex sym st phgNodes pLocs
             if pCnt > 0 then
@@ -8186,7 +8188,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     decreases (pCnt - pj)
                     _sLoc.SlotInfo.[pLocs.[pj]] <- befSsas.[pj] ||| LOC_SLOT_MUT_BIT ||| LOC_SLOT_SSA_MUT
                     pj <- pj + 1
-                let cS = emitExpr ast.F1.[o].Idx (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                let cS =
+                    if wrapCond then
+                        let scope = mlBeginConditionScope (indent + 1) st out
+                        let value = emitExpr ast.F1.[o].Idx (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                        mlEndConditionScope scope value (indent + 1) st out
+                    else emitExpr ast.F1.[o].Idx (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                 emitIndent out st (indent + 1)
                 emitStr out st "scf.condition("
                 emitSsa out st cS
@@ -8297,7 +8304,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             else
                 emitIndent out st indent
                 emitStr out st "scf.while : () -> () {\n"
-                let cS = emitExpr ast.F1.[o].Idx (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
+                let cS =
+                    if wrapCond then
+                        let scope = mlBeginConditionScope (indent + 1) st out
+                        let value = emitExpr ast.F1.[o].Idx (indent + 2) src tok ast ex stk sym strBuf st phgNodes out
+                        mlEndConditionScope scope value (indent + 1) st out
+                    else emitExpr ast.F1.[o].Idx (indent + 1) src tok ast ex stk sym strBuf st phgNodes out
                 emitIndent out st (indent + 1)
                 emitStr out st "scf.condition("
                 emitSsa out st cS

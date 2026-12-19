@@ -1610,12 +1610,16 @@ let emitScanStoreI64Slot (out: int array) (st: int array) (indent: int) (slot: i
         emitSsa out st slot
         emitStr out st "[] : memref<i64>\n"
 
+/// @spec-rule: rule.saturation.projection@0239, rule.while.is-conditional@0041
 let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : int =
-    let _sConst = sym.Core.Const
+    require (indent >= 0)
     let _sLoc = sym.Core.Loc
-    let o = nid
+    let lit = phgScanModuleLiteral ast sym nid
+    let o = if lit >= 0 then lit else nid
     if (int ast.Kind.[o]) = (int NodeKind.Int) then
         emitConstI64 out st indent (parseIntVal src tok ast.F1.[o].Idx)
+    elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit then
+        emitConstI64 out st indent ast.Aux.[o]
     else
         let ti = ast.F1.[o].Idx
         let ns = tokStart tok ti
@@ -1630,18 +1634,13 @@ let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) 
             let isSsaMut = (slotInfo >>> 31) &&& 1
             if isMut = 0 || isSsaMut <> 0 then ssa
             else emitScanLoadI64Slot out st indent ssa isBoxCell
-        elif toVarKind ast.F4.[o].Idx = VarKind.ConstLit then
-            emitConstI64 out st indent ast.Aux.[o]
-        else
-            let ci = findConst src sym st ns nl
-            if ci >= 0 then emitConstI64 out st indent _sConst.Val.[ci]
-            else emitConstI64 out st indent (-1)
+        else emitConstI64 out st indent (-1)
 
 /// Emit runtime `0 <= v && v <= 255` guards for every variable RHS in an auto-vectorized octet scan predicate.
 let rec emitScanVarGuards (nid: int) (ltN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (c0: int) (c255: int) (curOk: int) (depth: int) : int =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid = ltN || nid < 0 || depth >= 16 then curOk
+    require (indent >= 0 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid = ltN || nid < 0 || depth >= ast.Kind.Length then curOk
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1714,9 +1713,9 @@ let scanCmpPredStr (op: int) (flipped: bool) : string =
 
 /// Emit vectorized `vector<Nxi1>` continue-predicate mask for an auto-inferred byte-scan loop.
 let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneStr: string) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (depth: int) : int =
-    require (0 <= depth && depth <= 16)
-    decreases (16 - depth)
-    if nid = ltN || nid < 0 || depth >= 16 then allOnes
+    require (indent >= 0 && 0 <= depth && depth <= ast.Kind.Length)
+    decreases (ast.Kind.Length - depth)
+    if nid = ltN || nid < 0 || depth >= ast.Kind.Length then allOnes
     else
         let o = nid
         let k = (int ast.Kind.[o])
@@ -1814,6 +1813,7 @@ let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneSt
 
 /// Emit 32-wide + 16-wide packed-byte SIMD prelude for an auto-classified `DP_LOOP_SIMD4` byte-scan `while` loop.
 let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int) (ltN: int) (condN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : unit =
+    require (indent >= 0 && indent <= 9223372036854775807 / 2 - 4)
     let c0 = emitConstI64 out st indent 0
     let c255 = emitConstI64 out st indent 255
     let c0Idx = emitConstIdx out st indent 0
