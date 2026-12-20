@@ -501,7 +501,7 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
                 exprHasStackDu ast.F2.[o].Idx ast ex sym phgNodes (depth + 1) ||
                 exprHasStackDu ast.F3.[o].Idx ast ex sym phgNodes (depth + 1)
             | NodeKind.Check ->
-                if ast.Aux.[o] <> 0 then
+                if phgElidesCheck ast o then
                     exprHasStackDu ast.F3.[o].Idx ast ex sym phgNodes (depth + 1)
                 else
                     let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx

@@ -143,7 +143,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
             if ast.F3.[o].Idx >= 0 then scanFnConsts ast.F3.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
             else counts.[(ccCacheSlot ConstCacheSlot.I32Zero)] <- counts.[(ccCacheSlot ConstCacheSlot.I32Zero)] + w
         | NodeKind.Check ->
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 scanFnConsts ast.F3.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
             else
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
@@ -355,7 +355,7 @@ let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (src: int 
             emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
         | NodeKind.Check ->
             let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
-            if ast.Aux.[o] = 0 then
+            if not (phgElidesCheck ast o) then
                 emitConstFlashArrGlobalsMode effPred skipNestedLam src tok ast ex sym st out (depth + 1)
                 emitConstFlashArrGlobalsMode ast.F4.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
             emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
@@ -1553,7 +1553,7 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             mlMarkCguRefs ast.F2.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Check ->
-            if ast.Aux.[o] = 0 then
+            if not (phgElidesCheck ast o) then
                 let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
                 mlMarkCguRefs effPred src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 mlMarkCguRefs ast.F4.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)

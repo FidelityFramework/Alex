@@ -10130,7 +10130,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
         | NodeKind.Check ->
             let thenN = ast.F3.[o].Idx
             let elseN = ast.F4.[o].Idx
-            if ast.Aux.[o] <> 0 then
+            if phgElidesCheck ast o then
                 // RFC 0006: Statically proved `check P then A else B` -> 100% elided (zero scf.if ops, emit `thenN` only!)
                 let tS0 = emitExpr thenN indent src tok ast ex stk sym strBuf st phgNodes out
                 emitCoerce sym out st indent tS0 ast.Ty.[thenN].Idx ty
