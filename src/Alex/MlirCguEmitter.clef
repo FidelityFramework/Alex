@@ -12,6 +12,7 @@ open Alex.MlirPatterns
 open Alex.MlirWitnesses
 open Alex.MlirRuntimeHelpers
 
+/// @spec-rule: rule.index.required@0062
 let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (counts: int array) (depth: int) : unit =
     let _sRec = sym.Core.Rec
     if nid < 0 || nid >= st.[(stSlotIdx StateSlot.AstCnt)] || depth > 32 then ()
@@ -24,7 +25,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
         | NodeKind.Int ->
             if ty = (int PrimType.Int) then
                 let b = ccI64Bucket (parseIntVal src tok ast.F1.[o].Idx)
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
         | NodeKind.Bool ->
             let idx = if ast.F1.[o].Idx <> 0 then (ccCacheSlot ConstCacheSlot.BoolTrue) else (ccCacheSlot ConstCacheSlot.BoolFalse)
             counts.[idx] <- counts.[idx] + w
@@ -33,13 +34,13 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
         | NodeKind.Var ->
             if toVarKind ast.F4.[o].Idx = VarKind.ConstLit && ty = (int PrimType.Int) && isConstIntExpr nid src tok ast sym st then
                 let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
         | NodeKind.Unary ->
             let op = ast.F1.[o].Idx
             let subN = ast.F2.[o].Idx
             if (op = (int TokenKind.Minus) || op = (int TokenKind.Bnot)) && isConstIntExpr nid src tok ast sym st then
                 let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
             else
                 match toTokenKind (op) with
                 | TokenKind.Not ->
@@ -65,16 +66,16 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
                 counts.[(ccCacheSlot ConstCacheSlot.BoolTrue)] <- counts.[(ccCacheSlot ConstCacheSlot.BoolTrue)] + w
             if ty = (int PrimType.Int) && isConstIntExpr nid src tok ast sym st then
                 let b = ccI64Bucket (evalConstIntExpr nid src tok ast sym st)
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
             elif op = (int TokenKind.Star) && ty = (int PrimType.Int) && isConstIntExpr rN src tok ast sym st && pow2Shift (evalConstIntExpr rN src tok ast sym st) > 0 then
                 let sh = pow2Shift (evalConstIntExpr rN src tok ast sym st)
                 let b = ccI64Bucket sh
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
                 scanFnConsts lN inLoop src tok ast ex sym st counts (depth + 1)
             elif op = (int TokenKind.Star) && ty = (int PrimType.Int) && isConstIntExpr lN src tok ast sym st && pow2Shift (evalConstIntExpr lN src tok ast sym st) > 0 then
                 let sh = pow2Shift (evalConstIntExpr lN src tok ast sym st)
                 let b = ccI64Bucket sh
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
                 scanFnConsts rN inLoop src tok ast ex sym st counts (depth + 1)
             else
                 scanFnConsts lN inLoop src tok ast ex sym st counts (depth + 1)
@@ -110,7 +111,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
             let fk = toFieldKind ast.F4.[o].Idx
             if fk = FieldKind.EnumMember then
                 let b = ccI64Bucket ast.F5.[o]
-                if b >= 0 then counts.[b] <- counts.[b] + w
+                if b >= 0 && b < counts.Length then counts.[b] <- counts.[b] + w
             elif fk <> FieldKind.ModFnRef && fk <> FieldKind.ModZeroArgFn then
                 let fIdx = ast.F5.[o]
                 if fIdx >= 0 && fIdx <= 7 then counts.[(ccCacheSlot ConstCacheSlot.IdxBase) + fIdx] <- counts.[(ccCacheSlot ConstCacheSlot.IdxBase) + fIdx] + w
