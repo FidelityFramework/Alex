@@ -1,17 +1,17 @@
 # Alex
 
-Passive portable-MLIR witnessing middle end for the Clef compiler. Alex observes a single published `Fidelity.PHG` revision and emits target-independent portable MLIR with zero compiler references and zero LLVM dialect lowering.
+Alex translates a published `Fidelity.PHG` revision into portable MLIR for the Clef compiler. Its [Clef project](src/Alex/Alex.fidproj) consumes the facts settled by the compiler service. Composer handles target-specific lowering.
 
 ## Specification & Proofs
 
-- **Normative Specification:** [`../clef-lang-spec/spec/backend-lowering-architecture.md`](../clef-lang-spec/spec/backend-lowering-architecture.md)
-- **Mechanized Proofs:** `ClefSpec.Phg.PhgInvariants`, `ClefSpec.EndToEnd.WorkspaceBridge` ([`../clef-lang-spec/theories/`](../clef-lang-spec/theories/))
+- **Normative Specification:** [backend-lowering-architecture.md](https://forge.brdpt.dev/FidelityFramework/clef-lang-spec/src/branch/main/spec/backend-lowering-architecture.md)
+- **Mechanized Proofs:** `ClefSpec.Phg.PhgInvariants`, `ClefSpec.EndToEnd.WorkspaceBridge`
 - **Agent Rules:** [`AGENTS.md`](AGENTS.md)
 
-## Build & Verify
+## Check the project
 
-```powershell
+```sh
 clef compile src/Alex/Alex.fidproj --check-only
-& ..\clef-lang-spec\build.ps1 runners run --name alex-boundary-gate
-& ..\clef-lang-spec\build.ps1 runners run --name composer-selfhost-fixedpoint
 ```
+
+The project check is separate from the Alex boundary and Composer fixed-point gates. See [AGENTS.md](AGENTS.md) for the required gates. Running them requires a compatible specification checkout with the referenced verification runners.
