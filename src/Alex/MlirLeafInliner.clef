@@ -37,7 +37,10 @@ let rec evalConstIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSo
     | NodeKind.Unary ->
         let op = ast.F1.[o].Idx
         let sv = evalConstIntExpr ast.F2.[o].Idx src tok ast sym st
-        if op = (int TokenKind.Minus) then 0 - sv else ~~~sv
+        let sub = ast.F2.[o].Idx
+        if op <> int TokenKind.Minus then ~~~sv
+        elif sub >= 0 && sub < ast.Kind.Length && ast.Kind.[sub] = NodeKind.Int then phgNegatedLiteral sv
+        else 0 - sv
     | _ ->
         let op = ast.F1.[o].Idx
         let lv = evalConstIntExpr ast.F2.[o].Idx src tok ast sym st
@@ -382,7 +385,7 @@ let extractSingleArmTag (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
         match toNodeKind ((int ast.Kind.[po])) with
         | NodeKind.PatInt ->
             let rv = parseIntVal src tok ast.F1.[po].Idx
-            if ast.F2.[po].Idx <> 0 then -rv else rv
+            if ast.F2.[po].Idx <> 0 then phgNegatedLiteral rv else rv
         | NodeKind.PatBool ->
             if ast.F1.[po].Idx <> 0 then 1 else 0
         | NodeKind.PatVar ->

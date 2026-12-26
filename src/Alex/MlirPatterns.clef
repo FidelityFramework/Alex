@@ -571,7 +571,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitConstBool out st indent true
     | NodeKind.PatInt ->
         let rawV = parseIntVal src tok ast.F1.[o].Idx
-        let v = if ast.F2.[o].Idx <> 0 then -rawV else rawV
+        let v = if ast.F2.[o].Idx <> 0 then phgNegatedLiteral rawV else rawV
         let c =
             if scrutTy = (int PrimType.Int) then emitConstI64 out st indent v
             else
