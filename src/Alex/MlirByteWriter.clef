@@ -91,10 +91,7 @@ module MlirByteWriterImpl =
         else "i64"
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
-        let rty = mlirRepTy sym ty
-        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isSingleScalarWordStructTy sym rty || isUnboxedValueStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty || isUnboxedOptTy sym rty then false
-        elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
-        else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
+        phgIsI64MemRefTy sym ty
 
     let isMemRefTy (sym: SymStore) (ty: int) : bool =
         let rty = mlirRepTy sym ty
@@ -643,14 +640,10 @@ module MlirByteWriterImpl =
             ssa
 
     let isBoxedElemRepTy (sym: SymStore) (et: int) : bool =
-        let rty = mlirRepTy sym et
-        isAnyViewTy rty || rty = (int PrimType.Str) || isAnyArrTyPhg rty || isI64MemRefTy sym rty || unboxedVecWidth sym rty > 0
+        phgIsBoxedElemRepTy sym et
 
     let isBoxedContainerElem (sym: SymStore) (arrTy: int) : bool =
-        if arrTy = (int PrimType.StrArr) then true
-        elif (isGenericArrTy arrTy || isAnyViewTy arrTy) && containerStorageBits sym arrTy = 64 then
-            isBoxedElemRepTy sym (contiguousElemTy sym arrTy)
-        else false
+        phgIsBoxedContainerElem sym arrTy
 
     /// Clone a boxed `i64` container slot handle into a fresh box slot (preserving `<= 0` zero-sentinel slots).
     /// Prevents use-after-free / double-free when shallow-copying `string array` or boxed-ref arrays whose source

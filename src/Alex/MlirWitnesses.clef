@@ -1380,23 +1380,25 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let rfStart = _sRec.FldStart.[ro]
             let totFields = _sRec.FldCnt.[ro]
             if isBoundedSingleIntStructRec sym recId then
+                let baseS = if baseN >= 0 then emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out else -1
                 if fCnt > 0 then
                     let vExpr0 = ex.[fStart + 1]
                     let vS0 = emitExpr vExpr0 indent src tok ast ex stk sym strBuf st phgNodes out
                     emitCoerce sym out st indent vS0 (astEffTy ast (vExpr0)) (int PrimType.Int)
-                elif baseN >= 0 then
-                    emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
+                elif baseS >= 0 then
+                    baseS
                 else
                     emitConstI64 out st indent 0
             elif isSingleScalarWordStructRec sym recId then
+                let baseS = if baseN >= 0 then emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out else -1
                 if fCnt > 0 then
                     let vExpr0 = ex.[fStart + 1]
                     let fTy0 = (symEffRecFldTy sym rfStart)
                     let vS0 = emitExpr vExpr0 indent src tok ast ex stk sym strBuf st phgNodes out
                     let vC0 = emitCoerce sym out st indent vS0 (astEffTy ast (vExpr0)) fTy0
                     emitPackToI64 sym out st indent vC0 fTy0
-                elif baseN >= 0 then
-                    emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
+                elif baseS >= 0 then
+                    baseS
                 else
                     emitConstI64 out st indent 0
             elif isUnboxedValueStructRec sym recId then
