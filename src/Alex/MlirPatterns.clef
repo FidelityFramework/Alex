@@ -783,7 +783,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
     | NodeKind.PatOr ->
         let dp = phgGetDispatchPlan phgNodes (pid + 1)
         let pSlot = phgGetPlanSlot phgNodes (pid + 1)
-        if dp = (int DispatchPlanKind.BitmaskO1) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+        if dp = (int DispatchPlanKind.BitmaskO1) && pSlot >= 0 && pSlot < sym.Work.MatchPlan.Kind.Length then
             // T4-safe O(1) 0-branch 0-select bitmask pattern test (proved shift-safe via `arith.andi %off, 63`)
             let po = pSlot
             let minT = _sMatchPlan.MinTag.[po]
@@ -857,7 +857,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             emitSsa out st nz
             emitStr out st " : i1\n"
             ok
-        elif dp = (int DispatchPlanKind.Simd4Eq) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP then
+        elif dp = (int DispatchPlanKind.Simd4Eq) && pSlot >= 0 && pSlot < sym.Work.MatchPlan.Kind.Length then
             // 4-wide SIMD parallel vector<4xi64> compare (0 scf.if, 0 arith.select, idempotent lane padding!)
             let po = pSlot
             let lutOff = _sMatchPlan.Mask.[po]

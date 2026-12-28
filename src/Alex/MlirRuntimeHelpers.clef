@@ -677,7 +677,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             // Inbound borrowed foreign view (`spec/ffi-boundary.md` §2.4(4)): NULL / MAP_FAILED -> None (or empty view); valid -> zero-copy memref view
             let retRepF = mlirRepTy sym retTy
             let isOptR = retRepF >= (int TypeRange.OptBase) && retRepF < (int TypeRange.ResBase)
-            let innerR = if isOptR then sym.Raw.[(symSlot SymRegion.OptBase) + (retRepF - (int TypeRange.OptBase))] else retRepF
+            let innerR = if isOptR then sym.Aux.Opt.[retRepF - (int TypeRange.OptBase)] else retRepF
             let innerRep = mlirRepTy sym innerR
             let isNt = retAbi = (int AbiRetKind.NullTerminated)
             let isMmap = retAbi = (int AbiRetKind.MmapLenParam)
@@ -1107,10 +1107,9 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         let _sFnSig = sym.Core.FnSig
         let fpCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
         let mutable fpId = 0
-        while fpId < fpCnt && fpId < SYM_FNPTR_CAP do
-            let usedWord = sym.Raw.[(symSlot SymRegion.FnPtrUsedBase) + (fpId >>> 5)]
-            let sigTy = sym.Raw.[(symSlot SymRegion.FnPtrBase) + fpId]
-            if (usedWord &&& (1 <<< (fpId &&& 31))) <> 0 && sigTy >= (int TypeRange.FnBase) && sigTy < (int TypeRange.TvarBase) then
+        while fpId < fpCnt && fpId < sym.Aux.FnPtr.Length do
+            let sigTy = sym.Aux.FnPtr.[fpId]
+            if symFnPtrIsUsed sym fpId && sigTy >= (int TypeRange.FnBase) && sigTy < (int TypeRange.TvarBase) then
                 let so = sigTy - (int TypeRange.FnBase)
                 let pCnt = _sFnSig.ParamCnt.[so]
                 let retTy = _sFnSig.RetTy.[so]
@@ -3070,7 +3069,7 @@ let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
     let flags = (symEffFnFlags sym (fo))
     if (flags &&& (int FnFlag.Lambda)) <> 0 then
         let lamId = _sFn.Aux.[fo]
-        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+        if lamId >= 0 && lamId < sym.Ext.LamMeta.CapCnt.Length then
             let mo = lamId
             (_sLamMeta.Flags.[mo] &&& (int LamFlag.Direct)) = 0 && _sLamMeta.CapCnt.[mo] > 0
         else false
@@ -3214,7 +3213,7 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
                     let mutable isDirectLam = false
                     if (flags &&& (int FnFlag.Lambda)) <> 0 then
                         let lid = _sFn.Aux.[fo]
-                        if lid >= 0 && lid < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
+                        if lid >= 0 && lid < _sLamMeta.Flags.Length && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
                             isDirectLam <- true
                     if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[fo] = pCnt && (symEffFnRetTy sym (fo)) = retTy then
                         let pStart = _sFn.ParamStart.[fo]

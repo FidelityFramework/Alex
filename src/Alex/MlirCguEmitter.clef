@@ -458,7 +458,7 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
         let mutable eCapStart = 0
         let mutable eCapCnt = 0
         let mutable eLamFlags = 0
-        if isLam <> 0 && lamIdE >= 0 && lamIdE < SYM_LAM_META_CAP then
+        if isLam <> 0 && lamIdE >= 0 && lamIdE < _sLamMeta.CapCnt.Length then
             let emo = lamIdE
             eCapStart <- _sLamMeta.CapStart.[emo]
             eCapCnt <- _sLamMeta.CapCnt.[emo]
@@ -586,7 +586,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
     let mutable eCapStart = 0
     let mutable eCapCnt = 0
     let mutable eLamFlags = 0
-    if isLam <> 0 && lamIdE >= 0 && lamIdE < SYM_LAM_META_CAP then
+    if isLam <> 0 && lamIdE >= 0 && lamIdE < _sLamMeta.CapCnt.Length then
         let emo = lamIdE
         eCapStart <- _sLamMeta.CapStart.[emo]
         eCapCnt <- _sLamMeta.CapCnt.[emo]
@@ -1179,7 +1179,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     // Emit settled PHG MatchDispatch constant LUT globals (DP_LUT_O1 & arm-index DP_INDEX_SWITCH)
     let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
     let mutable mpi = 0
-    while mpi < mpCnt && mpi < SYM_MATCH_PLAN_CAP do
+    while mpi < mpCnt && mpi < _sMatchPlan.Kind.Length do
         let po = mpi
         let mpk = _sMatchPlan.Kind.[po]
         let mpAux = _sMatchPlan.Aux.[po]
@@ -1187,7 +1187,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
             let lutOff = _sMatchPlan.Mask.[po]
             let spanLen = mpAux >>> 2
             let mLut = sym.Work.MatchLut
-            if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP && lutOff + spanLen <= mLut.Length then
+            if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= mLut.Length then
                 emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                 emitInt out st mpi
                 emitStr out st " : memref<"
@@ -1710,7 +1710,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                         let mutable isDirectLam = false
                         if (flags &&& (int FnFlag.Lambda)) <> 0 then
                             let lid = _sFn.Aux.[sfi]
-                            if lid >= 0 && lid < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
+                            if lid >= 0 && lid < _sLamMeta.Flags.Length && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
                                 isDirectLam <- true
                         if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[sfi] = pCnt && (symEffFnRetTy sym (sfi)) = retTy then
                             let pStart = _sFn.ParamStart.[sfi]
@@ -1764,7 +1764,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
             si <- si + 1
         // Emit only MatchDispatch LUT globals referenced by this CGU (reset usedLut inline)
         let mutable mpi = 0
-        while mpi < mpCnt && mpi < SYM_MATCH_PLAN_CAP && mpi < usedLut.Length do
+        while mpi < mpCnt && mpi < _sMatchPlan.Kind.Length && mpi < usedLut.Length do
             if usedLut.[mpi] <> 0 then
                 let mpk = _sMatchPlan.Kind.[mpi]
                 let mpAux = _sMatchPlan.Aux.[mpi]
@@ -1772,7 +1772,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                     let lutOff = _sMatchPlan.Mask.[mpi]
                     let spanLen = mpAux >>> 2
                     let mLut = sym.Work.MatchLut
-                    if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP && lutOff + spanLen <= mLut.Length then
+                    if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= mLut.Length then
                         emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                         emitInt out st mpi
                         emitStr out st " : memref<"

@@ -144,7 +144,7 @@ module MlirByteWriterImpl =
         if rty = (int PrimType.Char) || rty = (int PrimType.Bool) || isTagOnlyDuTy sym rty || isBitPackedTy sym rty then true
         elif isEnumTy rty then
             let ei = rty - (int TypeRange.EnumBase)
-            ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < SYM_ENUM_CAP && enumMetaIsUnsigned _sEnum.MetaWord.[ei]
+            ei >= 0 && ei < sym.Raw.[(symSlot SymRegion.EnumCnt)] && ei < _sEnum.MetaWord.Length && enumMetaIsUnsigned _sEnum.MetaWord.[ei]
         else false
 
     let mlirBits (ty: int) : int =
@@ -754,7 +754,7 @@ module MlirByteWriterImpl =
         let mutable capStart = 0
         let mutable capCnt = 0
         let mutable isEscaping = false
-        if lamId >= 0 && lamId < SYM_LAM_META_CAP then
+        if lamId >= 0 && lamId < sym.Ext.LamMeta.CapCnt.Length then
             let mo = lamId
             capStart <- _sLamMeta.CapStart.[mo]
             capCnt <- _sLamMeta.CapCnt.[mo]

@@ -531,7 +531,7 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
                 ei <- ei + 1
             acc
         elif rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then
-            let eTy = sym.Raw.[(symSlot SymRegion.OptBase) + (rty - (int TypeRange.OptBase))]
+            let eTy = sym.Aux.Opt.[rty - (int TypeRange.OptBase)]
             let uvW = unboxedVecWidth sym rty
             let lTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent lS rty else emitLoadI64Slot out st indent lS 0
             let rTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent rS rty else emitLoadI64Slot out st indent rS 0
@@ -1278,7 +1278,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let ro = ri
                     let gFldIdx = _sRec.FldStart.[ro] + fIdx
                     let totalW = recLayoutTotalBits sym ri
-                    let bfo = if gFldIdx >= 0 && gFldIdx < SYM_REC_BITFLD_CAP then gFldIdx else 0
+                    let bfo = if gFldIdx >= 0 && gFldIdx < sym.Ext.RecBitFld.BitOff.Length then gFldIdx else 0
                     let bitOff = _sRecBitFld.BitOff.[bfo]
                     let bitW = _sRecBitFld.BitWidth.[bfo]
                     let bias = _sRecBitFld.Bias.[bfo]
@@ -1475,7 +1475,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             let ftK = ex.[fStart + ki * 2]
                             let fIdxK = findRecField src sym recId (tokStart tok ftK) (tokLen tok ftK)
                             let gFldK = rfStart + fIdxK
-                            if gFldK >= 0 && gFldK < SYM_REC_BITFLD_CAP then
+                            if gFldK >= 0 && gFldK < sym.Ext.RecBitFld.BitOff.Length then
                                 let bfoK = gFldK
                                 let boK = _sRecBitFld.BitOff.[bfoK]
                                 let bwK = _sRecBitFld.BitWidth.[bfoK]
@@ -1503,7 +1503,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let vS0 = emitExpr vExpr indent src tok ast ex stk sym strBuf st phgNodes out
                     let vS = emitCoerce sym out st indent vS0 (astEffTy ast (vExpr)) fTy
                     let gFld = rfStart + fIdx
-                    if gFld >= 0 && gFld < SYM_REC_BITFLD_CAP then
+                    if gFld >= 0 && gFld < sym.Ext.RecBitFld.BitOff.Length then
                         let bfo = gFld
                         let bitOff = _sRecBitFld.BitOff.[bfo]
                         let bitW = _sRecBitFld.BitWidth.[bfo]
@@ -2440,7 +2440,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     if i = callback && callbackFi >= 0 then
                         if ast.Kind.[argN] = NodeKind.Lambda then
                             let lid = _sFn.Aux.[callbackFi]
-                            if lid >= 0 && lid < SYM_LAM_META_CAP && _sLamMeta.CapCnt.[lid] > 0 then
+                            if lid >= 0 && lid < _sLamMeta.CapCnt.Length && _sLamMeta.CapCnt.[lid] > 0 then
                                 aS <- emitClosureEnv callbackFi lid indent src sym st out
                     elif refSlotS >= 0 then
                         aS <- refSlotS
@@ -2601,7 +2601,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let mutable cCapStart = 0
                     let mutable cCapCnt = 0
                     let mutable cLamFlags = 0
-                    if isLamCall && lamIdC >= 0 && lamIdC < SYM_LAM_META_CAP then
+                    if isLamCall && lamIdC >= 0 && lamIdC < _sLamMeta.CapCnt.Length then
                         let cmo = lamIdC
                         cCapStart <- _sLamMeta.CapStart.[cmo]
                         cCapCnt <- _sLamMeta.CapCnt.[cmo]
@@ -2779,7 +2779,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     res <- stk.[baseTop]
                 elif uvW > 0 then
                     let oi = (mlirRepTy sym ty) - (int TypeRange.OptBase)
-                    let elemTy = sym.Raw.[(symSlot SymRegion.OptBase) + oi]
+                    let elemTy = sym.Aux.Opt.[oi]
                     let aTy = (astEffTy ast (ex.[argStart]))
                     let cS = emitCoerce sym out st indent stk.[baseTop] aTy elemTy
                     let t1 = emitConstI64 out st indent 1
@@ -3099,7 +3099,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let xsNode = ex.[argStart + 1]
                 let fTy = (astEffTy ast (fNode))
                 let xsTy = (astEffTy ast (xsNode))
-                let inElemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (xsTy - (int TypeRange.ArrBase))] else (int PrimType.Int)
+                let inElemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Aux.Arr.[xsTy - (int TypeRange.ArrBase)] else (int PrimType.Int)
                 let outElemTy = if fTy >= (int TypeRange.FnBase) && fTy < (int TypeRange.TvarBase) then _sFnSig.RetTy.[fTy - (int TypeRange.FnBase)] else (int PrimType.Int)
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
@@ -3143,7 +3143,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let xsNode = ex.[argStart + 1]
                 let pTy = (astEffTy ast (pNode))
                 let xsTy = (astEffTy ast (xsNode))
-                let elemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (xsTy - (int TypeRange.ArrBase))] else (int PrimType.Int)
+                let elemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Aux.Arr.[xsTy - (int TypeRange.ArrBase)] else (int PrimType.Int)
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
                 let lenIdx = freshSsa st
@@ -3252,7 +3252,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let xsNode = ex.[argStart + 1]
                 let pTy = (astEffTy ast (pNode))
                 let xsTy = (astEffTy ast (xsNode))
-                let elemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Raw.[(symSlot SymRegion.ArrBase) + (xsTy - (int TypeRange.ArrBase))] else (int PrimType.Int)
+                let elemTy = if xsTy = (int PrimType.StrArr) then (int PrimType.Str) elif xsTy >= (int TypeRange.ArrBase) && xsTy <= (int TypeRangeMax.ArrMax) then sym.Aux.Arr.[xsTy - (int TypeRange.ArrBase)] else (int PrimType.Int)
                 let c0 = emitConstIdx out st indent 0
                 let c1 = emitConstIdx out st indent 1
                 let lenIdx = freshSsa st
@@ -4900,7 +4900,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let isAlignedAr = ck = (int CallKind.ArenaAllocAligned) || ck = (int CallKind.ArenaTryAllocAligned)
                 let viewTyAr =
                     if isTryAr && ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-                        sym.Raw.[(symSlot SymRegion.OptBase) + (ty - (int TypeRange.OptBase))]
+                        sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
                     else ty
                 let arS = stk.[baseTop]
                 let nNode = ex.[argStart + 1]
@@ -7352,7 +7352,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             // Immediate callbacks own the descriptor IDs created for their flat environment.
             if callbackFi >= 0 && stk.[baseTop + callback] >= 0 then
                 let lid = _sFn.Aux.[callbackFi]
-                if lid >= 0 && lid < SYM_LAM_META_CAP then
+                if lid >= 0 && lid < _sLamMeta.CapCnt.Length then
                     let mutable ci = 0
                     while ci < _sLamMeta.CapCnt.[lid] do
                         let co = _sLamMeta.CapStart.[lid] + ci
@@ -7386,7 +7386,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             if isMut = 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Lambda) then
                 let lfi = ast.F5.[rhsN]
                 let lamId = if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then _sFn.Aux.[lfi] else -1
-                if lamId >= 0 && lamId < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
+                if lamId >= 0 && lamId < _sLamMeta.Flags.Length && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
                     isDirectLocalFn <- true
             if isDirectLocalFn then
                 // Non-escaping nested named function (§8.2): zero runtime allocation, direct calls only!
@@ -7399,7 +7399,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                        && rhsN >= 0 && (int ast.Kind.[rhsN]) <> (int NodeKind.Record)
                        && not (isPassingRefTy varTy) then
                         let riC = varTy - (int TypeRange.RecBase)
-                        let rFlC = if riC >= 0 && riC < SYM_REC_FLAGS_CAP then sym.Raw.[(symSlot SymRegion.RecFlagsBase) + riC] else 0
+                        let rFlC = if riC >= 0 && riC < sym.Core.Rec.Flags.Length then sym.Core.Rec.Flags.[riC] else 0
                         if (rFlC &&& (int RecFlag.Struct)) <> 0 && (rFlC &&& (int RecFlag.HasMutFld)) <> 0 && (rFlC &&& (int RecFlag.NoCopy)) = 0
                            && not (isBoundedSingleIntStructRec sym riC) && not (isBitPackedRec sym riC) then
                             let fcC = _sRec.FldCnt.[riC]
@@ -7743,7 +7743,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let dp = phgGetDispatchPlan phgNodes (nid + 1)
             let pSlot = phgGetPlanSlot phgNodes (nid + 1)
             let mutable matchRes = -1
-            if dp = (int DispatchPlanKind.LutO1) && pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && (ty = (int PrimType.Int) || isEnumTy ty) then
+            if dp = (int DispatchPlanKind.LutO1) && pSlot >= 0 && pSlot < _sMatchPlan.Kind.Length && (ty = (int PrimType.Int) || isEnumTy ty) then
                 // Passive O(1) static constant LUT load (0 branches, 0 allocas, exact even at LLVMCodeGenLevelNone!)
                 let po = pSlot
                 let minT = _sMatchPlan.MinTag.[po]
@@ -7821,7 +7821,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 matchRes <- res
             elif dp = (int DispatchPlanKind.IndexSwitch) && armCnt >= 2 then
                 // Passive O(1) `scf.index_switch` (0 memref.alloca, works for 50+ arms, 0 arm-body duplication!)
-                let useArmLut = pSlot >= 0 && pSlot < SYM_MATCH_PLAN_CAP && (_sMatchPlan.Aux.[pSlot] &&& (int MatchPlanFlag.ArmLut)) <> 0
+                let useArmLut = pSlot >= 0 && pSlot < _sMatchPlan.Aux.Length && (_sMatchPlan.Aux.[pSlot] &&& (int MatchPlanFlag.ArmLut)) <> 0
                 let swIdx =
                     if useArmLut then
                         let po = pSlot
@@ -8249,7 +8249,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let wDp = phgGetDispatchPlan phgNodes (nid + 1)
             let wPlanSlot = phgGetPlanSlot phgNodes (nid + 1)
             // The deepest scan block adds four levels of two spaces each.
-            if wDp = (int DispatchPlanKind.LoopSimd4) && wPlanSlot >= 0 && wPlanSlot < SYM_MATCH_PLAN_CAP && indent <= 9223372036854775807 / 2 - 4 then
+            if wDp = (int DispatchPlanKind.LoopSimd4) && wPlanSlot >= 0 && wPlanSlot < _sMatchPlan.Kind.Length && indent <= 9223372036854775807 / 2 - 4 then
                 let po = wPlanSlot
                 let bufN = _sMatchPlan.MinTag.[po]
                 let ltN = _sMatchPlan.Mask.[po]
@@ -10100,11 +10100,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitStr out st "[] : memref<index>\n"
                     let prevBuf = sym.Work.State.[SYM_WORK_COMP_BUF]
                     let prevCnt = sym.Work.State.[SYM_WORK_COMP_CNT]
-                    let prevCap = sym.Work.State.[SYM_WORK_COMP_CAP]
+                    let prevCap = sym.Work.State.[SYM_WORK_COMP_SLOT]
                     let prevArrTy = sym.Work.State.[SYM_WORK_COMP_ARR_TY]
                     sym.Work.State.[SYM_WORK_COMP_BUF] <- bufSlot + 1
                     sym.Work.State.[SYM_WORK_COMP_CNT] <- cntSlot + 1
-                    sym.Work.State.[SYM_WORK_COMP_CAP] <- capSlot + 1
+                    sym.Work.State.[SYM_WORK_COMP_SLOT] <- capSlot + 1
                     sym.Work.State.[SYM_WORK_COMP_ARR_TY] <- ty
                     let savedLoc = st.[(stSlotIdx StateSlot.LocCnt)]
                     let mutable siC = 0
@@ -10114,7 +10114,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
                     sym.Work.State.[SYM_WORK_COMP_BUF] <- prevBuf
                     sym.Work.State.[SYM_WORK_COMP_CNT] <- prevCnt
-                    sym.Work.State.[SYM_WORK_COMP_CAP] <- prevCap
+                    sym.Work.State.[SYM_WORK_COMP_SLOT] <- prevCap
                     sym.Work.State.[SYM_WORK_COMP_ARR_TY] <- prevArrTy
                     let finBuf = freshSsa st
                     emitIndent out st indent
@@ -10182,7 +10182,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let isBang = ast.F2.[o].Idx
             let bufSlot1 = sym.Work.State.[SYM_WORK_COMP_BUF]
             let cntSlot1 = sym.Work.State.[SYM_WORK_COMP_CNT]
-            let capSlot1 = sym.Work.State.[SYM_WORK_COMP_CAP]
+            let capSlot1 = sym.Work.State.[SYM_WORK_COMP_SLOT]
             let compArrTy = sym.Work.State.[SYM_WORK_COMP_ARR_TY]
             if bufSlot1 > 0 && cntSlot1 > 0 && capSlot1 > 0 then
                 let bufSlot = bufSlot1 - 1

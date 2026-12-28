@@ -648,7 +648,7 @@ let rec mlScanMutVars
         | NodeKind.While ->
             let wDp = phgGetDispatchPlan phgNodes (nid + 1)
             let wSlot = phgGetPlanSlot phgNodes (nid + 1)
-            if wDp = (int DispatchPlanKind.LoopSimd4) && wSlot >= 0 && wSlot < SYM_MATCH_PLAN_CAP then
+            if wDp = (int DispatchPlanKind.LoopSimd4) && wSlot >= 0 && wSlot < sym.Work.MatchPlan.Kind.Length then
                 let ltN = sym.Work.MatchPlan.Mask.[wSlot]
                 if ltN >= 0 then
                     let idxVarN = ast.F2.[ltN].Idx
@@ -736,7 +736,7 @@ let rec mlScanMutVars
                 let lfi = ast.F5.[o]
                 if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then
                     let lamId = sym.Core.Fn.Aux.[lfi]
-                    if lamId >= 0 && lamId < SYM_LAM_META_CAP && (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
+                    if lamId >= 0 && lamId < sym.Ext.LamMeta.Flags.Length && (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
                         disqAll.[0] <- 1
             mlScanMutVars ast.F1.[o].Idx inUnsafe preLocCnt src tok ast ex sym st phgNodes flags disqAll (depth + 1)
             let aStart = ast.F2.[o].Idx
