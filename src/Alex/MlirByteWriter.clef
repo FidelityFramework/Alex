@@ -55,6 +55,9 @@ signature
     val emitUnboxedVecLaneI64 (out: int array) (st: int array) (indent: int) (vecS: int) (vecW: int) (lane: int) : int
     val emitUnboxedVecTagI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (vecS: int) (ty: int) : int
     val emitUnboxedVecPack (out: int array) (st: int array) (indent: int) (vecW: int) (tagS: int) (p0S: int) (p1S: int) : int
+    val emitUnboxedVecInsertSlice (sym: SymStore) (out: int array) (st: int array) (indent: int) (dstVecS: int) (dstW: int) (dstOff: int) (valS: int) (valTy: int) : int
+    val emitUnboxedVecExtractSlice (sym: SymStore) (out: int array) (st: int array) (indent: int) (srcVecS: int) (srcW: int) (srcOff: int) (subTy: int) : int
+    val emitUnboxedVecPackTagged (sym: SymStore) (out: int array) (st: int array) (indent: int) (vecW: int) (tagS: int) (payS: int) (payTy: int) : int
     val emitUnboxedVecExtractPayload (sym: SymStore) (out: int array) (st: int array) (indent: int) (scrutS: int) (scrutTy: int) (subTy: int) : int
     val emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit
     val emitStrGlobalRef (sid: int) (indent: int) (sym: SymStore) (st: int array) (out: int array) : int
@@ -89,7 +92,7 @@ module MlirByteWriterImpl =
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
         let rty = mlirRepTy sym ty
-        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty || isUnboxedOptTy sym rty then false
+        if isTagOnlyDuTy sym rty || isAnyViewTy rty || isBitPackedTy sym rty || isBoundedSingleIntStructTy sym rty || isSingleScalarWordStructTy sym rty || isUnboxedValueStructTy sym rty || isNicheOptCHandleTy sym rty || isUnboxedScalarDuTy sym rty || isUnboxedResTy sym rty || isUnboxedOptTy sym rty then false
         elif rty >= (int TypeRange.ArrBase) && rty <= (int TypeRangeMax.ArrMax) then containerStorageBits sym rty = 64
         else rty = (int PrimType.IntArr) || rty = (int PrimType.StrArr) || isBuiltinListTy rty || rty = (int PrimType.Arena) || (rty >= (int TypeRange.RecBase) && rty < (int TypeRange.TvarBase))
 
@@ -100,7 +103,7 @@ module MlirByteWriterImpl =
     /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.type.representation-fixed@0023, rule.type.not-inspected-at-run-time@0023
     let emitMlirValueType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit =
         let rty = mlirRepTy sym ty
-        if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty then emitStr out st "i64"
+        if rty = (int PrimType.Int) || isBoundedSingleIntStructTy sym rty || isSingleScalarWordStructTy sym rty then emitStr out st "i64"
         elif rty = (int PrimType.Bool) then emitStr out st "i1"
         elif rty = (int PrimType.Unit) || rty = (int PrimType.Char) then emitStr out st "i32"
         elif isFloatTy rty then emitStr out st "f64"
@@ -926,16 +929,100 @@ module MlirByteWriterImpl =
             cur <- v2
         cur
 
+    let emitUnboxedVecInsertSlice (sym: SymStore) (out: int array) (st: int array) (indent: int) (dstVecS: int) (dstW: int) (dstOff: int) (valS: int) (valTy: int) : int =
+        let vw = unboxedVecWidth sym valTy
+        if vw > 0 then
+            let mutable cur = dstVecS
+            let mutable k = 0
+            while k < vw && dstOff + k < dstW do
+                let lane = emitUnboxedVecLaneI64 out st indent valS vw k
+                let nxt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st nxt
+                emitStr out st " = vector.insert "
+                emitSsa out st lane
+                emitStr out st ", "
+                emitSsa out st cur
+                emitStr out st " ["
+                emitInt out st (dstOff + k)
+                emitStr out st "] : i64 into vector<"
+                emitInt out st dstW
+                emitStr out st "xi64>\n"
+                cur <- nxt
+                k <- k + 1
+            cur
+        elif dstOff >= 0 && dstOff < dstW then
+            let pS = emitPackToI64 sym out st indent valS valTy
+            let nxt = freshSsa st
+            emitIndent out st indent
+            emitSsa out st nxt
+            emitStr out st " = vector.insert "
+            emitSsa out st pS
+            emitStr out st ", "
+            emitSsa out st dstVecS
+            emitStr out st " ["
+            emitInt out st dstOff
+            emitStr out st "] : i64 into vector<"
+            emitInt out st dstW
+            emitStr out st "xi64>\n"
+            nxt
+        else dstVecS
+
+    let emitUnboxedVecExtractSlice (sym: SymStore) (out: int array) (st: int array) (indent: int) (srcVecS: int) (srcW: int) (srcOff: int) (subTy: int) : int =
+        let sw = unboxedVecWidth sym subTy
+        if sw > 0 then
+            let mutable cur = freshSsa st
+            emitIndent out st indent
+            emitSsa out st cur
+            emitStr out st " = arith.constant dense<0> : vector<"
+            emitInt out st sw
+            emitStr out st "xi64>\n"
+            let mutable k = 0
+            while k < sw && srcOff + k < srcW do
+                let lane = emitUnboxedVecLaneI64 out st indent srcVecS srcW (srcOff + k)
+                let nxt = freshSsa st
+                emitIndent out st indent
+                emitSsa out st nxt
+                emitStr out st " = vector.insert "
+                emitSsa out st lane
+                emitStr out st ", "
+                emitSsa out st cur
+                emitStr out st " ["
+                emitInt out st k
+                emitStr out st "] : i64 into vector<"
+                emitInt out st sw
+                emitStr out st "xi64>\n"
+                cur <- nxt
+                k <- k + 1
+            cur
+        else
+            let raw = emitUnboxedVecLaneI64 out st indent srcVecS srcW srcOff
+            emitUnpackFromI64 sym out st indent raw subTy
+
+    let emitUnboxedVecPackTagged (sym: SymStore) (out: int array) (st: int array) (indent: int) (vecW: int) (tagS: int) (payS: int) (payTy: int) : int =
+        let z = freshSsa st
+        emitIndent out st indent
+        emitSsa out st z
+        emitStr out st " = arith.constant dense<0> : vector<"
+        emitInt out st vecW
+        emitStr out st "xi64>\n"
+        let v0 = freshSsa st
+        emitIndent out st indent
+        emitSsa out st v0
+        emitStr out st " = vector.insert "
+        emitSsa out st tagS
+        emitStr out st ", "
+        emitSsa out st z
+        emitStr out st " [0] : i64 into vector<"
+        emitInt out st vecW
+        emitStr out st "xi64>\n"
+        if payS >= 0 then emitUnboxedVecInsertSlice sym out st indent v0 vecW 1 payS payTy
+        else v0
+
     let emitUnboxedVecExtractPayload (sym: SymStore) (out: int array) (st: int array) (indent: int) (scrutS: int) (scrutTy: int) (subTy: int) : int =
         let w = unboxedVecWidth sym scrutTy
         let effW = if w > 0 then w else 2
-        if isUnboxedScalarDuTy sym subTy && effW >= 4 then
-            let l0 = emitUnboxedVecLaneI64 out st indent scrutS effW 1
-            let l1 = emitUnboxedVecLaneI64 out st indent scrutS effW 2
-            emitUnboxedVecPack out st indent 2 l0 l1 (-1)
-        else
-            let raw = emitUnboxedVecLaneI64 out st indent scrutS effW 1
-            emitUnpackFromI64 sym out st indent raw subTy
+        emitUnboxedVecExtractSlice sym out st indent scrutS effW 1 subTy
 
     let emitMlirSafeIdentSlice (out: int array) (st: int array) (src: int array) (off: int) (len: int) : unit =
         let mutable needsMangle = false

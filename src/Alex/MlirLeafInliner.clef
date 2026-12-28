@@ -473,7 +473,7 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
         if (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ArrZero) || ast.F4.[o].Idx = (int CallKind.ArrCreate)) && phgStackArrK nid ty sym phgNodes > 0) ||
            (((k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu) && not (isUnboxedScalarDuTy sym ty)) ||
              (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && not (isTagOnlyDuTy sym ty) && not (isUnboxedScalarDuTy sym ty)) ||
-             (k = (int NodeKind.Record)) ||
+             (k = (int NodeKind.Record) && isMemRefTy sym ty) ||
              (k = (int NodeKind.ArrLit) && not (hasArrFlag ast.Aux.[o] ArrFlag.ConstFlash) && ast.F2.[o].Idx > 0)) &&
             isPhgStackPlc nid ty sym phgNodes) then
             true

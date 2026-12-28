@@ -653,7 +653,14 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
             let recId = rty - (int TypeRange.RecBase)
             let rfStart = sym.Core.Rec.FldStart.[recId]
             let fCnt = sym.Core.Rec.FldCnt.[recId]
+            let isSingleW = isSingleScalarWordStructRec sym recId
             let uvW = unboxedVecWidth sym rty
+            if isSingleW && fCnt >= 1 then
+                let fTy0 = (symEffRecFldTy sym rfStart)
+                let lF0 = emitUnpackFromI64 sym out st indent lS fTy0
+                let rF0 = emitUnpackFromI64 sym out st indent rS fTy0
+                emitCompareI64 lF0 rF0 fTy0 indent sym st out (depth + 1)
+            else
             let mutable acc = c1
             let mutable fi = 0
             while fi < fCnt do
@@ -672,10 +679,18 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
                 emitStr out st " = scf.if "
                 emitSsa out st isEq
                 emitStr out st " -> (i64) {\n"
-                let lRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) lS uvW fi else emitLoadI64Slot out st (indent + 1) lS fi
-                let rRaw = if uvW > 0 then emitUnboxedVecLaneI64 out st (indent + 1) rS uvW fi else emitLoadI64Slot out st (indent + 1) rS fi
-                let lF = emitUnpackFromI64 sym out st (indent + 1) lRaw fTy
-                let rF = emitUnpackFromI64 sym out st (indent + 1) rRaw fTy
+                let lF =
+                    if uvW > 0 then
+                        emitUnboxedVecExtractSlice sym out st (indent + 1) lS uvW (recFieldWordOff sym recId fi) fTy
+                    else
+                        let lRaw = emitLoadI64Slot out st (indent + 1) lS fi
+                        emitUnpackFromI64 sym out st (indent + 1) lRaw fTy
+                let rF =
+                    if uvW > 0 then
+                        emitUnboxedVecExtractSlice sym out st (indent + 1) rS uvW (recFieldWordOff sym recId fi) fTy
+                    else
+                        let rRaw = emitLoadI64Slot out st (indent + 1) rS fi
+                        emitUnpackFromI64 sym out st (indent + 1) rRaw fTy
                 let fc = emitCompareI64 lF rF fTy (indent + 1) sym st out (depth + 1)
                 emitIndent out st (indent + 1)
                 emitStr out st "scf.yield "
@@ -1335,6 +1350,13 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitUnpackFromI64 sym out st indent valI64 fRepTy
                 elif isBoundedSingleIntStructTy sym recvTy then
                     lhsS
+                elif isSingleScalarWordStructTy sym recvTy then
+                    emitUnpackFromI64 sym out st indent lhsS ty
+                elif isUnboxedValueStructTy sym recvTy then
+                    let riU = recvTy - (int TypeRange.RecBase)
+                    let wU = unboxedVecWidth sym recvTy
+                    let fOffU = if fIdx >= 0 then recFieldWordOff sym riU fIdx else 0
+                    emitUnboxedVecExtractSlice sym out st indent lhsS wU fOffU ty
                 elif isSoaTy sym recvTy then
                     let raw = emitLoadI64Slot out st indent lhsS (fIdx + 1)
                     emitUnpackFromI64 sym out st indent raw ty
@@ -1366,6 +1388,78 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
                 else
                     emitConstI64 out st indent 0
+            elif isSingleScalarWordStructRec sym recId then
+                if fCnt > 0 then
+                    let vExpr0 = ex.[fStart + 1]
+                    let fTy0 = (symEffRecFldTy sym rfStart)
+                    let vS0 = emitExpr vExpr0 indent src tok ast ex stk sym strBuf st phgNodes out
+                    let vC0 = emitCoerce sym out st indent vS0 (astEffTy ast (vExpr0)) fTy0
+                    emitPackToI64 sym out st indent vC0 fTy0
+                elif baseN >= 0 then
+                    emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
+                else
+                    emitConstI64 out st indent 0
+            elif isUnboxedValueStructRec sym recId then
+                let uvW = unboxedVecWidth sym ty
+                let mutable acc =
+                    if baseN >= 0 then
+                        let baseS = emitExpr baseN indent src tok ast ex stk sym strBuf st phgNodes out
+                        let baseTy = (astEffTy ast (baseN))
+                        let srcRecId = if baseTy >= (int TypeRange.RecBase) && baseTy < (int TypeRange.DuBase) then baseTy - (int TypeRange.RecBase) else recId
+                        if srcRecId = recId then baseS
+                        else
+                            let mutable zAcc = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st zAcc
+                            emitStr out st " = arith.constant dense<0> : vector<"
+                            emitInt out st uvW
+                            emitStr out st "xi64>\n"
+                            let mutable ci = 0
+                            while ci < totFields do
+                                let dfo = rfStart + ci
+                                let dNs = _sRecFld.NameOff.[dfo]
+                                let dNl = _sRecFld.NameLen.[dfo]
+                                let mutable overridden = false
+                                let mutable ui = 0
+                                while ui < fCnt && not overridden do
+                                    let ftU = ex.[fStart + ui * 2]
+                                    if ftU >= 0 && bytesEq src (tokStart tok ftU) (tokLen tok ftU) src dNs dNl then overridden <- true
+                                    ui <- ui + 1
+                                if not overridden then
+                                    let srcFi = findRecField src sym srcRecId dNs dNl
+                                    if srcFi >= 0 then
+                                        let dTy = (symEffRecFldTy sym dfo)
+                                        let oldVal =
+                                            if isBoundedSingleIntStructRec sym srcRecId then baseS
+                                            elif isSingleScalarWordStructRec sym srcRecId then emitUnpackFromI64 sym out st indent baseS dTy
+                                            elif isUnboxedValueStructRec sym srcRecId then
+                                                emitUnboxedVecExtractSlice sym out st indent baseS (unboxedVecWidth sym baseTy) (recFieldWordOff sym srcRecId srcFi) dTy
+                                            else
+                                                let raw = emitLoadI64Slot out st indent baseS srcFi
+                                                emitUnpackFromI64 sym out st indent raw dTy
+                                        zAcc <- emitUnboxedVecInsertSlice sym out st indent zAcc uvW (recFieldWordOff sym recId ci) oldVal dTy
+                                ci <- ci + 1
+                            zAcc
+                    else
+                        let z = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st z
+                        emitStr out st " = arith.constant dense<0> : vector<"
+                        emitInt out st uvW
+                        emitStr out st "xi64>\n"
+                        z
+                let mutable i = 0
+                while i < fCnt do
+                    let fTok = ex.[fStart + i * 2]
+                    let vExpr = ex.[fStart + i * 2 + 1]
+                    let fIdx = if fTok < 0 then 0 else findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
+                    let fTy = (symEffRecFldTy sym (rfStart + fIdx))
+                    let vS0 = emitExpr vExpr indent src tok ast ex stk sym strBuf st phgNodes out
+                    let vS = emitCoerce sym out st indent vS0 (astEffTy ast (vExpr)) fTy
+                    let fOffW = if fIdx >= 0 then recFieldWordOff sym recId fIdx else 0
+                    acc <- emitUnboxedVecInsertSlice sym out st indent acc uvW fOffW vS fTy
+                    i <- i + 1
+                acc
             elif isBitPackedRec sym recId then
                 let totalW = recLayoutTotalBits sym recId
                 let mutable acc =
@@ -1414,7 +1508,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let bias = _sRecBitFld.Bias.[bfo]
                         if bitW > 0 && bitW <= 64 then
                             let raw64 =
-                                if fTy >= (int TypeRange.RecBase) && fTy < (int TypeRange.DuBase) && not (isBitPackedTy sym fTy) && not (isBoundedSingleIntStructTy sym fTy) then
+                                if fTy >= (int TypeRange.RecBase) && fTy < (int TypeRange.DuBase) && not (isBitPackedTy sym fTy) && not (isBoundedSingleIntStructTy sym fTy) && not (isSingleScalarWordStructTy sym fTy) && not (isUnboxedValueStructTy sym fTy) then
                                     emitLoadI64Slot out st indent vS 0
                                 else
                                     emitPackToI64 sym out st indent vS fTy
@@ -1544,8 +1638,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 let srcFi = findRecField src sym srcRecId dNs dNl
                                 if srcFi >= 0 then
                                     let oldV =
-                                        if isBoundedSingleIntStructRec sym srcRecId then
+                                        if isBoundedSingleIntStructRec sym srcRecId || isSingleScalarWordStructRec sym srcRecId then
                                             emitPackToI64 sym out st indent baseS baseTy
+                                        elif isUnboxedValueStructRec sym srcRecId then
+                                            let fTySrc = (symEffRecFldTy sym (rfStart + ci))
+                                            let fValSrc = emitUnboxedVecExtractSlice sym out st indent baseS (unboxedVecWidth sym baseTy) (recFieldWordOff sym srcRecId srcFi) fTySrc
+                                            emitPackToI64 sym out st indent fValSrc fTySrc
                                         else
                                             emitLoadI64Slot out st indent baseS srcFi
                                     emitStoreI64Slot out st indent mem ci oldV
@@ -1692,17 +1790,47 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
             elif op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Field) && toFieldKind ast.F4.[subN].Idx = FieldKind.RecordField && isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
                 let recvN = ast.F1.[subN].Idx
-                let recvS = emitExpr recvN indent src tok ast ex stk sym strBuf st phgNodes out
-                let fIdxS = emitConstIdx out st indent ast.F5.[subN]
-                let svF = freshSsa st
-                emitIndent out st indent
-                emitSsa out st svF
-                emitStr out st " = memref.subview "
-                emitSsa out st recvS
-                emitStr out st "["
-                emitSsa out st fIdxS
-                emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
-                svF
+                let recvTyA = (astEffTy ast (recvN))
+                if not (isMemRefTy sym recvTyA) then
+                    let elemA = passingRefElemTy sym ty
+                    let fldValS = emitExpr subN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let slotA = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st slotA
+                    emitStr out st " = memref.alloca() : memref<"
+                    emitMlirType sym out st elemA
+                    emitStr out st ">\n"
+                    emitIndent out st indent
+                    emitStr out st "memref.store "
+                    emitSsa out st fldValS
+                    emitStr out st ", "
+                    emitSsa out st slotA
+                    emitStr out st "[] : memref<"
+                    emitMlirType sym out st elemA
+                    emitStr out st ">\n"
+                    let castA = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st castA
+                    emitStr out st " = memref.cast "
+                    emitSsa out st slotA
+                    emitStr out st " : memref<"
+                    emitMlirType sym out st elemA
+                    emitStr out st "> to memref<"
+                    emitMlirType sym out st elemA
+                    emitStr out st ", strided<[], offset: ?>>\n"
+                    castA
+                else
+                    let recvS = emitExpr recvN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let fIdxS = emitConstIdx out st indent ast.F5.[subN]
+                    let svF = freshSsa st
+                    emitIndent out st indent
+                    emitSsa out st svF
+                    emitStr out st " = memref.subview "
+                    emitSsa out st recvS
+                    emitStr out st "["
+                    emitSsa out st fIdxS
+                    emitStr out st "] [1] [1] : memref<?xi64> to memref<i64, strided<[], offset: ?>>\n"
+                    svF
             elif op = (int TokenKind.Amp) && subN >= 0 && (int ast.Kind.[subN]) = (int NodeKind.Index) && isPassingRefTy ty && not (isMemRefTy sym (passingRefElemTy sym ty)) then
                 let arrN = ast.F1.[subN].Idx
                 let idxN = ast.F2.[subN].Idx
@@ -2653,13 +2781,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let aTy = (astEffTy ast (ex.[argStart]))
                     let cS = emitCoerce sym out st indent stk.[baseTop] aTy elemTy
                     let t1 = emitConstI64 out st indent 1
-                    if isUnboxedScalarDuTy sym elemTy then
-                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
-                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
-                        res <- emitUnboxedVecPack out st indent uvW t1 l0 l1
-                    else
-                        let pS = emitPackToI64 sym out st indent cS elemTy
-                        res <- emitUnboxedVecPack out st indent uvW t1 pS (-1)
+                    res <- emitUnboxedVecPackTagged sym out st indent uvW t1 cS elemTy
                 else
                     let mem = emitAllocI64Slots out st indent 2
                     let t1 = emitConstI64 out st indent 1
@@ -2676,13 +2798,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let aTy = (astEffTy ast (ex.[argStart]))
                     let cS = emitCoerce sym out st indent stk.[baseTop] aTy okTy
                     let t0 = emitConstI64 out st indent 0
-                    if isUnboxedScalarDuTy sym okTy then
-                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
-                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
-                        res <- emitUnboxedVecPack out st indent uvW t0 l0 l1
-                    else
-                        let pS = emitPackToI64 sym out st indent cS okTy
-                        res <- emitUnboxedVecPack out st indent uvW t0 pS (-1)
+                    res <- emitUnboxedVecPackTagged sym out st indent uvW t0 cS okTy
                 else
                     let mem = emitAllocI64Slots out st indent 2
                     let t0 = emitConstI64 out st indent 0
@@ -2699,13 +2815,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     let aTy = (astEffTy ast (ex.[argStart]))
                     let cS = emitCoerce sym out st indent stk.[baseTop] aTy errTy
                     let t1 = emitConstI64 out st indent 1
-                    if isUnboxedScalarDuTy sym errTy then
-                        let l0 = emitUnboxedVecLaneI64 out st indent cS 2 0
-                        let l1 = emitUnboxedVecLaneI64 out st indent cS 2 1
-                        res <- emitUnboxedVecPack out st indent uvW t1 l0 l1
-                    else
-                        let pS = emitPackToI64 sym out st indent cS errTy
-                        res <- emitUnboxedVecPack out st indent uvW t1 pS (-1)
+                    res <- emitUnboxedVecPackTagged sym out st indent uvW t1 cS errTy
                 else
                     let mem = emitAllocI64Slots out st indent 2
                     let t1 = emitConstI64 out st indent 1

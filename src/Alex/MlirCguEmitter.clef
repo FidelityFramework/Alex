@@ -722,7 +722,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st " = memref.get_global @__clef_memo_val_"
             emitInt out st fi2
             emitStr out st " : memref<1xi64>\n"
-            let staticCell = bodyN >= 0 && bodyN + 1 < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[bodyN + 1] = PlacementKind.Static && ast.Kind.[bodyN] = NodeKind.Record
+            let staticCell = bodyN >= 0 && bodyN + 1 < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[bodyN + 1] = PlacementKind.Static && ast.Kind.[bodyN] = NodeKind.Record && isMemRefTy sym retTy
             let mutable cell = -1
             if staticCell then
                 cell <- freshSsa st

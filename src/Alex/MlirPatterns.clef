@@ -62,8 +62,23 @@ let rec emitZeroBoxedI64 (sym: SymStore) (out: int array) (st: int array) (inden
     decreases (16 - depth)
     let rty = mlirRepTy sym ty
     let tk = classifyType rty
-    if depth >= 16 || not (isMemRefTy sym rty) || rty = (int PrimType.Arena) || tk = TypeKind.Fn then
+    let uvW = unboxedVecWidth sym rty
+    if depth >= 16 || (not (isMemRefTy sym rty) && uvW = 0) || rty = (int PrimType.Arena) || tk = TypeKind.Fn then
         emitConstI64 out st indent 0
+    elif uvW > 0 then
+        let mem = emitAllocI64Slots out st indent uvW
+        let z64 = emitConstI64 out st indent 0
+        let mutable li = 0
+        while li < uvW do
+            emitStoreI64Slot out st indent mem li z64
+            li <- li + 1
+        let r = freshSsa st
+        emitIndent out st indent
+        emitSsa out st r
+        emitStr out st " = func.call @__phg_box_i64ref("
+        emitSsa out st mem
+        emitStr out st ") : (memref<?xi64>) -> i64\n"
+        r
     elif rty = (int PrimType.Str) || isAnyArrTyPhg rty || isAnyViewTy rty then
         let emptyS = emitZero sym out st indent rty
         emitPackToI64 sym out st indent emptyS rty
@@ -1102,6 +1117,9 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                         let fTy = (symEffRecFldTy sym (rfStart + fIdx))
                         let fValS =
                             if isBoundedSingleIntStructRec sym recId then scrutS
+                            elif isSingleScalarWordStructRec sym recId then emitUnpackFromI64 sym out st indent scrutS fTy
+                            elif isUnboxedValueStructRec sym recId then
+                                emitUnboxedVecExtractSlice sym out st indent scrutS (unboxedVecWidth sym ((int TypeRange.RecBase) + recId)) (recFieldWordOff sym recId fIdx) fTy
                             elif isSoaRec sym recId then
                                 let raw = emitLoadI64Slot out st indent scrutS (fIdx + 1)
                                 emitUnpackFromI64 sym out st indent raw fTy
@@ -1477,6 +1495,9 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                         let fTy = (symEffRecFldTy sym (rfStart + fIdx))
                         let fValS =
                             if isBoundedSingleIntStructRec sym recId then scrutS
+                            elif isSingleScalarWordStructRec sym recId then emitUnpackFromI64 sym out st indent scrutS fTy
+                            elif isUnboxedValueStructRec sym recId then
+                                emitUnboxedVecExtractSlice sym out st indent scrutS (unboxedVecWidth sym ((int TypeRange.RecBase) + recId)) (recFieldWordOff sym recId fIdx) fTy
                             elif isSoaRec sym recId then
                                 let raw = emitLoadI64Slot out st indent scrutS (fIdx + 1)
                                 emitUnpackFromI64 sym out st indent raw fTy
