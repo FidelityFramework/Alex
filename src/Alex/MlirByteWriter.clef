@@ -232,7 +232,7 @@ module MlirByteWriterImpl =
             let cb = containerStorageBits sym rty0
             let wStr = emitIntWidthStr cb
             let useGlob =
-                if cb = 8 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <> 0
+                if cb = 8 then symUseEmptyI8Global sym
                 elif cb = 16 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <> 0
                 elif cb = 32 then sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI32Global] <> 0
                 else sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0
@@ -774,7 +774,7 @@ module MlirByteWriterImpl =
             let co = capStart + ci
             let cOff = _sCap.Off.[co]
             let cLen = _sCap.Len.[co]
-            let cTy = _sCap.Ty.[co]
+            let cTy = (symEffCapTy sym (co))
             let cFl = _sCap.Flags.[co]
             let li = findCapturedLocal sym st cOff cLen
             let packS =
@@ -963,7 +963,7 @@ module MlirByteWriterImpl =
     let emitFnSymName (fi: int) (src: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
         let _sFn = sym.Core.Fn
         let fo = fi
-        let flags = _sFn.Flags.[fo]
+        let flags = (symEffFnFlags sym (fo))
         if hasFnFlag flags FnFlag.Lambda then
             emitStr out st "@clef___lam_"
             emitInt out st _sFn.Aux.[fo]

@@ -94,7 +94,7 @@ let rec emitZeroBoxedI64 (sym: SymStore) (out: int array) (st: int array) (inden
             let ci = i - lead
             let cTy =
                 if ci < 0 then (int PrimType.Int)
-                elif recId >= 0 then sym.Core.RecFld.Ty.[sym.Core.Rec.FldStart.[recId] + ci]
+                elif recId >= 0 then (symEffRecFldTy sym (sym.Core.Rec.FldStart.[recId] + ci))
                 elif tupId >= 0 then phgTupElemTy sym tupId ci
                 elif resId >= 0 then sym.Core.Res.OkTy.[resId]
                 elif zeroCase >= 0 && ci < sym.Core.DuCase.PayCnt.[zeroCase] then phgDuCasePayloadTy sym zeroCase ci
@@ -506,7 +506,7 @@ let emitCompTrimOwned (sym: SymStore) (out: int array) (st: int array) (indent: 
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.pattern.union-case.matches@0053, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.or.matches@0042, rule.pattern.enumeration-constant@0057, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
 let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
-    let _sMatchPlan = sym.Ext.MatchPlan
+    let _sMatchPlan = sym.Work.MatchPlan
     let o = pid
     match toNodeKind ((int ast.Kind.[o])) with
     | NodeKind.PatWild ->
@@ -679,7 +679,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 emitSsa out st tagOk
                 emitStr out st " -> (i1) {\n"
                 let subP = ex.[sStart]
-                let subTy = ast.Ty.[subP].Idx
+                let subTy = (astEffTy ast (subP))
                 let subOk = emitPatternTest subP scrutS subTy (indent + 1) src tok ast ex sym st phgNodes out
                 emitIndent out st (indent + 1)
                 emitStr out st "scf.yield "
@@ -730,7 +730,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 let mutable i = 0
                 while i < sCnt do
                     let subP = ex.[sStart + i]
-                    let subTy = ast.Ty.[subP].Idx
+                    let subTy = (astEffTy ast (subP))
                     let elemS =
                         if isUv then
                             emitUnboxedVecExtractPayload sym out st (indent + 1) scrutS scrutTy subTy
@@ -868,18 +868,18 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
             let mutable accOk = -1
             let mutable ci = 0
             while ci < chunks do
-                let baseI = (symSlot SymRegion.MatchLutBase) + lutOff + ci * 4
+                let baseI = lutOff + ci * 4
                 let kS = freshSsa st
                 emitIndent out st indent
                 emitSsa out st kS
                 emitStr out st " = arith.constant dense<["
-                emitInt out st sym.Raw.[baseI]
+                emitInt out st sym.Work.MatchLut.[baseI]
                 emitStr out st ", "
-                emitInt out st sym.Raw.[baseI + 1]
+                emitInt out st sym.Work.MatchLut.[baseI + 1]
                 emitStr out st ", "
-                emitInt out st sym.Raw.[baseI + 2]
+                emitInt out st sym.Work.MatchLut.[baseI + 2]
                 emitStr out st ", "
-                emitInt out st sym.Raw.[baseI + 3]
+                emitInt out st sym.Work.MatchLut.[baseI + 3]
                 emitStr out st "]> : vector<4xi64>\n"
                 let cmpS = freshSsa st
                 emitIndent out st indent
@@ -1099,7 +1099,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 if fTok >= 0 && not (emitPatIsSimple sp ast) then
                     let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                     if fIdx >= 0 then
-                        let fTy = sym.Core.RecFld.Ty.[rfStart + fIdx]
+                        let fTy = (symEffRecFldTy sym (rfStart + fIdx))
                         let fValS =
                             if isBoundedSingleIntStructRec sym recId then scrutS
                             elif isSoaRec sym recId then
@@ -1419,19 +1419,19 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         if isNicheOptCHandleTy sym scrutTy then
             if sCnt > 0 then
                 let subP = ex.[sStart]
-                let subTy = ast.Ty.[subP].Idx
+                let subTy = (astEffTy ast (subP))
                 emitPatternBind subP scrutS subTy indent src tok ast ex sym st out
         elif unboxedVecWidth sym scrutTy > 0 then
             if sCnt > 0 then
                 let subP = ex.[sStart]
-                let subTy = ast.Ty.[subP].Idx
+                let subTy = (astEffTy ast (subP))
                 let elemS = emitUnboxedVecExtractPayload sym out st indent scrutS scrutTy subTy
                 emitPatternBind subP elemS subTy indent src tok ast ex sym st out
         else
             let mutable i = 0
             while i < sCnt do
                 let subP = ex.[sStart + i]
-                let subTy = ast.Ty.[subP].Idx
+                let subTy = (astEffTy ast (subP))
                 let raw = emitLoadI64Slot out st indent scrutS (i + 1)
                 let elemS = emitUnpackFromI64 sym out st indent raw subTy
                 emitPatternBind subP elemS subTy indent src tok ast ex sym st out
@@ -1474,7 +1474,7 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 if fTok >= 0 && subP >= 0 && (int ast.Kind.[subP]) <> (int NodeKind.PatWild) then
                     let fIdx = findRecField src sym recId (tokStart tok fTok) (tokLen tok fTok)
                     if fIdx >= 0 then
-                        let fTy = sym.Core.RecFld.Ty.[rfStart + fIdx]
+                        let fTy = (symEffRecFldTy sym (rfStart + fIdx))
                         let fValS =
                             if isBoundedSingleIntStructRec sym recId then scrutS
                             elif isSoaRec sym recId then

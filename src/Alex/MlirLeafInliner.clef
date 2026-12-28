@@ -60,7 +60,7 @@ let rec isConstIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
     if nid < 0 then false
     else
         let o = nid
-        let ty = ast.Ty.[o].Idx
+        let ty = (astEffTy ast (o))
         if ty <> (int PrimType.Int) then false
         else
             match toNodeKind ((int ast.Kind.[o])) with
@@ -69,7 +69,7 @@ let rec isConstIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA)
                 let ti = ast.F1.[o].Idx
                 let vk = toVarKind ast.F4.[o].Idx
                 if ti < 0 then false
-                elif vk = VarKind.ConstLit then ast.Ty.[o].Idx = (int PrimType.Int)
+                elif vk = VarKind.ConstLit then (astEffTy ast (o)) = (int PrimType.Int)
                 else
                     match vk with
                     | VarKind.FnRef | VarKind.OptionNone | VarKind.NullaryDu | VarKind.ListEmpty | VarKind.ZeroArgFn -> false
@@ -113,7 +113,7 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
     if nid < 0 || depth > 12 then false
     else
         let o = nid
-        let ty = ast.Ty.[o].Idx
+        let ty = (astEffTy ast (o))
         if ty <> (int PrimType.Int) then false
         elif isConstIntExpr nid src tok ast sym st then
             evalConstIntExpr nid src tok ast sym st >= 0
@@ -122,7 +122,7 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
             | NodeKind.ArrLength -> true
             | NodeKind.Index ->
                 let arrN = ast.F1.[o].Idx
-                arrN >= 0 && (ast.Ty.[arrN].Idx = (int PrimType.Str) || ast.Ty.[arrN].Idx = (int PrimType.OctetArr) || isOctetViewTy ast.Ty.[arrN].Idx)
+                arrN >= 0 && ((astEffTy ast (arrN)) = (int PrimType.Str) || (astEffTy ast (arrN)) = (int PrimType.OctetArr) || isOctetViewTy (astEffTy ast (arrN)))
             | NodeKind.Var ->
                 let vk = toVarKind ast.F4.[o].Idx
                 if vk = VarKind.Local || vk = VarKind.Unresolved then
@@ -143,7 +143,7 @@ let rec isNonNegIntExpr (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
                 | CallKind.CastInt ->
                     if ast.F3.[o].Idx = 1 then
                         let a0 = ex.[ast.F2.[o].Idx]
-                        a0 >= 0 && (ast.Ty.[a0].Idx = (int PrimType.Char) || isNonNegIntExpr a0 src tok ast ex sym st (depth + 1))
+                        a0 >= 0 && ((astEffTy ast (a0)) = (int PrimType.Char) || isNonNegIntExpr a0 src tok ast ex sym st (depth + 1))
                     else false
                 | _ -> false
             | NodeKind.Binop ->
@@ -170,7 +170,7 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
             match toVarKind ast.F4.[o].Idx with
             | VarKind.FnRef | VarKind.ZeroArgFn | VarKind.OptionNone | VarKind.NullaryDu -> -1
             | VarKind.ConstLit ->
-                let vty = ast.Ty.[o].Idx
+                let vty = (astEffTy ast (o))
                 if vty = (int PrimType.Int) || vty = (int PrimType.Bool) || vty = (int PrimType.Char) then 1 else -1
             | _ -> 1
         | NodeKind.Unary ->
@@ -191,7 +191,7 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
             else -1
         | NodeKind.Record ->
             let baseN = ast.F1.[o].Idx
-            let rty = mlirRepTy sym ast.Ty.[o].Idx
+            let rty = mlirRepTy sym (astEffTy ast (o))
             if baseN >= 0 || rty < (int TypeRange.RecBase) || rty >= (int TypeRange.DuBase) then -1
             else
                 let recId = rty - (int TypeRange.RecBase)
@@ -228,7 +228,7 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
                 let aStart = ast.F2.[o].Idx
                 let aCnt = ast.F3.[o].Idx
                 if cfi >= 0 && cfi <> curFi && cfi < _sFn.Flags.Length then
-                    let cFlags = _sFn.Flags.[cfi]
+                    let cFlags = (symEffFnFlags sym (cfi))
                     let cpCnt = _sFn.ParamCnt.[cfi]
                     let cdn = _sFn.DeclNode.[cfi]
                     if not (hasFnFlag cFlags FnFlag.Extern) && not (hasFnFlag cFlags FnFlag.Entry) && not (hasFnFlag cFlags FnFlag.Rec) && not (hasFnFlag cFlags FnFlag.Lambda) && cpCnt >= 1 && cpCnt <= 4 && aCnt = cpCnt && cdn >= 0 then
@@ -251,7 +251,7 @@ let rec leafBodyCost (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (b
         | NodeKind.Binop ->
             let lhsN = ast.F2.[o].Idx
             let rhsN = ast.F3.[o].Idx
-            if ast.Ty.[lhsN].Idx = (int PrimType.Str) then -1
+            if (astEffTy ast (lhsN)) = (int PrimType.Str) then -1
             else
                 let c1 = leafBodyCost lhsN ast ex sym (budget - 1) inlineDepth curFi
                 if c1 < 0 then -1
@@ -327,7 +327,7 @@ let isInlineableLeaf (fi: int) (argCnt: int) (ast: AstSoA) (ex: int array) (sym:
     if fi = st.[(stSlotIdx StateSlot.CurFn)] then false
     else
         let fo = fi
-        let fnFlags = _sFn.Flags.[fo]
+        let fnFlags = (symEffFnFlags sym (fo))
         let pCnt = _sFn.ParamCnt.[fo]
         if hasFnFlag fnFlags FnFlag.Extern || hasFnFlag fnFlags FnFlag.Entry || hasFnFlag fnFlags FnFlag.Rec || hasFnFlag fnFlags FnFlag.Lambda || pCnt < 1 || pCnt > 5 || argCnt <> pCnt then false
         else
@@ -373,7 +373,7 @@ let rec isPureTotalBoolExpr (nid: int) (ast: AstSoA) (depth: int) : bool =
             let lN = ast.F2.[o].Idx
             let rN = ast.F3.[o].Idx
             if op = (int TokenKind.Slash) || op = (int TokenKind.Mod) || op = (int TokenKind.Coloncolon) then false
-            elif lN >= 0 && ast.Ty.[lN].Idx = (int PrimType.Str) then false
+            elif lN >= 0 && (astEffTy ast (lN)) = (int PrimType.Str) then false
             else isPureTotalBoolExpr lN ast (depth + 1) && isPureTotalBoolExpr rN ast (depth + 1)
         | _ -> false
 
@@ -397,14 +397,14 @@ let extractSingleArmTag (pid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA
 /// PHG001-safe stack placement check: ANF-synthesized AST nodes (`nid + 1 >= phgNodeCnt`) never read zeroed `PlacementKind.Stack`!
 /// @spec-rule: rule.placement.general-four-point-lattice@0225, rule.memory.deterministic-region-lifecycle@0222
 let isPhgStackPlc (nid: int) (ty: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
-    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let phgNodeCnt = symPhgNodeCnt sym
     let pnid = nid + 1
     if phgNodeCnt > 0 && pnid >= phgNodeCnt then isStructDuTy sym ty
     else pnid >= 0 && pnid < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[pnid] = PlacementKind.Stack
 
 /// PHG001-safe non-escaping check: ANF-synthesized AST nodes (`nid + 1 >= phgNodeCnt`) never read zeroed `EscapeKind.Local`!
 let isPhgEscLocal (nid: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
-    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let phgNodeCnt = symPhgNodeCnt sym
     let pnid = nid + 1
     if phgNodeCnt > 0 && pnid >= phgNodeCnt then false
     else pnid >= 0 && pnid < phgNodes.Ana.Esc.Length && phgNodes.Ana.Esc.[pnid] = EscapeKind.Local
@@ -413,7 +413,7 @@ let isPhgEscLocal (nid: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
 /// Single source of truth shared between `MlirWitnesses` codegen, `exprHasStackDu`, and `isFreshOwnedHeapExpr`.
 /// @spec-rule: rule.placement.general-four-point-lattice@0225, rule.memory.deterministic-region-lifecycle@0222
 let phgStackArrK (nid: int) (ty: int) (sym: SymStore) (phgNodes: PhgNodesSoA) : int =
-    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let phgNodeCnt = symPhgNodeCnt sym
     let cnid = nid + 1
     if not (isAnyArrTyPhg ty) then 0
     elif phgNodeCnt > 0 && cnid >= phgNodeCnt then 0
@@ -433,14 +433,14 @@ let phgStaticArrK (fi: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA
     if fi < 0 || fi >= _sFn.ParamCnt.Length then 0
     else
         let pCnt = _sFn.ParamCnt.[fi]
-        let flags = _sFn.Flags.[fi]
+        let flags = (symEffFnFlags sym (fi))
         let dn = _sFn.DeclNode.[fi]
         let nonStaticBits = (int FnFlag.Extern) ||| (int FnFlag.Entry) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern)
         if pCnt <> 0 || (flags &&& nonStaticBits) <> 0 || dn < 0 || dn >= ast.Kind.Length || (int ast.Kind.[dn]) = (int NodeKind.DeclDo) then 0
         else
             let bodyN = ast.F5.[dn]
-            let retTy = _sFn.RetTy.[fi]
-            let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+            let retTy = (symEffFnRetTy sym (fi))
+            let phgNodeCnt = symPhgNodeCnt sym
             let bnid = bodyN + 1
             if bodyN < 0 || not (isAnyArrTyPhg retTy) || (phgNodeCnt > 0 && bnid >= phgNodeCnt) then 0
             elif bnid >= 0 && bnid < phgNodes.Ana.Plc.Length &&
@@ -454,7 +454,7 @@ let phgStaticArrK (fi: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA
 /// Passive O(1) witness read of Baker's settled `FreshHeap` ownership provenance bit (`ALEX-BOUNDARY`, `rule.memory.hosted-dynamic-owner-drop@0222`).
 /// Zero AST inspection or ownership inference in Alex: Baker publishes `FreshHeap` after final `Stack`/`Static`/`ReturnsFreshOwned` settlement.
 let isFreshOwnedHeapExpr (nid: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
-    let phgNodeCnt = sym.Raw.[mlirFlagIdx MlirFlagSlot.PhgNodeCnt]
+    let phgNodeCnt = symPhgNodeCnt sym
     let cnid = nid + 1
     if nid < 0 || nid >= ast.Kind.Length || (phgNodeCnt > 0 && cnid >= phgNodeCnt) || cnid >= phgNodes.Ana.FreshHeap.Length || cnid >= phgNodes.Ana.Plc.Length then false
     else phgNodes.Ana.FreshHeap.[cnid] && phgNodes.Ana.Plc.[cnid] <> PlacementKind.Stack && phgNodes.Ana.Plc.[cnid] <> PlacementKind.Static
@@ -469,7 +469,7 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
     else
         let o = nid
         let k = (int ast.Kind.[o])
-        let ty = ast.Ty.[o].Idx
+        let ty = (astEffTy ast (o))
         if (k = (int NodeKind.Call) && (ast.F4.[o].Idx = (int CallKind.ArrZero) || ast.F4.[o].Idx = (int CallKind.ArrCreate)) && phgStackArrK nid ty sym phgNodes > 0) ||
            (((k = (int NodeKind.Call) && ast.F4.[o].Idx = (int CallKind.CtorDu) && not (isUnboxedScalarDuTy sym ty)) ||
              (k = (int NodeKind.Var) && toVarKind ast.F4.[o].Idx = VarKind.NullaryDu && not (isTagOnlyDuTy sym ty) && not (isUnboxedScalarDuTy sym ty)) ||
@@ -507,7 +507,7 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
                 if phgElidesCheck ast o then
                     exprHasStackDu ast.F3.[o].Idx ast ex sym phgNodes (depth + 1)
                 else
-                    let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                    let effPred = astEffCheckPred ast o
                     exprHasStackDu effPred ast ex sym phgNodes (depth + 1) ||
                     exprHasStackDu ast.F3.[o].Idx ast ex sym phgNodes (depth + 1) ||
                     exprHasStackDu ast.F4.[o].Idx ast ex sym phgNodes (depth + 1)
@@ -649,7 +649,7 @@ let rec mlScanMutVars
             let wDp = phgGetDispatchPlan phgNodes (nid + 1)
             let wSlot = phgGetPlanSlot phgNodes (nid + 1)
             if wDp = (int DispatchPlanKind.LoopSimd4) && wSlot >= 0 && wSlot < SYM_MATCH_PLAN_CAP then
-                let ltN = sym.Ext.MatchPlan.Mask.[wSlot]
+                let ltN = sym.Work.MatchPlan.Mask.[wSlot]
                 if ltN >= 0 then
                     let idxVarN = ast.F2.[ltN].Idx
                     if idxVarN >= 0 && (int ast.Kind.[idxVarN]) = (int NodeKind.Var) then

@@ -57,9 +57,9 @@ let externNeedsExplicitBzero (fi: int) (ast: AstSoA) (ex: int array) (sym: SymSt
                 if pStart + mi >= 0 && pStart + mi < ex.Length then
                     let pn = ex.[pStart + mi]
                     if pn >= 0 && pn < ast.Ty.Length then
-                        let ptyRaw = ast.Ty.[pn].Idx
+                        let ptyRaw = (astEffTy ast (pn))
                         let pty = if isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
-                        let aFlags = ast.F3.[pn].Idx
+                        let aFlags = astEffParamAttr ast pn
                         let abiTag = paramAbiTag aFlags
                         if not (hasArrFlag aFlags ArrFlag.Mut) && hasArrFlag aFlags ArrFlag.Pipe && not (isAnyViewTy (mlirRepTy sym pty)) && pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
                             need <- true
@@ -78,7 +78,7 @@ let isPtrSizedExternArg (sym: SymStore) (pty: int) (aFlags: int) : bool =
 let emitExternTargetSymName (src: int array) (off: int) (len: int) (cArgCnt: int) (sigPStart: int) (retAbi: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
     if cArgCnt = 1 && sigPStart >= 0 && sigPStart < ex.Length then
         let pn0 = ex.[sigPStart]
-        let ptrArg = pn0 >= 0 && pn0 < ast.Ty.Length && isPtrSizedExternArg sym ast.Ty.[pn0].Idx ast.F3.[pn0].Idx
+        let ptrArg = pn0 >= 0 && pn0 < ast.Ty.Length && isPtrSizedExternArg sym (astEffTy ast (pn0)) ast.F3.[pn0].Idx
         if ptrArg && len = 4 && bytesEqLit src off len "free" && retAbi = (int AbiRetKind.Void) then
             emitStr out st "__phg_c_free"
         elif ptrArg && len = 4 && bytesEqLit src off len "free" && (retAbi = (int AbiRetKind.I64) || retAbi = (int AbiRetKind.None)) && not (isExternMemRefRet sym retAbi retTy) then
@@ -96,8 +96,8 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
         let tmpS = stk.[tBase + wi]
         if tmpS >= 0 then
             let pn = ex.[pStart + wi]
-            let ptyRaw = ast.Ty.[pn].Idx
-            let aFlags = ast.F3.[pn].Idx
+            let ptyRaw = (astEffTy ast (pn))
+            let aFlags = astEffParamAttr ast pn
             let abiTag = paramAbiTag aFlags
             let pSsa = stk.[pBase + wi]
             if isPassingRefTy ptyRaw && passingRefElemTy sym ptyRaw = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
@@ -187,8 +187,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let fo = fi
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
-    let retTy = _sFn.RetTy.[fo]
-    let flags = _sFn.Flags.[fo]
+    let retTy = (symEffFnRetTy sym (fo))
+    let flags = (symEffFnFlags sym (fo))
     let retAbi = externRetAbiOf flags
     let cSymTok = _sFn.Aux.[fo]
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
@@ -204,7 +204,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         let pn = ex.[pStart + pi]
         emitSsa out st ps
         emitStr out st ": "
-        emitMlirType sym out st ast.Ty.[pn].Idx
+        emitMlirType sym out st (astEffTy ast (pn))
         pi <- pi + 1
     emitStr out st ") -> "
     emitMlirType sym out st retTy
@@ -220,9 +220,9 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let mutable mi = 0
     while mi < pCnt do
         let pn = ex.[pStart + mi]
-        let ptyRaw = ast.Ty.[pn].Idx
+        let ptyRaw = (astEffTy ast (pn))
         let pty = if isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
-        let aFlags = ast.F3.[pn].Idx
+        let aFlags = astEffParamAttr ast pn
         let abiTag = paramAbiTag aFlags
         let pSsa = stk.[pBase + mi]
         if hasArrFlag aFlags ArrFlag.Mut then
@@ -592,19 +592,19 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         mi <- mi + 1
     let cNameOff = tokStart tok cSymTok + 1
     let cNameLen = tokLen tok cSymTok - 2
-    let cArgCnt = if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit) then 0 else pCnt
+    let cArgCnt = if pCnt = 1 && (astEffTy ast (ex.[pStart])) = (int PrimType.Unit) then 0 else pCnt
     let canonFi = if fi >= 0 then findCanonicalExternFi fi src tok sym else fi
     let canonPStart = if canonFi >= 0 && canonFi < _sFn.ParamStart.Length then _sFn.ParamStart.[canonFi] else pStart
     let canonPCnt = if canonFi >= 0 && canonFi < _sFn.ParamCnt.Length then _sFn.ParamCnt.[canonFi] else pCnt
-    let canonCArgCnt = if canonPCnt = 1 && ast.Ty.[ex.[canonPStart]].Idx = (int PrimType.Unit) then 0 else canonPCnt
+    let canonCArgCnt = if canonPCnt = 1 && (astEffTy ast (ex.[canonPStart])) = (int PrimType.Unit) then 0 else canonPCnt
     let useCanon = canonFi <> fi && canonCArgCnt = cArgCnt
     if useCanon then
         let mutable ki = 0
         while ki < cArgCnt do
             let myPn = ex.[pStart + ki]
             let caPn = ex.[canonPStart + ki]
-            let myIsIdx = (ast.F3.[myPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym ast.Ty.[myPn].Idx) && (paramAbiTag ast.F3.[myPn].Idx) <> 0)
-            let caIsIdx = (ast.F3.[caPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym ast.Ty.[caPn].Idx) && (paramAbiTag ast.F3.[caPn].Idx) <> 0)
+            let myIsIdx = (ast.F3.[myPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym (astEffTy ast (myPn))) && (paramAbiTag (astEffParamAttr ast myPn)) <> 0)
+            let caIsIdx = (ast.F3.[caPn].Idx &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym (astEffTy ast (caPn))) && (paramAbiTag (astEffParamAttr ast caPn)) <> 0)
             if myIsIdx && not caIsIdx then
                 let casted = freshSsa st
                 emitStr out st "    "
@@ -623,8 +623,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 stk.[mBase + ki] <- casted
             ki <- ki + 1
     let sigPStart = if useCanon then canonPStart else pStart
-    let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then externRetAbiOf _sFn.Flags.[canonFi] else retAbi
-    let effRetTy = if useCanon && canonFi >= 0 && canonFi < _sFn.RetTy.Length then _sFn.RetTy.[canonFi] else retTy
+    let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then externRetAbiOf (symEffFnFlags sym (canonFi)) else retAbi
+    let effRetTy = if useCanon && canonFi >= 0 && canonFi < _sFn.RetTy.Length then (symEffFnRetTy sym (canonFi)) else retTy
     if effRetAbi = (int AbiRetKind.Void) then
         emitStr out st "    func.call @"
         emitExternTargetSymName src cNameOff cNameLen cArgCnt sigPStart effRetAbi effRetTy ast ex sym out st
@@ -639,7 +639,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         while ci2 < cArgCnt do
             if ci2 > 0 then emitStr out st ", "
             let pn = ex.[sigPStart + ci2]
-            emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
+            emitAbiType sym out st (astEffTy ast (pn)) ast.F3.[pn].Idx
             ci2 <- ci2 + 1
         emitStr out st ") -> ()\n"
         emitExternWritebacks pStart pCnt pBase tBase ast ex stk sym st out
@@ -666,7 +666,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         while ci2 < cArgCnt do
             if ci2 > 0 then emitStr out st ", "
             let pn = ex.[sigPStart + ci2]
-            emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
+            emitAbiType sym out st (astEffTy ast (pn)) ast.F3.[pn].Idx
             ci2 <- ci2 + 1
         let isFfiViewRet = retAbi = (int AbiRetKind.NullTerminated) || retAbi = (int AbiRetKind.LenParam) || retAbi = (int AbiRetKind.MmapLenParam) || retAbi = (int AbiRetKind.BytesLenParam)
         let memRet = not isFfiViewRet && isExternMemRefRet sym effRetAbi retTy
@@ -701,8 +701,8 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 if isNt then ptrOk
                 else
                     let lPn = ex.[pStart + lenIdx]
-                    let lpTy = ast.Ty.[lPn].Idx
-                    let lAbi = paramAbiTag ast.F3.[lPn].Idx
+                    let lpTy = (astEffTy ast (lPn))
+                    let lAbi = paramAbiTag (astEffParamAttr ast lPn)
                     let pLenSsa = stk.[pBase + lenIdx]
                     if isPassingRefTy lpTy then
                         if isInRefTy lpTy && (lAbi = 1 || lAbi = 2) && stk.[tBase + lenIdx] >= 0 then
@@ -1020,7 +1020,7 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         emitStr out st "  memref.global \"private\" constant @__clef_empty_i32 : memref<1xi32> = dense<[0]>\n"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI16Global] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__clef_empty_i16 : memref<1xi16> = dense<[0]>\n"
-    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI8Global] <> 0 then
+    if symUseEmptyI8Global sym then
         emitStr out st "  memref.global \"private\" constant @__clef_empty_i8 : memref<1xi8> = dense<[0]>\n"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyListGlobal] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__clef_empty_list : memref<3xi64> = dense<[0, 0, 0]>\n"
@@ -1030,7 +1030,7 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v32" "v32" "memref<?xi32, strided<[1], offset: ?>>" out st
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0 then
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "v16" "v16" "memref<?xi16, strided<[1], offset: ?>>" out st
-    if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <> 0 then
+    if symUseBoxOctetView sym then
         emitBoxUnboxHelperPair emitDefs isPublic fnHdr "oview" "ov" "memref<?xi8, strided<[1], offset: ?>>" out st
     if st.[(stSlotIdx StateSlot.UseStdout)] <> 0 || st.[(stSlotIdx StateSlot.UseStderr)] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__phg_nl : memref<1xi8> = dense<[10]>\n"
@@ -1055,7 +1055,7 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         && (sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <> 0
             || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <> 0
             || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0
-            || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxOctetView] <> 0
+            || symUseBoxOctetView sym
             || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <> 0
             || sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <> 0
             || st.[(stSlotIdx StateSlot.UseBoxRef)] <> 0
@@ -3067,7 +3067,7 @@ let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
     let _sFn = sym.Core.Fn
     let _sLamMeta = sym.Ext.LamMeta
     let fo = fi
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     if (flags &&& (int FnFlag.Lambda)) <> 0 then
         let lamId = _sFn.Aux.[fo]
         if lamId >= 0 && lamId < SYM_LAM_META_CAP then
@@ -3102,7 +3102,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         let mutable a2 = 0
         while a2 < pCnt do
             if needEnv || a2 > 0 then emitStr out st ", "
-            emitMlirType sym out st ast.Ty.[ex.[pStart + a2]].Idx
+            emitMlirType sym out st (astEffTy ast (ex.[pStart + a2]))
             a2 <- a2 + 1
         emitStr out st ") -> "
         emitMlirType sym out st retTy
@@ -3152,7 +3152,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         let mutable a2 = 0
         while a2 < pCnt do
             if needEnv || a2 > 0 then emitStr out st ", "
-            emitMlirType sym out st ast.Ty.[ex.[pStart + a2]].Idx
+            emitMlirType sym out st (astEffTy ast (ex.[pStart + a2]))
             a2 <- a2 + 1
         emitStr out st ") -> "
         emitMlirType sym out st retTy
@@ -3210,18 +3210,18 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
                 let mutable fi = 0
                 while fi < fnCnt do
                     let fo = fi
-                    let flags = _sFn.Flags.[fo]
+                    let flags = (symEffFnFlags sym (fo))
                     let mutable isDirectLam = false
                     if (flags &&& (int FnFlag.Lambda)) <> 0 then
                         let lid = _sFn.Aux.[fo]
                         if lid >= 0 && lid < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
                             isDirectLam <- true
-                    if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[fo] = pCnt && _sFn.RetTy.[fo] = retTy then
+                    if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[fo] = pCnt && (symEffFnRetTy sym (fo)) = retTy then
                         let pStart = _sFn.ParamStart.[fo]
                         let mutable ok = true
                         let mutable pi = 0
                         while pi < pCnt && ok do
-                            let pty = ast.Ty.[ex.[pStart + pi]].Idx
+                            let pty = (astEffTy ast (ex.[pStart + pi]))
                             if pty <> phgFnParamTy sym so pi then ok <- false
                             pi <- pi + 1
                         if ok then

@@ -18,7 +18,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
     if nid < 0 || nid >= st.[(stSlotIdx StateSlot.AstCnt)] || depth > 32 then ()
     else
         let o = nid
-        let ty = ast.Ty.[o].Idx
+        let ty = (astEffTy ast (o))
         let w = if inLoop then 2 else 1
         match toNodeKind ((int ast.Kind.[o])) with
         | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet -> ()
@@ -120,7 +120,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
             scanFnConsts ast.F3.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
         | NodeKind.Let ->
             counts.[(ccCacheSlot ConstCacheSlot.I32Zero)] <- counts.[(ccCacheSlot ConstCacheSlot.I32Zero)] + w
-            if ast.F2.[o].Idx <> 0 && isMemRefTy sym ast.F5.[o] then
+            if ast.F2.[o].Idx <> 0 && isMemRefTy sym (astEffF5 ast o) then
                 counts.[(ccCacheSlot ConstCacheSlot.IdxBase)] <- counts.[(ccCacheSlot ConstCacheSlot.IdxBase)] + w
             scanFnConsts ast.F4.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
         | NodeKind.LetTup ->
@@ -147,7 +147,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
             if phgElidesCheck ast o then
                 scanFnConsts ast.F3.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
             else
-                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let effPred = astEffCheckPred ast o
                 scanFnConsts effPred inLoop src tok ast ex sym st counts (depth + 1)
                 scanFnConsts ast.F3.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
                 if ast.F4.[o].Idx >= 0 then scanFnConsts ast.F4.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
@@ -302,7 +302,7 @@ let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: TokenSoA) (ast: A
             st.[(stSlotIdx StateSlot.C2I64)] <- p2
 
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
-let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
+let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
     if nid >= 0 && depth < 64 then
@@ -311,8 +311,8 @@ let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (src: int 
         | NodeKind.ArrLit ->
             let s = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
-            if (ast.Aux.[o] &&& 4) <> 0 && (ast.Aux.[o] &&& 8) = 0 && cnt > 0 && ast.Ty.[o].Idx = (int PrimType.IntArr) then
-                ast.Aux.[o] <- ast.Aux.[o] ||| 8
+            if (ast.Aux.[o] &&& 4) <> 0 && o < emittedFlash.Length && not emittedFlash.[o] && cnt > 0 && astEffTy ast o = (int PrimType.IntArr) then
+                emittedFlash.[o] <- true
                 emitStr out st "  memref.global \"private\" constant @__clef_arr_"
                 emitInt out st nid
                 emitStr out st " : memref<"
@@ -328,111 +328,111 @@ let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (src: int 
             else
                 let mutable i = 0
                 while i < cnt do
-                    emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam src tok ast ex sym st out (depth + 1)
+                    emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                     i <- i + 1
         | NodeKind.Block | NodeKind.Tuple ->
             let s = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
             let mutable i = 0
             while i < cnt do
-                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                 i <- i + 1
         | NodeKind.Let ->
-            emitConstFlashArrGlobalsMode ast.F4.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F4.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.LetTup | NodeKind.EnumCast ->
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Lambda ->
             if not skipNestedLam then
-                emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.AssignVar | NodeKind.Unary ->
-            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Field | NodeKind.ArrLength | NodeKind.CeYield | NodeKind.TyAnnot | NodeKind.Eager ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Index | NodeKind.While ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Binop ->
-            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Check ->
-            let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+            let effPred = astEffCheckPred ast o
             if not (phgElidesCheck ast o) then
-                emitConstFlashArrGlobalsMode effPred skipNestedLam src tok ast ex sym st out (depth + 1)
-                emitConstFlashArrGlobalsMode ast.F4.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode effPred skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ast.F4.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.AssignField ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.AssignIdx | NodeKind.If | NodeKind.Slice ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.For ->
-            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-            emitConstFlashArrGlobalsMode ast.F5.[o] skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F2.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F3.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F5.[o] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
         | NodeKind.Match ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < cnt do
                 let armN = ex.[s + i]
-                emitConstFlashArrGlobalsMode ast.F2.[armN].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
-                emitConstFlashArrGlobalsMode ast.F3.[armN].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ast.F2.[armN].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ast.F3.[armN].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                 i <- i + 1
         | NodeKind.Call ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < cnt do
-                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                 i <- i + 1
         | NodeKind.Record ->
-            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F1.[o].Idx skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
             let s = ast.F2.[o].Idx
             let cnt = ast.F3.[o].Idx
             let mutable i = 0
             while i < cnt do
-                emitConstFlashArrGlobalsMode ex.[s + i * 2 + 1] skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ex.[s + i * 2 + 1] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                 i <- i + 1
         | NodeKind.ArrComp ->
-            emitConstFlashArrGlobalsMode ast.F5.[o] skipNestedLam src tok ast ex sym st out (depth + 1)
+            emitConstFlashArrGlobalsMode ast.F5.[o] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
             let s = ast.F1.[o].Idx
             let ckC = ast.F2.[o].Idx
             let vc = ast.F4.[o].Idx
             let cnt = arrCompExCount (toArrCompKind ckC) vc
             let mutable i = 0
             while i < cnt do
-                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam src tok ast ex sym st out (depth + 1)
+                emitConstFlashArrGlobalsMode ex.[s + i] skipNestedLam emittedFlash src tok ast ex sym st out (depth + 1)
                 i <- i + 1
         | _ -> ()
 
-let emitConstFlashArrGlobals (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
+let emitConstFlashArrGlobals (nid: int) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
-    emitConstFlashArrGlobalsMode nid false src tok ast ex sym st out depth
+    emitConstFlashArrGlobalsMode nid false emittedFlash src tok ast ex sym st out depth
 
 /// @spec-rule: rule.platform-bindings.backend-independent@0201
 let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     let cSymTok = _sFn.Aux.[fo]
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
     let retAbi = externRetAbiOf flags
-    let cArgCnt = if pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit) then 0 else pCnt
+    let cArgCnt = if pCnt = 1 && (astEffTy ast (ex.[pStart])) = (int PrimType.Unit) then 0 else pCnt
     emitStr out st "  func.func private @"
-    emitExternTargetSymName src (tokStart tok cSymTok + 1) (tokLen tok cSymTok - 2) cArgCnt pStart retAbi _sFn.RetTy.[fo] ast ex sym out st
+    emitExternTargetSymName src (tokStart tok cSymTok + 1) (tokLen tok cSymTok - 2) cArgCnt pStart retAbi (symEffFnRetTy sym (fo)) ast ex sym out st
     emitStr out st "("
     let mutable pi = 0
     while pi < cArgCnt do
         if pi > 0 then emitStr out st ", "
         let pn = ex.[pStart + pi]
-        emitAbiType sym out st ast.Ty.[pn].Idx ast.F3.[pn].Idx
+        emitAbiType sym out st (astEffTy ast (pn)) ast.F3.[pn].Idx
         pi <- pi + 1
-    if isExternMemRefRet sym retAbi _sFn.RetTy.[fo] then emitStr out st ") -> memref<?xi64>\n"
+    if isExternMemRefRet sym retAbi (symEffFnRetTy sym (fo)) then emitStr out st ") -> memref<?xi64>\n"
     else emitAbiRetSuffix out st retAbi
 
 let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
@@ -440,10 +440,10 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     let fo = fi
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
-    let retTy = _sFn.RetTy.[fo]
+    let retTy = (symEffFnRetTy sym (fo))
     emitStr out st "  func.func private "
     if hasFnFlag flags FnFlag.Extern then
         emitStr out st "@clef_"
@@ -470,7 +470,7 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
             while ci < eCapCnt do
                 let co = eCapStart + ci
                 if paramEmitted > 0 then emitStr out st ", "
-                emitCapParamMlirType sym out st ast _sCap.Ty.[co] _sCap.Flags.[co]
+                emitCapParamMlirType sym out st ast (symEffCapTy sym (co)) _sCap.Flags.[co]
                 paramEmitted <- paramEmitted + 1
                 ci <- ci + 1
         elif isEnvClosure then
@@ -480,7 +480,7 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
     while pi < pCnt do
         if paramEmitted > 0 then emitStr out st ", "
         let pn = ex.[pStart + pi]
-        emitMlirType sym out st ast.Ty.[pn].Idx
+        emitMlirType sym out st (astEffTy ast (pn))
         paramEmitted <- paramEmitted + 1
         pi <- pi + 1
     emitStr out st ") -> "
@@ -531,7 +531,7 @@ let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok
     decreases (ast.Kind.Length - depth)
     if pCnt = 0 || depth >= ast.Kind.Length || phgGetDispatchPlan phgNodes (nid + 1) <> int DispatchPlanKind.SelfTail then
         let raw = emitExpr nid 2 src tok ast ex stk sym strBuf st phgNodes out
-        let value = emitCoerce sym out st 2 raw ast.Ty.[nid].Idx retTy
+        let value = emitCoerce sym out st 2 raw (astEffTy ast (nid)) retTy
         emitStr out st "    func.return "
         emitSsa out st value
         emitStr out st " : "
@@ -576,11 +576,11 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     let fo = fi2
-    let flags = _sFn.Flags.[fo]
+    let flags = (symEffFnFlags sym (fo))
     let dn = _sFn.DeclNode.[fo]
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
-    let retTy = _sFn.RetTy.[fo]
+    let retTy = (symEffFnRetTy sym (fo))
     let isLam = (flags >>> 3) &&& 1
     let lamIdE = if isLam <> 0 then _sFn.Aux.[fo] else -1
     let mutable eCapStart = 0
@@ -610,7 +610,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             let co = eCapStart + ci
             let cOff = _sCap.Off.[co]
             let cLen = _sCap.Len.[co]
-            let cTy = _sCap.Ty.[co]
+            let cTy = (symEffCapTy sym (co))
             let cFl = _sCap.Flags.[co]
             if paramEmitted > 0 then emitStr out st ", "
             let cs = freshSsa st
@@ -637,7 +637,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
         if paramEmitted > 0 then emitStr out st ", "
         let pn = ex.[pStart + pi]
         let pnt = ast.F1.[pn].Idx
-        let pty = ast.Ty.[pn].Idx
+        let pty = (astEffTy ast (pn))
         let ps = freshSsa st
         emitSsa out st ps
         emitStr out st ": "
@@ -697,7 +697,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                 let co = eCapStart + ci
                 let cOff = _sCap.Off.[co]
                 let cLen = _sCap.Len.[co]
-                let cTy = _sCap.Ty.[co]
+                let cTy = (symEffCapTy sym (co))
                 let cFl = _sCap.Flags.[co]
                 let raw = emitLoadI64Slot out st 2 envParamSsa (1 + ci)
                 if (cFl &&& 1) <> 0 then
@@ -708,7 +708,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                     pushLocal sym st cOff cLen cTy v
                 ci <- ci + 1
             if (eLamFlags &&& (int LamFlag.Rec)) <> 0 && _sFn.NameLen.[fo] > 0 then
-                pushLocal sym st _sFn.NameOff.[fo] _sFn.NameLen.[fo] ast.Ty.[dn].Idx envParamSsa
+                pushLocal sym st _sFn.NameOff.[fo] _sFn.NameLen.[fo] (astEffTy ast (dn)) envParamSsa
         if fnNeedsGlobalMemo fi2 ast sym st then
             let gState = freshSsa st
             emitIndent out st 2
@@ -781,9 +781,9 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitIndent out st 2
             emitStr out st "} else {\n"
             let initN = if staticCell then ex.[ast.F2.[bodyN].Idx + 1] else bodyN
-            let initTy = if staticCell then ast.Ty.[initN].Idx else retTy
+            let initTy = if staticCell then (astEffTy ast (initN)) else retTy
             let bS0 = emitExpr initN 3 src tok ast ex stk sym strBuf st phgNodes out
-            let bS = emitCoerce sym out st 3 bS0 ast.Ty.[initN].Idx initTy
+            let bS = emitCoerce sym out st 3 bS0 (astEffTy ast (initN)) initTy
             let packed = emitPackToI64 sym out st 3 bS initTy
             emitIndent out st 3
             emitStr out st "memref.store "
@@ -850,12 +850,12 @@ let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
 /// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ntu.coeffects-preserved@0232
 let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
-    let flags = _sFn.Flags.[fi]
+    let flags = (symEffFnFlags sym (fi))
     let pStart = _sFn.ParamStart.[fi]
     let pCnt = _sFn.ParamCnt.[fi]
-    let retTy = _sFn.RetTy.[fi]
+    let retTy = (symEffFnRetTy sym (fi))
     let retAbi = externRetAbiOf flags
-    let isUnitParam0 = pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.Unit)
+    let isUnitParam0 = pCnt = 1 && (astEffTy ast (ex.[pStart])) = (int PrimType.Unit)
     let cParamCnt = if isUnitParam0 then 0 else pCnt
     let validRet =
         retAbi = (int AbiRetKind.Void) || retAbi = (int AbiRetKind.U8) || retAbi = (int AbiRetKind.I8)
@@ -876,7 +876,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
     while pi < cParamCnt do
         if pi > 0 then emitStr out st ", "
         let pn = ex.[pStart + pi]
-        let abiTag = paramAbiTag ast.F3.[pn].Idx
+        let abiTag = paramAbiTag (astEffParamAttr ast pn)
         let ps = freshSsa st
         paramSsas.[pi] <- ps
         paramTags.[pi] <- abiTag
@@ -940,7 +940,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
     let mutable ti = 0
     while ti < pCnt do
         if ti > 0 then emitStr out st ", "
-        emitMlirType sym out st ast.Ty.[ex.[pStart + ti]].Idx
+        emitMlirType sym out st (astEffTy ast (ex.[pStart + ti]))
         ti <- ti + 1
     emitStr out st ") -> "
     emitMlirType sym out st retTy
@@ -1006,8 +1006,8 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         let fo = entryFi
         let pStart = _sFn.ParamStart.[fo]
         let pCnt = _sFn.ParamCnt.[fo]
-        let retTy = _sFn.RetTy.[fo]
-        let takesArgv = pCnt = 1 && ast.Ty.[ex.[pStart]].Idx = (int PrimType.StrArr)
+        let retTy = (symEffFnRetTy sym (fo))
+        let takesArgv = pCnt = 1 && (astEffTy ast (ex.[pStart])) = (int PrimType.StrArr)
         st.[(stSlotIdx StateSlot.Ssa)] <- 0
         let eagerFns : int array = Array.zeroCreate (if fnCnt > 0 then fnCnt else 1)
         let eagerCnt = collectEagerGlobalsSorted sym st eagerFns
@@ -1016,7 +1016,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
             let mutable ei0 = 0
             while ei0 < eagerCnt do
                 let efi = eagerFns.[ei0]
-                let eRetTy = _sFn.RetTy.[efi]
+                let eRetTy = (symEffFnRetTy sym (efi))
                 let es = freshSsa st
                 emitStr out st "    "
                 emitSsa out st es
@@ -1054,7 +1054,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
             let mutable ei1 = 0
             while ei1 < eagerCnt do
                 let efi = eagerFns.[ei1]
-                let eRetTy = _sFn.RetTy.[efi]
+                let eRetTy = (symEffFnRetTy sym (efi))
                 let es = freshSsa st
                 emitStr out st "    "
                 emitSsa out st es
@@ -1090,7 +1090,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         let skipScriptBits = (int FnFlag.Extern) ||| (int FnFlag.Lambda) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl) ||| (int FnFlag.JsExtern) ||| (int FnFlag.Eager)
         let mutable afi = 0
         while entryFi = -2 && afi < fnCnt && scriptCnt < scriptFns.Length do
-            let afl = _sFn.Flags.[afi]
+            let afl = (symEffFnFlags sym (afi))
             if _sFn.ParamCnt.[afi] = 0 && (afl &&& skipScriptBits) = 0 && _sFn.NameLen.[afi] = 1 && bytesEqLit src _sFn.NameOff.[afi] 1 "_" then
                 scriptFns.[scriptCnt] <- afi
                 scriptCnt <- scriptCnt + 1
@@ -1110,7 +1110,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         let mutable eiS = 0
         while eiS < scriptCnt do
             let efi = scriptFns.[eiS]
-            let eRetTy = _sFn.RetTy.[efi]
+            let eRetTy = (symEffFnRetTy sym (efi))
             let es = freshSsa st
             emitStr out st "    "
             emitSsa out st es
@@ -1128,7 +1128,7 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
 let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
-    let _sMatchPlan = sym.Ext.MatchPlan
+    let _sMatchPlan = sym.Work.MatchPlan
     let t4f = st.[(stSlotIdx StateSlot.T4Flags)]
     if t4f <> 0 then
         emitStr out st "module attributes { "
@@ -1148,7 +1148,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     let mutable needBzeroDecl = false
     let mutable fi = 0
     while fi < fnCnt do
-        let flags = _sFn.Flags.[fi]
+        let flags = (symEffFnFlags sym (fi))
         if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.JsExtern) && not (hasFnFlag flags FnFlag.JsBridge) then
             if externNeedsExplicitBzero fi ast ex sym then
                 needBzeroDecl <- true
@@ -1177,7 +1177,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
         emitStr out st "0]>\n"
         si <- si + 1
     // Emit settled PHG MatchDispatch constant LUT globals (DP_LUT_O1 & arm-index DP_INDEX_SWITCH)
-    let mpCnt = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
+    let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
     let mutable mpi = 0
     while mpi < mpCnt && mpi < SYM_MATCH_PLAN_CAP do
         let po = mpi
@@ -1186,7 +1186,8 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
         if mpk = (int DispatchPlanKind.LutO1) || (mpk = (int DispatchPlanKind.IndexSwitch) && (mpAux &&& (int MatchPlanFlag.ArmLut)) <> 0) then
             let lutOff = _sMatchPlan.Mask.[po]
             let spanLen = mpAux >>> 2
-            if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP then
+            let mLut = sym.Work.MatchLut
+            if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP && lutOff + spanLen <= mLut.Length then
                 emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                 emitInt out st mpi
                 emitStr out st " : memref<"
@@ -1194,26 +1195,30 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
                 emitStr out st "xi64> = dense<["
                 let mutable li = 0
                 while li < spanLen do
+                    invariant (0 <= li && li <= spanLen)
+                    decreases (spanLen - li)
                     if li > 0 then emitStr out st ", "
-                    emitInt out st sym.Raw.[(symSlot SymRegion.MatchLutBase) + lutOff + li]
+                    let idx = lutOff + li
+                    if idx >= 0 && idx < mLut.Length then emitInt out st mLut.[idx]
                     li <- li + 1
                 emitStr out st "]>\n"
         mpi <- mpi + 1
     // Emit constant flash globals for reachable non-erased immutable scalar int array literals
+    let emittedFlash : bool array = Array.zeroCreate (max 1 ast.Kind.Length)
     let mutable cfi = 0
     while cfi < fnCnt do
-        let cflags = _sFn.Flags.[cfi]
+        let cflags = symEffFnFlags sym cfi
         if not (hasFnFlag cflags FnFlag.Unreachable) && not (hasFnFlag cflags FnFlag.Extern) && not (hasFnFlag cflags FnFlag.Erased) && not (hasFnFlag cflags FnFlag.GenericTmpl) then
             let cdn = _sFn.DeclNode.[cfi]
             if cdn >= 0 then
-                emitConstFlashArrGlobals ast.F5.[cdn] src tok ast ex sym st out 0
+                emitConstFlashArrGlobals ast.F5.[cdn] emittedFlash src tok ast ex sym st out 0
         cfi <- cfi + 1
     // Emit static `.bss` array globals and call-by-need memoization globals for 0-parameter module bindings
     let mutable mgi = 0
     while mgi < fnCnt do
         let staticK = phgStaticArrK mgi ast sym phgNodes
         if staticK > 0 then
-            let cbG = containerStorageBits sym _sFn.RetTy.[mgi]
+            let cbG = containerStorageBits sym (symEffFnRetTy sym (mgi))
             emitStr out st "  memref.global \"private\" @__clef_static_arr_"
             emitInt out st mgi
             emitStr out st " : memref<"
@@ -1232,7 +1237,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     // Emit every top-level function, nested-module function, lifted lambda & extern wrapper
     let mutable fi2 = 0
     while fi2 < fnCnt do
-        let flags = _sFn.Flags.[fi2]
+        let flags = (symEffFnFlags sym (fi2))
         if hasFnFlag flags FnFlag.Unreachable then
             // Soft-delete Reachable bitset dead-function elision (dense SoA indices preserved!)
             ()
@@ -1337,7 +1342,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
         fnCgu.[fi] <- chosen
         cguNext.[fi] <- off
         if fi < _sFn.Flags.Length then
-            let fl = _sFn.Flags.[fi]
+            let fl = (symEffFnFlags sym (fi))
             if hasFnFlag fl FnFlag.Extern && not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.JsExtern) && not (hasFnFlag fl FnFlag.JsBridge) && extCnt < externFns.Length then
                 externFns.[extCnt] <- fi
                 extCnt <- extCnt + 1
@@ -1434,7 +1439,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
         fnCgu.[rfi] <- g
         cguNext.[rfi] <- -1
         if rfi < _sFn.Flags.Length && g >= 0 && g <= rtCgu && g < cguOwnedCnt.Length && g < cguHead.Length then
-            let fl = _sFn.Flags.[rfi]
+            let fl = (symEffFnFlags sym (rfi))
             if not (hasFnFlag fl FnFlag.Unreachable) && not (hasFnFlag fl FnFlag.Erased) && not (hasFnFlag fl FnFlag.GenericTmpl) then
                 cguOwnedCnt.[g] <- cguOwnedCnt.[g] + 1
                 cguNext.[rfi] <- cguHead.[g]
@@ -1448,7 +1453,7 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
         overflowFlag.[0] <- 1
     elif nid >= 0 && nid < ast.Kind.Length then
         let o = nid
-        let ty = ast.Ty.[o].Idx
+        let ty = (astEffTy ast (o))
         if ty >= (int TypeRange.FnBase) && ty < (int TypeRange.TvarBase) then
             let sid = ty - (int TypeRange.FnBase)
             if sid >= 0 && sid < usedSig.Length then usedSig.[sid] <- 1
@@ -1555,7 +1560,7 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
             mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
         | NodeKind.Check ->
             if not (phgElidesCheck ast o) then
-                let effPred = if ast.F5.[o] > 0 then ast.F5.[o] - 1 else ast.F2.[o].Idx
+                let effPred = astEffCheckPred ast o
                 mlMarkCguRefs effPred src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
                 mlMarkCguRefs ast.F4.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
             mlMarkCguRefs ast.F3.[o].Idx src tok ast ex sym st phgNodes usedStr usedLut usedFn usedSig overflowFlag (depth + 1)
@@ -1609,7 +1614,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
     let _sStr = sym.Core.Str
     let _sFnSig = sym.Core.FnSig
     let _sLamMeta = sym.Ext.LamMeta
-    let _sMatchPlan = sym.Ext.MatchPlan
+    let _sMatchPlan = sym.Work.MatchPlan
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let isRtCgu = cguIdx = fileCnt
     let ownedCnt = cguOwnedCnt.[cguIdx]
@@ -1649,14 +1654,14 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         else
             let mutable curE = cguHead.[cguIdx]
             while curE >= 0 && curE < cguNext.Length do
-                if curE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[curE] FnFlag.Extern then
+                if curE < _sFn.Flags.Length && hasFnFlag (symEffFnFlags sym (curE)) FnFlag.Extern then
                     if externNeedsExplicitBzero curE ast ex sym then
                         needCguBzero <- true
                     let cFi = findCanonicalExternFi curE src tok sym
                     let mutable dupPrev = false
                     let mutable scanE = cguHead.[cguIdx]
                     while scanE >= 0 && scanE < curE && scanE < cguNext.Length && not dupPrev do
-                        if scanE < _sFn.Flags.Length && hasFnFlag _sFn.Flags.[scanE] FnFlag.Extern && externCSymEq scanE curE src tok sym then
+                        if scanE < _sFn.Flags.Length && hasFnFlag (symEffFnFlags sym (scanE)) FnFlag.Extern && externCSymEq scanE curE src tok sym then
                             dupPrev <- true
                         let nxtS = cguNext.[scanE]
                         scanE <- if nxtS > scanE then nxtS else -1
@@ -1668,13 +1673,13 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
             emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
         let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
-        let mpCnt = sym.Raw.[(symSlot SymRegion.MatchPlanCnt)]
+        let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
         let sigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
         let overflowFlag : int array = Array.zeroCreate 1
         let mutable curM = cguHead.[cguIdx]
         while curM >= 0 && curM < cguNext.Length do
             if curM < _sFn.Flags.Length then
-                let mfl = _sFn.Flags.[curM]
+                let mfl = (symEffFnFlags sym (curM))
                 if not (hasFnFlag mfl FnFlag.Extern) then
                     let dn = _sFn.DeclNode.[curM]
                     if dn >= 0 && dn < ast.Kind.Length then
@@ -1701,18 +1706,18 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                     let retTy = _sFnSig.RetTy.[sigId]
                     let mutable sfi = 0
                     while sfi < fnCnt && sfi < usedFn.Length do
-                        let flags = _sFn.Flags.[sfi]
+                        let flags = (symEffFnFlags sym (sfi))
                         let mutable isDirectLam = false
                         if (flags &&& (int FnFlag.Lambda)) <> 0 then
                             let lid = _sFn.Aux.[sfi]
                             if lid >= 0 && lid < SYM_LAM_META_CAP && (_sLamMeta.Flags.[lid] &&& (int LamFlag.Direct)) <> 0 then
                                 isDirectLam <- true
-                        if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[sfi] = pCnt && _sFn.RetTy.[sfi] = retTy then
+                        if not isDirectLam && not (hasFnFlag flags FnFlag.Extern) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.GenericTmpl) && _sFn.ParamCnt.[sfi] = pCnt && (symEffFnRetTy sym (sfi)) = retTy then
                             let pStart = _sFn.ParamStart.[sfi]
                             let mutable ok = true
                             let mutable pi = 0
                             while pi < pCnt && ok do
-                                let pty = ast.Ty.[ex.[pStart + pi]].Idx
+                                let pty = (astEffTy ast (ex.[pStart + pi]))
                                 if pty <> phgFnParamTy sym sigId pi then ok <- false
                                 pi <- pi + 1
                             if ok then usedFn.[sfi] <- 1
@@ -1733,7 +1738,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         while dfi < fnCnt && dfi < fnCgu.Length && dfi < usedFn.Length do
             if usedFn.[dfi] <> 0 then
                 if fnCgu.[dfi] <> cguIdx then
-                    let dfl = _sFn.Flags.[dfi]
+                    let dfl = (symEffFnFlags sym (dfi))
                     if not (hasFnFlag dfl FnFlag.Unreachable) && not (hasFnFlag dfl FnFlag.Erased) && not (hasFnFlag dfl FnFlag.GenericTmpl) then
                         emitFnDecl dfi src ast ex sym st out
                 usedFn.[dfi] <- 0
@@ -1766,7 +1771,8 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                 if mpk = (int DispatchPlanKind.LutO1) || (mpk = (int DispatchPlanKind.IndexSwitch) && (mpAux &&& (int MatchPlanFlag.ArmLut)) <> 0) then
                     let lutOff = _sMatchPlan.Mask.[mpi]
                     let spanLen = mpAux >>> 2
-                    if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP then
+                    let mLut = sym.Work.MatchLut
+                    if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= SYM_MATCH_LUT_CAP && lutOff + spanLen <= mLut.Length then
                         emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                         emitInt out st mpi
                         emitStr out st " : memref<"
@@ -1774,23 +1780,27 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
                         emitStr out st "xi64> = dense<["
                         let mutable li = 0
                         while li < spanLen do
+                            invariant (0 <= li && li <= spanLen)
+                            decreases (spanLen - li)
                             if li > 0 then emitStr out st ", "
-                            emitInt out st sym.Raw.[(symSlot SymRegion.MatchLutBase) + lutOff + li]
+                            let idx = lutOff + li
+                            if idx >= 0 && idx < mLut.Length then emitInt out st mLut.[idx]
                             li <- li + 1
                         emitStr out st "]>\n"
                 usedLut.[mpi] <- 0
             mpi <- mpi + 1
         // Emit constant flash array globals for functions owned by this CGU (each lambda handled in its own CGU)
         let mutable curC = cguHead.[cguIdx]
+        let emittedFlashCgu : bool array = Array.zeroCreate (max 1 ast.Kind.Length)
         while curC >= 0 && curC < cguNext.Length do
             if curC < _sFn.Flags.Length then
-                let cflags = _sFn.Flags.[curC]
+                let cflags = symEffFnFlags sym curC
                 if not (hasFnFlag cflags FnFlag.Extern) then
                     let cdn = _sFn.DeclNode.[curC]
                     if cdn >= 0 then
                         let isLam = (cflags >>> 3) &&& 1
                         let bodyN = if isLam <> 0 then ast.F3.[cdn].Idx else ast.F5.[cdn]
-                        emitConstFlashArrGlobalsMode bodyN true src tok ast ex sym st out 0
+                        emitConstFlashArrGlobalsMode bodyN true emittedFlashCgu src tok ast ex sym st out 0
             let nxtC = cguNext.[curC]
             curC <- if nxtC > curC then nxtC else -1
         // Emit static `.bss` array globals and memoization globals for functions owned by this CGU
@@ -1798,7 +1808,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         while curG >= 0 && curG < cguNext.Length do
             let staticK = phgStaticArrK curG ast sym phgNodes
             if staticK > 0 then
-                let cbG = containerStorageBits sym _sFn.RetTy.[curG]
+                let cbG = containerStorageBits sym (symEffFnRetTy sym (curG))
                 emitStr out st "  memref.global \"private\" @__clef_static_arr_"
                 emitInt out st curG
                 emitStr out st " : memref<"
@@ -1819,7 +1829,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         let mutable curF = cguHead.[cguIdx]
         while curF >= 0 && curF < cguNext.Length do
             if curF < _sFn.Flags.Length then
-                let flags = _sFn.Flags.[curF]
+                let flags = (symEffFnFlags sym (curF))
                 if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge then
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 elif hasFnFlag flags FnFlag.Extern then
