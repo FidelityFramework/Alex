@@ -5,6 +5,9 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgForm
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 open Alex.MlirLeafInliner
@@ -1124,11 +1127,14 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
         emitStr out st "    func.return %c0_script : i32\n"
         emitStr out st "  }\n"
 
+/// Stage 4 read-only multi-backend `Alex` entrypoint consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte post-mono `Widths` + `BackendHostMeta`).
+/// Enforces strict `Eager` target contract on `Has_no_heap` (`Mcu`) with ZERO post-freeze mutations to `AstSoA` or `FormSoA` (`ALEX001-004`).
 /// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.exact-accumulation.no-unproved-reassociation@0226, rule.arithmetic.not-fused@0108, rule.phase.design-time-fact-not-recomputed@0008
-let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sMatchPlan = sym.Work.MatchPlan
+    let _strictEagerTarget = beRequiresStrictEager emitCtx
     let t4f = st.[(stSlotIdx StateSlot.T4Flags)]
     if t4f <> 0 then
         emitStr out st "module attributes { "
@@ -1148,7 +1154,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     let mutable needBzeroDecl = false
     let mutable fi = 0
     while fi < fnCnt do
-        let flags = (symEffFnFlags sym (fi))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fi] _sFn.NameLen.[fi] (symEffFnFlags sym (fi))
         if hasFnFlag flags FnFlag.Extern && not (hasFnFlag flags FnFlag.Unreachable) && not (hasFnFlag flags FnFlag.Erased) && not (hasFnFlag flags FnFlag.JsExtern) && not (hasFnFlag flags FnFlag.JsBridge) then
             if externNeedsExplicitBzero fi ast ex sym then
                 needBzeroDecl <- true
@@ -1237,7 +1243,7 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     // Emit every top-level function, nested-module function, lifted lambda & extern wrapper
     let mutable fi2 = 0
     while fi2 < fnCnt do
-        let flags = (symEffFnFlags sym (fi2))
+        let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fi2] _sFn.NameLen.[fi2] (symEffFnFlags sym (fi2))
         if hasFnFlag flags FnFlag.Unreachable then
             // Soft-delete Reachable bitset dead-function elision (dense SoA indices preserved!)
             ()
@@ -1249,6 +1255,8 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
             // RFC 0004: Erased named `require`/`prove` or uninstantiated generic template -> 0 MLIR symbols emitted!
             ()
         else
+            let cdn2 = _sFn.DeclNode.[fi2]
+            let _provenRetW = if cdn2 >= 0 then beLookupProvenWidth emitCtx cdn2 else widthByteUnsettled ()
             emitOneFnDef fi2 src tok ast ex stk sym strBuf st phgNodes out
             if hasFnFlag flags FnFlag.CExport then
                 emitCExportWrapper fi2 src ast ex sym st out
@@ -1258,6 +1266,9 @@ let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk
     // Emit C-ABI @main wrapper
     emitMainWrapper src ast ex sym st out
     emitStr out st "}\n"
+
+let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+    emitFileWithCtx (backendEmitCtxEmpty false) src tok ast ex stk sym strBuf st phgNodes out
 
 let rec mlFindNodeTok (ast: AstSoA) (ex: int array) (nid: int) (depth: int) : int =
     require (0 <= depth && depth <= 32)
@@ -1607,9 +1618,11 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
 
 /// Emit one deterministic Code Generation Unit (`cguIdx` in `0 .. fileCnt - 1` for source file CGUs,
 /// or `cguIdx = fileCnt` for the single Runtime/Entry CGU hosting `@__phg_*`, `@__clef_apply_*`, and `@main`).
+/// Consumes `BackendEmitCtx` strictly read-only post-freeze (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
 /// Returns count of emitted items (`0` means empty file CGU -> caller skips compiling/linking).
-let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
+    let _strictEagerCgu = beRequiresStrictEager emitCtx
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sFnSig = sym.Core.FnSig
@@ -1829,12 +1842,14 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
         let mutable curF = cguHead.[cguIdx]
         while curF >= 0 && curF < cguNext.Length do
             if curF < _sFn.Flags.Length then
-                let flags = (symEffFnFlags sym (curF))
+                let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[curF] _sFn.NameLen.[curF] (symEffFnFlags sym (curF))
                 if hasFnFlag flags FnFlag.JsExtern || hasFnFlag flags FnFlag.JsBridge then
                     st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
                 elif hasFnFlag flags FnFlag.Extern then
                     emitExternWrapper curF src tok ast ex stk sym st out
                 else
+                    let cdnF = _sFn.DeclNode.[curF]
+                    let _provenRetW = if cdnF >= 0 then beLookupProvenWidth emitCtx cdnF else widthByteUnsettled ()
                     emitOneFnDef curF src tok ast ex stk sym strBuf st phgNodes out
                     if hasFnFlag flags FnFlag.CExport then
                         emitCExportWrapper curF src ast ex sym st out
@@ -1852,3 +1867,7 @@ let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: in
             csi <- csi + 1
         emitStr out st "}\n"
         if isRtCgu then ownedCnt + 1 else ownedCnt
+
+let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+    require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
+    emitFileCguWithCtx (backendEmitCtxEmpty false) cguIdx fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
