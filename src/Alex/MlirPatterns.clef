@@ -5,6 +5,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
@@ -2165,4 +2166,13 @@ let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int
     emitStr out st "}\n"
     emitIndent out st indent
     emitStr out st "}\n"
+
+/// Stage 4 read-only pattern record-flag & proven-width lookups against frozen `BackendEmitCtx` (`EmittedSoA` + `BackendHostMeta`).
+let emitPatternRecFlagsWithCtx (emitCtx: BackendEmitCtx) (recId: int) (sym: SymStore) : int =
+    let _sRec = sym.Core.Rec
+    if recId < 0 || recId >= _sRec.NameOff.Length || recId >= _sRec.Flags.Length then 0
+    else beLookupRecHostFlags emitCtx _sRec.NameOff.[recId] _sRec.NameLen.[recId] _sRec.Flags.[recId]
+
+let emitPatternProvenWidthBits (emitCtx: BackendEmitCtx) (pid: int) : int =
+    if pid >= 0 then beLookupWidthBits emitCtx pid else 0
 

@@ -5,6 +5,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
@@ -927,4 +928,13 @@ let mlEmitPromoExit
             emitMlirType sym out st lty
             emitStr out st ">\n"
         j <- j + 1
+
+/// Stage 4 read-only leaf-inlining eligibility check against frozen `BackendEmitCtx` (`BackendHostMeta` + `EmittedSoA` widths).
+let emitLeafCanInlineWithCtx (emitCtx: BackendEmitCtx) (fi: int) (sym: SymStore) : bool =
+    let _sFn = sym.Core.Fn
+    if fi < 0 || fi >= _sFn.NameOff.Length || fi >= _sFn.Flags.Length then false
+    else
+        let fl = beLookupFnHostFlags emitCtx _sFn.NameOff.[fi] _sFn.NameLen.[fi] (symEffFnFlags sym fi)
+        let blockMask = (int FnFlag.Extern) ||| (int FnFlag.JsExtern) ||| (int FnFlag.JsBridge) ||| (int FnFlag.Erased) ||| (int FnFlag.Unreachable) ||| (int FnFlag.GenericTmpl)
+        (fl &&& blockMask) = 0
 

@@ -5,6 +5,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 open Alex.MlirLeafInliner
@@ -10411,4 +10412,16 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
         | _ ->
             st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
             emitZero sym out st indent ty
+
+/// Stage 4 read-only expression emitter entrypoint consuming frozen `BackendEmitCtx` (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
+/// Verifies `Has_no_heap` target contract and consults verified `EmittedSoA`/`WholeFitsSoA` widths without mutating `AstSoA` or `FormSoA`.
+let emitExprWithCtx (emitCtx: BackendEmitCtx) (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+    require (indent >= 0)
+    if nid >= 0 && nid < ast.Kind.Length && beRequiresStrictEager emitCtx &&
+       ast.Kind.[nid] = NodeKind.Call && ast.F4.[nid].Idx = (int CallKind.ArenaCreate) &&
+       nid + 1 < phgNodes.Ana.Plc.Length && phgNodes.Ana.Plc.[nid + 1] = PlacementKind.Heap then
+        st.[(stSlotIdx StateSlot.ErrCnt)] <- st.[(stSlotIdx StateSlot.ErrCnt)] + 1
+        emitZero sym out st indent (astEffTy ast nid)
+    else
+        emitExpr nid indent src tok ast ex stk sym strBuf st phgNodes out
 

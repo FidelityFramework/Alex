@@ -574,12 +574,12 @@ let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.saturation.projection@0239, rule.placement.general-four-point-lattice@0225, rule.startup.lazy-by-default@0206
-let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
     let fo = fi2
-    let flags = (symEffFnFlags sym (fo))
+    let flags = beLookupFnHostFlags emitCtx _sFn.NameOff.[fo] _sFn.NameLen.[fo] (symEffFnFlags sym (fo))
     let dn = _sFn.DeclNode.[fo]
     let pStart = _sFn.ParamStart.[fo]
     let pCnt = _sFn.ParamCnt.[fo]
@@ -712,7 +712,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
                 ci <- ci + 1
             if (eLamFlags &&& (int LamFlag.Rec)) <> 0 && _sFn.NameLen.[fo] > 0 then
                 pushLocal sym st _sFn.NameOff.[fo] _sFn.NameLen.[fo] (astEffTy ast (dn)) envParamSsa
-        if fnNeedsGlobalMemo fi2 ast sym st then
+        if beAllowsCallByNeed emitCtx && fnNeedsGlobalMemo fi2 ast sym st then
             let gState = freshSsa st
             emitIndent out st 2
             emitSsa out st gState
@@ -785,7 +785,7 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
             emitStr out st "} else {\n"
             let initN = if staticCell then ex.[ast.F2.[bodyN].Idx + 1] else bodyN
             let initTy = if staticCell then (astEffTy ast (initN)) else retTy
-            let bS0 = emitExpr initN 3 src tok ast ex stk sym strBuf st phgNodes out
+            let bS0 = emitExprWithCtx emitCtx initN 3 src tok ast ex stk sym strBuf st phgNodes out
             let bS = emitCoerce sym out st 3 bS0 (astEffTy ast (initN)) initTy
             let packed = emitPackToI64 sym out st 3 bS initTy
             emitIndent out st 3
@@ -835,6 +835,9 @@ let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: 
     st.[(stSlotIdx StateSlot.C0I32)] <- 0
     st.[(stSlotIdx StateSlot.LocCnt)] <- 0
     st.[(stSlotIdx StateSlot.CurMod)] <- -1
+
+let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+    emitOneFnDefWithCtx (backendEmitCtxEmpty false) fi2 src tok ast ex stk sym strBuf st phgNodes out
 
 let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
     if abiTag = 1 || abiTag = 2 then emitStr out st "i32"; true
@@ -1134,7 +1137,6 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sMatchPlan = sym.Work.MatchPlan
-    let _strictEagerTarget = beRequiresStrictEager emitCtx
     let t4f = st.[(stSlotIdx StateSlot.T4Flags)]
     if t4f <> 0 then
         emitStr out st "module attributes { "
@@ -1148,7 +1150,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
         emitStr out st " } {\n"
     else
         emitStr out st "module {\n"
-    emitRuntimeHelpers sym st out
+    emitRuntimeHelpersWithCtx emitCtx sym st out
     // Emit deduplicated extern C function declarations (BUG-061)
     let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
     let mutable needBzeroDecl = false
@@ -1213,13 +1215,13 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
     let emittedFlash : bool array = Array.zeroCreate (max 1 ast.Kind.Length)
     let mutable cfi = 0
     while cfi < fnCnt do
-        let cflags = symEffFnFlags sym cfi
+        let cflags = beLookupFnHostFlags emitCtx _sFn.NameOff.[cfi] _sFn.NameLen.[cfi] (symEffFnFlags sym cfi)
         if not (hasFnFlag cflags FnFlag.Unreachable) && not (hasFnFlag cflags FnFlag.Extern) && not (hasFnFlag cflags FnFlag.Erased) && not (hasFnFlag cflags FnFlag.GenericTmpl) then
             let cdn = _sFn.DeclNode.[cfi]
             if cdn >= 0 then
                 emitConstFlashArrGlobals ast.F5.[cdn] emittedFlash src tok ast ex sym st out 0
         cfi <- cfi + 1
-    // Emit static `.bss` array globals and call-by-need memoization globals for 0-parameter module bindings
+    // Emit static `.bss` array globals and call-by-need memoization globals for 0-parameter module bindings (never on Has_no_heap)
     let mutable mgi = 0
     while mgi < fnCnt do
         let staticK = phgStaticArrK mgi ast sym phgNodes
@@ -1232,7 +1234,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
             emitStr out st "x"
             emitStr out st (emitIntWidthStr cbG)
             emitStr out st "> = dense<0>\n"
-        elif fnNeedsGlobalMemo mgi ast sym st then
+        elif beAllowsCallByNeed emitCtx && fnNeedsGlobalMemo mgi ast sym st then
             emitStr out st "  memref.global \"private\" @__clef_memo_state_"
             emitInt out st mgi
             emitStr out st " : memref<1xi8> = dense<0>\n"
@@ -1255,9 +1257,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
             // RFC 0004: Erased named `require`/`prove` or uninstantiated generic template -> 0 MLIR symbols emitted!
             ()
         else
-            let cdn2 = _sFn.DeclNode.[fi2]
-            let _provenRetW = if cdn2 >= 0 then beLookupProvenWidth emitCtx cdn2 else widthByteUnsettled ()
-            emitOneFnDef fi2 src tok ast ex stk sym strBuf st phgNodes out
+            emitOneFnDefWithCtx emitCtx fi2 src tok ast ex stk sym strBuf st phgNodes out
             if hasFnFlag flags FnFlag.CExport then
                 emitCExportWrapper fi2 src ast ex sym st out
         fi2 <- fi2 + 1
@@ -1622,7 +1622,6 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
 /// Returns count of emitted items (`0` means empty file CGU -> caller skips compiling/linking).
 let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
     require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
-    let _strictEagerCgu = beRequiresStrictEager emitCtx
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sFnSig = sym.Core.FnSig
@@ -1650,7 +1649,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
         else
             emitStr out st "module {\n"
         // Runtime/Entry CGU defines public runtime helpers & shared boxing tables; File CGUs emit private declarations only
-        emitRuntimeHelpersMode isRtCgu isRtCgu sym st out
+        emitRuntimeHelpersModeWithCtx emitCtx isRtCgu isRtCgu sym st out
         // Extern C declarations: Runtime/Entry CGU declares ALL reachable externs (so platform stubs emit once);
         // File CGUs declare only externs whose wrappers live in this CGU.
         let mutable needCguBzero = false
@@ -1829,7 +1828,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
                 emitStr out st "x"
                 emitStr out st (emitIntWidthStr cbG)
                 emitStr out st "> = dense<0>\n"
-            elif fnNeedsGlobalMemo curG ast sym st then
+            elif beAllowsCallByNeed emitCtx && fnNeedsGlobalMemo curG ast sym st then
                 emitStr out st "  memref.global \"private\" @__clef_memo_state_"
                 emitInt out st curG
                 emitStr out st " : memref<1xi8> = dense<0>\n"
@@ -1848,9 +1847,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
                 elif hasFnFlag flags FnFlag.Extern then
                     emitExternWrapper curF src tok ast ex stk sym st out
                 else
-                    let cdnF = _sFn.DeclNode.[curF]
-                    let _provenRetW = if cdnF >= 0 then beLookupProvenWidth emitCtx cdnF else widthByteUnsettled ()
-                    emitOneFnDef curF src tok ast ex stk sym strBuf st phgNodes out
+                    emitOneFnDefWithCtx emitCtx curF src tok ast ex stk sym strBuf st phgNodes out
                     if hasFnFlag flags FnFlag.CExport then
                         emitCExportWrapper curF src ast ex sym st out
             let nxtF = cguNext.[curF]

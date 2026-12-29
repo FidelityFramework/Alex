@@ -5,6 +5,7 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgFswStores
 open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
@@ -3061,6 +3062,15 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
 
 let emitRuntimeHelpers (sym: SymStore) (st: int array) (out: int array) : unit =
     emitRuntimeHelpersMode true false sym st out
+
+/// Stage 4 read-only runtime-helper emitter consuming `BackendEmitCtx`:
+/// enforces strict `Has_no_heap` contract (`beAllowsHeapRuntime emitCtx`) so freestanding MCU targets never emit heap-allocating runtime helpers.
+let emitRuntimeHelpersModeWithCtx (emitCtx: BackendEmitCtx) (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: int array) : unit =
+    if beAllowsHeapRuntime emitCtx then
+        emitRuntimeHelpersMode emitDefs isPublic sym st out
+
+let emitRuntimeHelpersWithCtx (emitCtx: BackendEmitCtx) (sym: SymStore) (st: int array) (out: int array) : unit =
+    emitRuntimeHelpersModeWithCtx emitCtx true false sym st out
 
 let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
     let _sFn = sym.Core.Fn

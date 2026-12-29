@@ -5,6 +5,8 @@ open Fidelity.PHG.PhgSoaLayout
 open Fidelity.PHG.PhgByteHelpers
 open Fidelity.PHG.PhgPhysicalStores
 open Fidelity.PHG.PhgCsrGraph
+open Fidelity.PHG.PhgCertEmitted
+open Fidelity.PHG.PhgFswStores
 
 // =========================================================================
 // 7. Phase 4: Portable MLIR Emitter (`func`, `arith`, `scf`, `memref`)
@@ -25,6 +27,8 @@ let literal CC_SLOT_CNT = 23
 signature
     val mlirRepTy (sym: SymStore) (ty: int) : int
     val emitIntWidthStr (cb: int) : string
+    val emitProvenIntWidthStr (emitCtx: BackendEmitCtx) (astNode: int) (fallbackBits: int) : string
+    val beAllowsHeapRuntime (emitCtx: BackendEmitCtx) : bool
     val isMemRefTy (sym: SymStore) (ty: int) : bool
     val emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit
     val isUnsignedTy (sym: SymStore) (ty: int) : bool
@@ -89,6 +93,15 @@ module MlirByteWriterImpl =
         elif cb = 16 then "i16"
         elif cb = 32 then "i32"
         else "i64"
+
+    let emitProvenIntWidthStr (emitCtx: BackendEmitCtx) (astNode: int) (fallbackBits: int) : string =
+        let pw = if astNode >= 0 then beLookupWidthBits emitCtx astNode else 0
+        let bits = if pw > 0 && pw <= 64 then pw else fallbackBits
+        if bits = 1 then "i1"
+        else emitIntWidthStr bits
+
+    let beAllowsHeapRuntime (emitCtx: BackendEmitCtx) : bool =
+        not (beRequiresStrictEager emitCtx)
 
     let isI64MemRefTy (sym: SymStore) (ty: int) : bool =
         phgIsI64MemRefTy sym ty
