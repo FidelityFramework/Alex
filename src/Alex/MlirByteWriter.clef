@@ -30,6 +30,7 @@ signature
     val emitProvenIntWidthStr (emitCtx: BackendEmitCtx) (astNode: int) (fallbackBits: int) : string
     val beAllowsHeapRuntime (emitCtx: BackendEmitCtx) : bool
     val isMemRefTy (sym: SymStore) (ty: int) : bool
+    val isI64MemRefTy (sym: SymStore) (ty: int) : bool
     val emitMlirType (sym: SymStore) (out: int array) (st: int array) (ty: int) : unit
     val isUnsignedTy (sym: SymStore) (ty: int) : bool
     val ccCacheSlot (s: ConstCacheSlot) : int
@@ -50,6 +51,9 @@ signature
     val emitAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
     val emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int
     val emitStackAllocSlots (out: int array) (st: int array) (indent: int) (cnt: int) (cb: int) : int
+    val emitBoxFreeSymBase (sym: SymStore) (st: int array) (ty: int) : string
+    val emitFreeBoxedSlot (sym: SymStore) (out: int array) (st: int array) (indent: int) (idSsa: int) (ty: int) : unit
+    val emitFreeCarrierBoxSlots (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit
     val emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit
     val emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit
     val emitClosureEnv (fi: int) (lamId: int) (indent: int) (src: int array) (sym: SymStore) (st: int array) (out: int array) : int
@@ -733,15 +737,65 @@ module MlirByteWriterImpl =
     let emitStackAllocI64Slots (out: int array) (st: int array) (indent: int) (cnt: int) : int =
         emitStackAllocSlots out st indent cnt 64
 
-    /// Deterministic scope-exit / rvalue heap reclamation (`memref.dealloc`).
-    /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
-    let emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
-        emitIndent out st indent
-        emitStr out st "memref.dealloc "
-        emitSsa out st ssa
-        emitStr out st " : "
-        emitMlirType sym out st ty
-        emitStr out st "\n"
+    /// Exact `@__phg_free_box_<symBase>` suffix matching `emitPackToI64` (`MlirRuntimeHelpers.clef` `UseBox*`-gated).
+    /// Returns `""` for unboxed/scalar types or when the corresponding box table is unused in the module.
+    let emitBoxFreeSymBase (sym: SymStore) (st: int array) (ty: int) : string =
+        let rty = mlirRepTy sym ty
+        if isFloatTy rty then ""
+        elif isAnyViewTy rty then
+            let cb = containerStorageBits sym rty
+            if cb = 8 then (if symUseBoxOctetView sym then "oview" else "")
+            elif cb = 16 then (if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView16] <> 0 then "v16" else "")
+            elif cb = 32 then (if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView32] <> 0 then "v32" else "")
+            else (if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxView] <> 0 then "view" else "")
+        elif rty = (int PrimType.Str) || isAnyArrTyPhg rty then
+            let cb = containerStorageBits sym rty
+            if cb = 8 then (if st.[(stSlotIdx StateSlot.UseBoxRef)] <> 0 then "ref" else "")
+            elif cb = 16 then (if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI16Ref] <> 0 then "i16ref" else "")
+            elif cb = 32 then (if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseBoxI32Ref] <> 0 then "i32ref" else "")
+            else (if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then "i64ref" else "")
+        elif isI64MemRefTy sym rty || unboxedVecWidth sym rty > 0 then
+            if st.[(stSlotIdx StateSlot.UseBoxI64Ref)] <> 0 then "i64ref" else ""
+        else ""
+
+    /// Free a single boxed `i64` slot ID produced by `emitPackToI64` (`<= 0` sentinel is a no-op inside `@__phg_free_box_*`).
+    /// For `unboxedVecWidth > 0`, also deallocates the private `memref.alloc(w)` created exclusively by `emitPackToI64`.
+    let emitFreeBoxedSlot (sym: SymStore) (out: int array) (st: int array) (indent: int) (idSsa: int) (ty: int) : unit =
+        let symBase = emitBoxFreeSymBase sym st ty
+        if symBase <> "" then
+            let rty = mlirRepTy sym ty
+            if not (isI64MemRefTy sym rty) && unboxedVecWidth sym rty > 0 then
+                let z64 = emitConstI64 out st indent 0
+                let isPos = freshSsa st
+                emitIndent out st indent
+                emitSsa out st isPos
+                emitStr out st " = arith.cmpi sgt, "
+                emitSsa out st idSsa
+                emitStr out st ", "
+                emitSsa out st z64
+                emitStr out st " : i64\n"
+                emitIndent out st indent
+                emitStr out st "scf.if "
+                emitSsa out st isPos
+                emitStr out st " {\n"
+                let vecMem = emitInlineUnbox "i64" "memref<?xi64>" out st (indent + 1) idSsa
+                emitIndent out st (indent + 1)
+                emitStr out st "memref.dealloc "
+                emitSsa out st vecMem
+                emitStr out st " : memref<?xi64>\n"
+                emitIndent out st (indent + 1)
+                emitStr out st "func.call @__phg_free_box_i64ref("
+                emitSsa out st idSsa
+                emitStr out st ") : (i64) -> ()\n"
+                emitIndent out st indent
+                emitStr out st "}\n"
+            else
+                emitIndent out st indent
+                emitStr out st "func.call @__phg_free_box_"
+                emitStr out st symBase
+                emitStr out st "("
+                emitSsa out st idSsa
+                emitStr out st ") : (i64) -> ()\n"
 
     let emitCapParamMlirType (sym: SymStore) (out: int array) (st: int array) (ast: AstSoA) (cTy: int) (cFl: int) : unit =
         if (cFl &&& 1) <> 0 then
@@ -800,7 +854,10 @@ module MlirByteWriterImpl =
                     elif isMut = 0 || isSsaMut <> 0 then
                         emitPackToI64 sym out st indent ssa cTy
                     elif isBoxCell <> 0 then
-                        emitLoadI64Slot out st indent ssa 0
+                        let rawC = emitLoadI64Slot out st indent ssa 0
+                        if emitBoxFreeSymBase sym st cTy <> "" then
+                            emitCloneBoxedI64 sym out st indent rawC cTy
+                        else rawC
                     elif isMemRefTy sym cTy then
                         let c0 = emitConstIdx out st indent 0
                         let ld = freshSsa st
@@ -854,6 +911,210 @@ module MlirByteWriterImpl =
         emitSsa out st idxS
         emitStr out st "] : memref<?xi64>\n"
         ld
+
+    /// Reclaim boxed `i64` slot handles owned directly by a non-escaping `i64`-memref carrier (`Option`, `Result`,
+    /// `Tuple`, non-SoA/non-BitPacked `Record`, or payload `Union`) before its container storage is released.
+    /// Does not touch `Array` elements (whose `ArrZero` may share a single zero-sentinel box handle).
+    /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222, rule.memory.deterministic-region-lifecycle@0222
+    let emitFreeCarrierBoxSlots (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
+        let rty = mlirRepTy sym ty
+        if isI64MemRefTy sym rty then
+            if rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then
+                let oi = rty - (int TypeRange.OptBase)
+                if oi >= 0 && oi < sym.Aux.Opt.Length then
+                    let innerTy = sym.Aux.Opt.[oi]
+                    if emitBoxFreeSymBase sym st innerTy <> "" then
+                        let tagS = emitLoadI64Slot out st indent ssa 0
+                        let z64 = emitConstI64 out st indent 0
+                        let isSome = freshSsa st
+                        emitIndent out st indent
+                        emitSsa out st isSome
+                        emitStr out st " = arith.cmpi ne, "
+                        emitSsa out st tagS
+                        emitStr out st ", "
+                        emitSsa out st z64
+                        emitStr out st " : i64\n"
+                        emitIndent out st indent
+                        emitStr out st "scf.if "
+                        emitSsa out st isSome
+                        emitStr out st " {\n"
+                        let valId = emitLoadI64Slot out st (indent + 1) ssa 1
+                        emitFreeBoxedSlot sym out st (indent + 1) valId innerTy
+                        emitIndent out st indent
+                        emitStr out st "}\n"
+            elif rty >= (int TypeRange.ResBase) && rty < (int TypeRange.FnBase) then
+                let ri = rty - (int TypeRange.ResBase)
+                if ri >= 0 && ri < sym.Core.Res.OkTy.Length && ri < sym.Core.Res.ErrTy.Length then
+                    let okTy = sym.Core.Res.OkTy.[ri]
+                    let errTy = sym.Core.Res.ErrTy.[ri]
+                    let okSym = emitBoxFreeSymBase sym st okTy
+                    let errSym = emitBoxFreeSymBase sym st errTy
+                    if okSym <> "" || errSym <> "" then
+                        let tagS = emitLoadI64Slot out st indent ssa 0
+                        let z64 = emitConstI64 out st indent 0
+                        if okSym <> "" && errSym <> "" then
+                            let isOk = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st isOk
+                            emitStr out st " = arith.cmpi eq, "
+                            emitSsa out st tagS
+                            emitStr out st ", "
+                            emitSsa out st z64
+                            emitStr out st " : i64\n"
+                            emitIndent out st indent
+                            emitStr out st "scf.if "
+                            emitSsa out st isOk
+                            emitStr out st " {\n"
+                            let okId = emitLoadI64Slot out st (indent + 1) ssa 1
+                            emitFreeBoxedSlot sym out st (indent + 1) okId okTy
+                            emitIndent out st indent
+                            emitStr out st "} else {\n"
+                            let errId = emitLoadI64Slot out st (indent + 1) ssa 1
+                            emitFreeBoxedSlot sym out st (indent + 1) errId errTy
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+                        elif okSym <> "" then
+                            let isOk = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st isOk
+                            emitStr out st " = arith.cmpi eq, "
+                            emitSsa out st tagS
+                            emitStr out st ", "
+                            emitSsa out st z64
+                            emitStr out st " : i64\n"
+                            emitIndent out st indent
+                            emitStr out st "scf.if "
+                            emitSsa out st isOk
+                            emitStr out st " {\n"
+                            let okId = emitLoadI64Slot out st (indent + 1) ssa 1
+                            emitFreeBoxedSlot sym out st (indent + 1) okId okTy
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+                        else
+                            let isErr = freshSsa st
+                            emitIndent out st indent
+                            emitSsa out st isErr
+                            emitStr out st " = arith.cmpi ne, "
+                            emitSsa out st tagS
+                            emitStr out st ", "
+                            emitSsa out st z64
+                            emitStr out st " : i64\n"
+                            emitIndent out st indent
+                            emitStr out st "scf.if "
+                            emitSsa out st isErr
+                            emitStr out st " {\n"
+                            let errId = emitLoadI64Slot out st (indent + 1) ssa 1
+                            emitFreeBoxedSlot sym out st (indent + 1) errId errTy
+                            emitIndent out st indent
+                            emitStr out st "}\n"
+            elif rty >= (int TypeRange.TupBase) && rty < (int TypeRange.OptBase) then
+                let ti = rty - (int TypeRange.TupBase)
+                if ti >= 0 && ti < sym.Core.Tup.Arity.Length then
+                    let arity = sym.Core.Tup.Arity.[ti]
+                    if arity > 0 then
+                        let mutable i = 0
+                        while i < arity do
+                            invariant (0 <= i && i <= arity)
+                            decreases (arity - i)
+                            let eTy = phgTupElemTy sym ti i
+                            if emitBoxFreeSymBase sym st eTy <> "" then
+                                let idS = emitLoadI64Slot out st indent ssa i
+                                emitFreeBoxedSlot sym out st indent idS eTy
+                            i <- i + 1
+            elif rty >= (int TypeRange.RecBase) && rty < (int TypeRange.DuBase) then
+                let ri = rty - (int TypeRange.RecBase)
+                if ri >= 0 && ri < sym.Core.Rec.FldCnt.Length && ri < sym.Core.Rec.FldStart.Length && not (isSoaRec sym ri) && not (isBitPackedRec sym ri) then
+                    let rfStart = sym.Core.Rec.FldStart.[ri]
+                    let totFields = sym.Core.Rec.FldCnt.[ri]
+                    if totFields > 0 then
+                        let mutable fi = 0
+                        while fi < totFields do
+                            invariant (0 <= fi && fi <= totFields)
+                            decreases (totFields - fi)
+                            let fTy = symEffRecFldTy sym (rfStart + fi)
+                            if emitBoxFreeSymBase sym st fTy <> "" then
+                                let idS = emitLoadI64Slot out st indent ssa fi
+                                emitFreeBoxedSlot sym out st indent idS fTy
+                            fi <- fi + 1
+            elif rty >= (int TypeRange.DuBase) && rty < (int TypeRange.TupBase) then
+                let di = rty - (int TypeRange.DuBase)
+                if di >= 0 && di < sym.Core.Du.CaseCnt.Length && di < sym.Core.Du.CaseStart.Length then
+                    let cStart = sym.Core.Du.CaseStart.[di]
+                    let cCnt = sym.Core.Du.CaseCnt.[di]
+                    if cCnt > 0 then
+                        let mutable anyBoxed = false
+                        let mutable ci0 = 0
+                        while ci0 < cCnt && not anyBoxed do
+                            invariant (0 <= ci0 && ci0 <= cCnt)
+                            decreases (cCnt - ci0)
+                            let co0 = cStart + ci0
+                            if co0 >= 0 && co0 < sym.Core.DuCase.PayCnt.Length then
+                                let pCnt0 = sym.Core.DuCase.PayCnt.[co0]
+                                if pCnt0 > 0 then
+                                    let mutable pi0 = 0
+                                    while pi0 < pCnt0 && not anyBoxed do
+                                        invariant (0 <= pi0 && pi0 <= pCnt0)
+                                        decreases (pCnt0 - pi0)
+                                        let pTy0 = phgDuCasePayloadTy sym co0 pi0
+                                        if emitBoxFreeSymBase sym st pTy0 <> "" then
+                                            anyBoxed <- true
+                                        pi0 <- pi0 + 1
+                            ci0 <- ci0 + 1
+                        if anyBoxed then
+                            let tagS = emitLoadI64Slot out st indent ssa 0
+                            let mutable ci = 0
+                            while ci < cCnt do
+                                invariant (0 <= ci && ci <= cCnt)
+                                decreases (cCnt - ci)
+                                let co = cStart + ci
+                                if co >= 0 && co < sym.Core.DuCase.PayCnt.Length && co < sym.Core.DuCase.Tag.Length then
+                                    let pCnt = sym.Core.DuCase.PayCnt.[co]
+                                    if pCnt > 0 then
+                                        let mutable caseHasBoxed = false
+                                        let mutable pi1 = 0
+                                        while pi1 < pCnt && not caseHasBoxed do
+                                            invariant (0 <= pi1 && pi1 <= pCnt)
+                                            decreases (pCnt - pi1)
+                                            if emitBoxFreeSymBase sym st (phgDuCasePayloadTy sym co pi1) <> "" then
+                                                caseHasBoxed <- true
+                                            pi1 <- pi1 + 1
+                                        if caseHasBoxed then
+                                            let cTag = emitConstI64 out st indent sym.Core.DuCase.Tag.[co]
+                                            let isCase = freshSsa st
+                                            emitIndent out st indent
+                                            emitSsa out st isCase
+                                            emitStr out st " = arith.cmpi eq, "
+                                            emitSsa out st tagS
+                                            emitStr out st ", "
+                                            emitSsa out st cTag
+                                            emitStr out st " : i64\n"
+                                            emitIndent out st indent
+                                            emitStr out st "scf.if "
+                                            emitSsa out st isCase
+                                            emitStr out st " {\n"
+                                            let mutable pi = 0
+                                            while pi < pCnt do
+                                                invariant (0 <= pi && pi <= pCnt)
+                                                decreases (pCnt - pi)
+                                                let pTy = phgDuCasePayloadTy sym co pi
+                                                if emitBoxFreeSymBase sym st pTy <> "" then
+                                                    let idS = emitLoadI64Slot out st (indent + 1) ssa (pi + 1)
+                                                    emitFreeBoxedSlot sym out st (indent + 1) idS pTy
+                                                pi <- pi + 1
+                                            emitIndent out st indent
+                                            emitStr out st "}\n"
+                                ci <- ci + 1
+
+    /// Deterministic scope-exit / rvalue heap reclamation (reclaim boxed carrier slots, then `memref.dealloc`).
+    /// @spec-rule: rule.memory.hosted-dynamic-owner-drop@0222
+    let emitMemrefDealloc (sym: SymStore) (out: int array) (st: int array) (indent: int) (ssa: int) (ty: int) : unit =
+        emitFreeCarrierBoxSlots sym out st indent ssa ty
+        emitIndent out st indent
+        emitStr out st "memref.dealloc "
+        emitSsa out st ssa
+        emitStr out st " : "
+        emitMlirType sym out st ty
+        emitStr out st "\n"
 
     /// @spec-rule: rule.ffi.null-confined-to-boundary@0172
     let emitNicheOptTagI64 (out: int array) (st: int array) (indent: int) (scrutS: int) : int =

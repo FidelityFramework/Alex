@@ -460,6 +460,16 @@ let isFreshOwnedHeapExpr (nid: int) (ast: AstSoA) (sym: SymStore) (phgNodes: Phg
     if nid < 0 || nid >= ast.Kind.Length || (phgNodeCnt > 0 && cnid >= phgNodeCnt) || cnid >= phgNodes.Ana.FreshHeap.Length || cnid >= phgNodes.Ana.Plc.Length then false
     else phgNodes.Ana.FreshHeap.[cnid] && phgNodes.Ana.Plc.[cnid] <> PlacementKind.Stack && phgNodes.Ana.Plc.[cnid] <> PlacementKind.Static
 
+/// Passive read of Baker's settled `PlacementKind.Stack` on a freshly allocated i64-memref carrier (`Record` or `CtorDu`)
+/// that owns freshly packed boxed field/payload slots without heap `memref.alloc`.
+/// @spec-rule: rule.memory.deterministic-region-lifecycle@0222, rule.placement.general-four-point-lattice@0225
+let isFreshOwnedStackCarrier (nid: int) (ty: int) (ast: AstSoA) (sym: SymStore) (phgNodes: PhgNodesSoA) : bool =
+    if nid < 0 || nid >= ast.Kind.Length then false
+    elif not (isPhgStackPlc nid ty sym phgNodes) || not (isI64MemRefTy sym ty) then false
+    else
+        let k = (int ast.Kind.[nid])
+        k = (int NodeKind.Record) || (k = (int NodeKind.Call) && ast.F4.[nid].Idx = (int CallKind.CtorDu))
+
 /// Match scratch space and closure descriptors have iteration lifetime too.
 /// @spec-rule: rule.memory.deterministic-region-lifecycle@0222, rule.saturation.unbounded@0239
 let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (phgNodes: PhgNodesSoA) (depth: int) : bool =

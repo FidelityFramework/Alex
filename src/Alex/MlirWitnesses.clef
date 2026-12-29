@@ -1621,8 +1621,23 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     if srcRecId = recId then
                         let mutable ci = 0
                         while ci < totFields do
-                            let oldV = emitLoadI64Slot out st indent baseS ci
-                            emitStoreI64Slot out st indent mem ci oldV
+                            let dfo = rfStart + ci
+                            let dNs = _sRecFld.NameOff.[dfo]
+                            let dNl = _sRecFld.NameLen.[dfo]
+                            let mutable overridden = false
+                            let mutable ui = 0
+                            while ui < fCnt && not overridden do
+                                let ftU = ex.[fStart + ui * 2]
+                                if ftU >= 0 && bytesEq src (tokStart tok ftU) (tokLen tok ftU) src dNs dNl then overridden <- true
+                                ui <- ui + 1
+                            if not overridden then
+                                let oldV0 = emitLoadI64Slot out st indent baseS ci
+                                let fTyC = (symEffRecFldTy sym dfo)
+                                let oldV =
+                                    if emitBoxFreeSymBase sym st fTyC <> "" then
+                                        emitCloneBoxedI64 sym out st indent oldV0 fTyC
+                                    else oldV0
+                                emitStoreI64Slot out st indent mem ci oldV
                             ci <- ci + 1
                     else
                         // Anonymous copy-and-update (`{| p with ... |}`): copy each non-overridden field by name from `srcRecId`
@@ -1640,15 +1655,18 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                             if not overridden then
                                 let srcFi = findRecField src sym srcRecId dNs dNl
                                 if srcFi >= 0 then
+                                    let fTySrc = (symEffRecFldTy sym dfo)
                                     let oldV =
                                         if isBoundedSingleIntStructRec sym srcRecId || isSingleScalarWordStructRec sym srcRecId then
                                             emitPackToI64 sym out st indent baseS baseTy
                                         elif isUnboxedValueStructRec sym srcRecId then
-                                            let fTySrc = (symEffRecFldTy sym (rfStart + ci))
                                             let fValSrc = emitUnboxedVecExtractSlice sym out st indent baseS (unboxedVecWidth sym baseTy) (recFieldWordOff sym srcRecId srcFi) fTySrc
                                             emitPackToI64 sym out st indent fValSrc fTySrc
                                         else
-                                            emitLoadI64Slot out st indent baseS srcFi
+                                            let rawV = emitLoadI64Slot out st indent baseS srcFi
+                                            if emitBoxFreeSymBase sym st fTySrc <> "" then
+                                                emitCloneBoxedI64 sym out st indent rawV fTySrc
+                                            else rawV
                                     emitStoreI64Slot out st indent mem ci oldV
                             ci <- ci + 1
                 let mutable i = 0
@@ -2365,6 +2383,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             // Each argument can enqueue at most one post-call release.
             let argDeallocSsa : int array = Array.zeroCreate (max 0 argCnt)
             let argDeallocTy : int array = Array.zeroCreate (max 0 argCnt)
+            let argDeallocIsStack : bool array = Array.zeroCreate (max 0 argCnt)
             let vbChain : int array = Array.zeroCreate 8
             let vbLoS : int array = Array.zeroCreate 8
             let vbHiS : int array = Array.zeroCreate 8
@@ -2547,10 +2566,18 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 handledViewBack <- true
                         if not handledViewBack then
                             aS <- emitExpr argN indent src tok ast ex stk sym strBuf st phgNodes out
-                            if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && isFreshOwnedHeapExpr argN ast sym phgNodes && isPhgEscLocal argN sym phgNodes then
-                                argDeallocSsa.[argDeallocCnt] <- aS
-                                argDeallocTy.[argDeallocCnt] <- (astEffTy ast (argN))
-                                argDeallocCnt <- argDeallocCnt + 1
+                            if (ck = (int CallKind.User) || ck = (int CallKind.FnLambda)) && isPhgEscLocal argN sym phgNodes then
+                                let argTyD = (astEffTy ast (argN))
+                                if isFreshOwnedHeapExpr argN ast sym phgNodes then
+                                    argDeallocSsa.[argDeallocCnt] <- aS
+                                    argDeallocTy.[argDeallocCnt] <- argTyD
+                                    argDeallocIsStack.[argDeallocCnt] <- false
+                                    argDeallocCnt <- argDeallocCnt + 1
+                                elif isFreshOwnedStackCarrier argN argTyD ast sym phgNodes then
+                                    argDeallocSsa.[argDeallocCnt] <- aS
+                                    argDeallocTy.[argDeallocCnt] <- argTyD
+                                    argDeallocIsStack.[argDeallocCnt] <- true
+                                    argDeallocCnt <- argDeallocCnt + 1
                     pushStk stk st aS
                     i <- i + 1
             let mutable res = -1
@@ -2868,7 +2895,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         let tupS = stk.[baseTop]
                         let mutable pi = 0
                         while pi < payCnt do
-                            let v64 = emitLoadI64Slot out st indent tupS pi
+                            let v64Raw = emitLoadI64Slot out st indent tupS pi
+                            let pTy = phgDuCasePayloadTy sym co pi
+                            let v64 =
+                                if emitBoxFreeSymBase sym st pTy <> "" then
+                                    emitCloneBoxedI64 sym out st indent v64Raw pTy
+                                else v64Raw
                             emitStoreI64Slot out st indent mem (pi + 1) v64
                             pi <- pi + 1
                     else
@@ -7374,7 +7406,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         ci <- ci + 1
             let mutable dj = argDeallocCnt - 1
             while dj >= 0 do
-                emitMemrefDealloc sym out st indent argDeallocSsa.[dj] argDeallocTy.[dj]
+                if argDeallocIsStack.[dj] then
+                    emitFreeCarrierBoxSlots sym out st indent argDeallocSsa.[dj] argDeallocTy.[dj]
+                else
+                    emitMemrefDealloc sym out st indent argDeallocSsa.[dj] argDeallocTy.[dj]
                 dj <- dj - 1
             st.[(stSlotIdx StateSlot.StkTop)] <- baseTop
             res
@@ -7404,17 +7439,27 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         if (rFlC &&& (int RecFlag.Struct)) <> 0 && (rFlC &&& (int RecFlag.HasMutFld)) <> 0 && (rFlC &&& (int RecFlag.NoCopy)) = 0
                            && not (isBoundedSingleIntStructRec sym riC) && not (isBitPackedRec sym riC) then
                             let fcC = _sRec.FldCnt.[riC]
+                            let rfStartC = _sRec.FldStart.[riC]
                             let dstMem = emitAllocI64Slots out st indent (if fcC > 0 then fcC else 1)
                             let mutable ciC = 0
                             while ciC < fcC do
-                                let fvC = emitLoadI64Slot out st indent rhsS1 ciC
+                                let fvRaw = emitLoadI64Slot out st indent rhsS1 ciC
+                                let fTyCopy = symEffRecFldTy sym (rfStartC + ciC)
+                                let fvC =
+                                    if emitBoxFreeSymBase sym st fTyCopy <> "" then
+                                        emitCloneBoxedI64 sym out st indent fvRaw fTyCopy
+                                    else fvRaw
                                 emitStoreI64Slot out st indent dstMem ciC fvC
                                 ciC <- ciC + 1
                             dstMem
                         else rhsS1
                     else rhsS1
-                if nameTok = -1 && isFreshOwnedHeapExpr rhsN ast sym phgNodes && isPhgEscLocal rhsN sym phgNodes then
-                    emitMemrefDealloc sym out st indent rhsS0 (astEffTy ast (rhsN))
+                if nameTok = -1 && isPhgEscLocal rhsN sym phgNodes then
+                    let rhsTyD = (astEffTy ast (rhsN))
+                    if isFreshOwnedHeapExpr rhsN ast sym phgNodes then
+                        emitMemrefDealloc sym out st indent rhsS0 rhsTyD
+                    elif isFreshOwnedStackCarrier rhsN rhsTyD ast sym phgNodes then
+                        emitFreeCarrierBoxSlots sym out st indent rhsS0 rhsTyD
                 if nameTok <> -1 then
                     let nStart = if nameTok >= 0 then tokStart tok nameTok else nameTok
                     let nLen = if nameTok >= 0 then tokLen tok nameTok else 0
@@ -7506,7 +7551,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     _sLoc.SlotInfo.[lo] <- rhsS ||| LOC_SLOT_MUT_BIT ||| LOC_SLOT_SSA_MUT
                 elif isBoxCell <> 0 then
                     let pS = emitPackToI64 sym out st indent rhsS varTy
-                    emitStoreI64Slot out st indent slot 0 pS
+                    if emitBoxFreeSymBase sym st varTy <> "" then
+                        let oldId = emitLoadI64Slot out st indent slot 0
+                        emitStoreI64Slot out st indent slot 0 pS
+                        emitFreeBoxedSlot sym out st indent oldId varTy
+                    else
+                        emitStoreI64Slot out st indent slot 0 pS
                 elif isMemRefTy sym varTy then
                     let c0 = emitConstIdx out st indent 0
                     emitIndent out st indent
@@ -8241,8 +8291,11 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                         emitMlirType sym out st ty
                         emitStr out st ">\n"
                     matchRes <- outV
-            if isFreshOwnedHeapExpr scrutN ast sym phgNodes && isPhgEscLocal scrutN sym phgNodes then
-                emitMemrefDealloc sym out st indent scrutS scrutTy
+            if isPhgEscLocal scrutN sym phgNodes then
+                if isFreshOwnedHeapExpr scrutN ast sym phgNodes then
+                    emitMemrefDealloc sym out st indent scrutS scrutTy
+                elif isFreshOwnedStackCarrier scrutN scrutTy ast sym phgNodes then
+                    emitFreeCarrierBoxSlots sym out st indent scrutS scrutTy
             matchRes
         | NodeKind.While ->
             let wBodyN = ast.F2.[o].Idx
@@ -10233,7 +10286,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let rhsS0 = emitExpr rhsN indent src tok ast ex stk sym strBuf st phgNodes out
             let rhsS = emitCoerce sym out st indent rhsS0 (astEffTy ast (rhsN)) fTy
             let packed = emitPackToI64 sym out st indent rhsS fTy
-            emitStoreI64Slot out st indent recS fIdx packed
+            if emitBoxFreeSymBase sym st fTy <> "" then
+                let oldId = emitLoadI64Slot out st indent recS fIdx
+                emitStoreI64Slot out st indent recS fIdx packed
+                emitFreeBoxedSlot sym out st indent oldId fTy
+            else
+                emitStoreI64Slot out st indent recS fIdx packed
             emitZero sym out st indent (int PrimType.Unit)
         | NodeKind.Require | NodeKind.Ensure | NodeKind.Prove | NodeKind.Invariant | NodeKind.Decreases | NodeKind.ProveLet | NodeKind.RequireLet | NodeKind.RequireLetTup | NodeKind.ProveLetTup | NodeKind.DeclRequireLet | NodeKind.DeclProveLet ->
             // RFC 0004 & RFC 0006: 100% static erasure (zero MLIR ops!)
@@ -10302,6 +10360,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             // @spec-rule: rule.use.demand-and-dispose@0144, rule.saturation.unbounded@0239
             let deallocSsas : int array = Array.zeroCreate (max 0 bCnt)
             let deallocTys : int array = Array.zeroCreate (max 0 bCnt)
+            let deallocIsStack : bool array = Array.zeroCreate (max 0 bCnt)
             let mutable deallocCnt = 0
             let boxArrSsas : int array = Array.zeroCreate (max 0 bCnt)
             let boxArrCnts : int array = Array.zeroCreate (max 0 bCnt)
@@ -10363,6 +10422,12 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                                 emitStr out st ">\n"
                             deallocSsas.[deallocCnt] <- owner
                             deallocTys.[deallocCnt] <- varTy
+                            deallocIsStack.[deallocCnt] <- false
+                            deallocCnt <- deallocCnt + 1
+                        elif immutable && rhsN >= 0 && mlirRepTy sym (astEffTy ast (rhsN)) = mlirRepTy sym varTy && isFreshOwnedStackCarrier rhsN varTy ast sym phgNodes then
+                            deallocSsas.[deallocCnt] <- locSsa
+                            deallocTys.[deallocCnt] <- varTy
+                            deallocIsStack.[deallocCnt] <- true
                             deallocCnt <- deallocCnt + 1
                     i <- i + 1
             let mutable ui = useCnt - 1
@@ -10401,7 +10466,10 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 bi <- bi - 1
             let mutable di = deallocCnt - 1
             while di >= 0 do
-                emitMemrefDealloc sym out st indent deallocSsas.[di] deallocTys.[di]
+                if deallocIsStack.[di] then
+                    emitFreeCarrierBoxSlots sym out st indent deallocSsas.[di] deallocTys.[di]
+                else
+                    emitMemrefDealloc sym out st indent deallocSsas.[di] deallocTys.[di]
                 di <- di - 1
             st.[(stSlotIdx StateSlot.LocCnt)] <- savedLoc
             if lastS < 0 then emitZero sym out st indent (int PrimType.Unit)
