@@ -1,10 +1,10 @@
 # Alex
 
-Alex is the thin, passive middle end of the Fidelity Framework. Its pure-Clef library ([`src/Alex/Alex.fidproj`](src/Alex/Alex.fidproj)) traverses an immutable, settled `Fidelity.PHG` revision and witnesses it into generalized portable operational MLIR dialects (`func`, `scf`, `arith`, `memref`, `index`) alongside companion proof-dialect operations. Composer then verifies post-flattening that every settled invariant holds on the lowered operational MLIR before any backend leg runs target-specific lowering (`LLVM`, `GPU`, `MLIR-AIE`, `CIRCT`/`VHDL`, `JSIR`).
+Alex is the thin, passive middle end of the Fidelity Framework. Its pure-Clef library ([`src/Alex/Alex.fidproj`](src/Alex/Alex.fidproj)) traverses an immutable, settled `PHG` revision and witnesses it into generalized portable operational MLIR dialects (`func`, `scf`, `arith`, `memref`, `index`) alongside companion proof-dialect operations. Composer then verifies post-flattening that every settled invariant holds on the lowered operational MLIR before any backend leg runs target-specific lowering (`LLVM`, `GPU`, `MLIR-AIE`, `CIRCT`/`VHDL`, `JSIR`).
 
 ## Architectural Role
 
-- **Strictly passive witnessing (`ALEX001` through `ALEX004`):** Alex depends only on `Fidelity.PHG`. It performs zero type inference, zero width or representation selection, zero compiler-service queries, zero LLVM dialect emission, and zero MLIR-to-MLIR rewriting. Any fact Alex lacks belongs upstream in Baker and `Fidelity.PHG`.
+- **Strictly passive witnessing (`ALEX001` through `ALEX004`):** Alex depends only on `PHG`. It performs zero type inference, zero width or representation selection, zero compiler-service queries, zero LLVM dialect emission, and zero MLIR-to-MLIR rewriting. Any fact Alex lacks belongs upstream in Baker and `PHG`.
 - **Dual witnessing without emitter trust:** Lowering the settled PHG into generalized operational MLIR together with companion proof-dialect operations enables immediate post-flattening re-discharge directly against the lowered operational IR (`Obligation_Residency_Design` §5), rather than trusting the emitter or bypassing the middle end.
 - **Current self-hosted state:** Operational MLIR witnessing is implemented across the six pure-Clef modules below; porting and generalizing companion proof-dialect emission from the earlier prototype to match the full invariant surface of the realigned front-end proof kernel is actively tracked under [Milestone #50: Proofs to the boundary](https://forge.brdpt.dev/FidelityFramework/Alex/milestone/50).
 

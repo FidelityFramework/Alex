@@ -1,10 +1,10 @@
 # Alex — Agent Rules, Anti-Drift Contract & Specification Authority
 
-- **Repository Role:** Pure-Clef passive Huet-zipper MLIR witnessing layer (`src/Alex/Alex.fidproj`) consuming immutable `Fidelity.PHG` snapshots (`MlirByteWriter.clef`, `MlirCguEmitter.clef`, `MlirLeafInliner.clef`, `MlirPatterns.clef`, `MlirRuntimeHelpers.clef`, `MlirWitnesses.clef`).
+- **Repository Role:** Pure-Clef passive Huet-zipper MLIR witnessing layer (`src/Alex/Alex.fidproj`) consuming immutable `PHG` snapshots (`MlirByteWriter.clef`, `MlirCguEmitter.clef`, `MlirLeafInliner.clef`, `MlirPatterns.clef`, `MlirRuntimeHelpers.clef`, `MlirWitnesses.clef`).
 - **Governing Spec Chapters (under `$SpecRoot`):** `spec/09-representation.md` (lowering architecture, PHG, regions, atomics, FFI), `spec/06-types.md`, `spec/07-expressions.md`, `spine/FORMAT.md` §9 (`@spec-*` traceability).
 - **Embedded Skill:** `.agents/skills/clef-proofkernel-dev/SKILL.md` (9 Cardinal Sins, zero `unrealized_conversion_cast`, zero template/erased leaks, Red-to-Green + Red-Team delivery loop).
 - **Repo-Specific Invariants:**
-  - Strict `ALEX001`–`ALEX003` boundary decoupling (verified by `alex-boundary-gate`): `Alex` depends ONLY on `Fidelity.PHG` with zero `Clef.Arena` or `Clef.Compiler.Service` imports; zero LLVM ops in middle end; zero custom MLIR plugins; zero `unrealized_conversion_cast`; zero unmonomorphized generic templates or erased `prove`/`require` symbol leaks.
+  - Strict `ALEX001`–`ALEX003` boundary decoupling (verified by `alex-boundary-gate`): `Alex` depends ONLY on `PHG` with zero `Clef.Arena` or `Clef.Compiler.Service` imports; zero LLVM ops in middle end; zero custom MLIR plugins; zero `unrealized_conversion_cast`; zero unmonomorphized generic templates or erased `prove`/`require` symbol leaks.
   - Keep `LLVMCodeGenLevelNone` and zero opaque LLVM opt/LTO smuggling (`NoOpaqueLlvmOptOrLto` in `extraction-drift-gate`).
 - **Mandatory Verification:**
   - Fast check: `clef compile C:\wk\ClefWorkspace\Composer\src\Composer.fidproj --check-only --analysis --no-cache` (`check: OK`, `0 violated`, `sat: 0`)
