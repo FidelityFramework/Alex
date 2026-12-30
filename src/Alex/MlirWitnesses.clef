@@ -1684,15 +1684,45 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
         | NodeKind.Tuple ->
             let eStart = ast.F1.[o].Idx
             let cnt = ast.F2.[o].Idx
-            let mem = emitAllocI64Slots out st indent cnt
-            let mutable i = 0
-            while i < cnt do
-                let eN = ex.[eStart + i]
-                let eS = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
-                let pS = emitPackToI64 sym out st indent eS (astEffTy ast (eN))
-                emitStoreI64Slot out st indent mem i pS
-                i <- i + 1
-            mem
+            let uvW = unboxedVecWidth sym ty
+            if uvW > 0 then
+                let mutable acc = freshSsa st
+                emitIndent out st indent
+                emitSsa out st acc
+                emitStr out st " = arith.constant dense<0> : vector<"
+                emitInt out st uvW
+                emitStr out st "xi64>\n"
+                let isRec = ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase)
+                let recId = if isRec then ty - (int TypeRange.RecBase) else -1
+                let rfStart = if isRec then _sRec.FldStart.[recId] else 0
+                let rfCnt = if isRec then _sRec.FldCnt.[recId] else 0
+                let mutable i = 0
+                while i < cnt do
+                    let eN = ex.[eStart + i]
+                    let fTy = if isRec && i < rfCnt then (symEffRecFldTy sym (rfStart + i)) else (astEffTy ast (eN))
+                    let eS0 = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let eS = emitCoerce sym out st indent eS0 (astEffTy ast (eN)) fTy
+                    let fOffW = if isRec && i < rfCnt then recFieldWordOff sym recId i else i
+                    acc <- emitUnboxedVecInsertSlice sym out st indent acc uvW fOffW eS fTy
+                    i <- i + 1
+                acc
+            elif ty >= (int TypeRange.RecBase) && ty < (int TypeRange.DuBase) && isSingleScalarWordStructRec sym (ty - (int TypeRange.RecBase)) && cnt >= 1 then
+                let recId = ty - (int TypeRange.RecBase)
+                let fTy0 = symEffRecFldTy sym _sRec.FldStart.[recId]
+                let eN = ex.[eStart]
+                let eS0 = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
+                let eS = emitCoerce sym out st indent eS0 (astEffTy ast (eN)) fTy0
+                emitPackToI64 sym out st indent eS fTy0
+            else
+                let mem = emitAllocI64Slots out st indent cnt
+                let mutable i = 0
+                while i < cnt do
+                    let eN = ex.[eStart + i]
+                    let eS = emitExpr eN indent src tok ast ex stk sym strBuf st phgNodes out
+                    let pS = emitPackToI64 sym out st indent eS (astEffTy ast (eN))
+                    emitStoreI64Slot out st indent mem i pS
+                    i <- i + 1
+                mem
         | NodeKind.Lambda ->
             let fi = ast.F5.[o]
             let lamId = _sFn.Aux.[fi]
