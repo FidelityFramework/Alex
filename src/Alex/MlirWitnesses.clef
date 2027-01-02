@@ -964,12 +964,15 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 else
                     emitStr out st "0.0"
             else
-                let fs = tokStart tok ti
-                let fl = tokLen tok ti
+                let span = tokenSourceSpan src tok ti
+                let fs = span.Start
+                let fl = span.Size
                 let mutable hasDot = false
                 let mutable ePos = -1
                 let mutable fi2 = 0
                 while fi2 < fl do
+                    invariant (0 <= fi2 && fi2 <= fl)
+                    decreases (fl - fi2)
                     let ch = src.[fs + fi2]
                     if ch = 46 then hasDot <- true
                     elif (ch = 101 || ch = 69) && ePos < 0 then ePos <- fi2
