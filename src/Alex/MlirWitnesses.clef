@@ -532,7 +532,7 @@ let rec emitCompareI64 (lS: int) (rS: int) (ty: int) (indent: int) (sym: SymStor
                 ei <- ei + 1
             acc
         elif rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then
-            let eTy = sym.Aux.Opt.[rty - (int TypeRange.OptBase)]
+            let eTy = sym.Aux.Opt.Data.[rty - (int TypeRange.OptBase)]
             let uvW = unboxedVecWidth sym rty
             let lTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent lS rty else emitLoadI64Slot out st indent lS 0
             let rTag = if uvW > 0 then emitUnboxedVecTagI64 sym out st indent rS rty else emitLoadI64Slot out st indent rS 0
@@ -2837,7 +2837,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                     res <- stk.[baseTop]
                 elif uvW > 0 then
                     let oi = (mlirRepTy sym ty) - (int TypeRange.OptBase)
-                    let elemTy = sym.Aux.Opt.[oi]
+                    let elemTy = sym.Aux.Opt.Data.[oi]
                     let aTy = (astEffTy ast (ex.[argStart]))
                     let cS = emitCoerce sym out st indent stk.[baseTop] aTy elemTy
                     let t1 = emitConstI64 out st indent 1
@@ -4963,7 +4963,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
                 let isAlignedAr = ck = (int CallKind.ArenaAllocAligned) || ck = (int CallKind.ArenaTryAllocAligned)
                 let viewTyAr =
                     if isTryAr && ty >= (int TypeRange.OptBase) && ty < (int TypeRange.ResBase) then
-                        sym.Aux.Opt.[ty - (int TypeRange.OptBase)]
+                        sym.Aux.Opt.Data.[ty - (int TypeRange.OptBase)]
                     else ty
                 let arS = stk.[baseTop]
                 let nNode = ex.[argStart + 1]
@@ -7451,7 +7451,7 @@ let rec emitExpr (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast:
             let mutable isDirectLocalFn = false
             if isMut = 0 && rhsN >= 0 && (int ast.Kind.[rhsN]) = (int NodeKind.Lambda) then
                 let lfi = ast.F5.[rhsN]
-                let lamId = if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then _sFn.Aux.[lfi] else -1
+                let lamId = if lfi >= 0 && lfi < sym.Core.Fn.Used.[0] then _sFn.Aux.[lfi] else -1
                 if lamId >= 0 && lamId < _sLamMeta.Flags.Length && (_sLamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
                     isDirectLocalFn <- true
             if isDirectLocalFn then

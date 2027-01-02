@@ -678,7 +678,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             // Inbound borrowed foreign view (`spec/ffi-boundary.md` §2.4(4)): NULL / MAP_FAILED -> None (or empty view); valid -> zero-copy memref view
             let retRepF = mlirRepTy sym retTy
             let isOptR = retRepF >= (int TypeRange.OptBase) && retRepF < (int TypeRange.ResBase)
-            let innerR = if isOptR then sym.Aux.Opt.[retRepF - (int TypeRange.OptBase)] else retRepF
+            let innerR = if isOptR then sym.Aux.Opt.Data.[retRepF - (int TypeRange.OptBase)] else retRepF
             let innerRep = mlirRepTy sym innerR
             let isNt = retAbi = (int AbiRetKind.NullTerminated)
             let isMmap = retAbi = (int AbiRetKind.MmapLenParam)
@@ -3190,8 +3190,8 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
     let _sFn = sym.Core.Fn
     let _sFnSig = sym.Core.FnSig
     let _sLamMeta = sym.Ext.LamMeta
-    let sigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let sigCnt = sym.Core.FnSig.Used
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable sigId = 0
     while sigId < sigCnt do
         let so = sigId

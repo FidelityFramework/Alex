@@ -745,7 +745,7 @@ let rec mlScanMutVars
                             flags.[liA0] <- flags.[liA0] ||| 2
             if ckC = (int CallKind.User) then
                 let lfi = ast.F5.[o]
-                if lfi >= 0 && lfi < st.[(stSlotIdx StateSlot.FnCnt)] then
+                if lfi >= 0 && lfi < sym.Core.Fn.Used.[0] then
                     let lamId = sym.Core.Fn.Aux.[lfi]
                     if lamId >= 0 && lamId < sym.Ext.LamMeta.Flags.Length && (sym.Ext.LamMeta.Flags.[lamId] &&& (int LamFlag.Direct)) <> 0 then
                         disqAll.[0] <- 1

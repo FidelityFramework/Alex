@@ -921,8 +921,8 @@ module MlirByteWriterImpl =
         if isI64MemRefTy sym rty then
             if rty >= (int TypeRange.OptBase) && rty < (int TypeRange.ResBase) then
                 let oi = rty - (int TypeRange.OptBase)
-                if oi >= 0 && oi < sym.Aux.Opt.Length then
-                    let innerTy = sym.Aux.Opt.[oi]
+                if oi >= 0 && oi < sym.Aux.Opt.Data.Length then
+                    let innerTy = sym.Aux.Opt.Data.[oi]
                     if emitBoxFreeSymBase sym st innerTy <> "" then
                         let tagS = emitLoadI64Slot out st indent ssa 0
                         let z64 = emitConstI64 out st indent 0

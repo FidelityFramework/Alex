@@ -18,7 +18,7 @@ open Alex.MlirRuntimeHelpers
 /// @spec-rule: rule.index.required@0062
 let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (counts: int array) (depth: int) : unit =
     let _sRec = sym.Core.Rec
-    if nid < 0 || nid >= st.[(stSlotIdx StateSlot.AstCnt)] || depth > 32 then ()
+    if nid < 0 || nid >= (astStatedCount ast) || depth > 32 then ()
     else
         let o = nid
         let ty = (astEffTy ast (o))
@@ -1006,7 +1006,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
 /// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.entry.stated-by-platform-description@0007
 let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
     let _sFn = sym.Core.Fn
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
     if entryFi >= 0 then
         let fo = entryFi
@@ -1152,7 +1152,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
         emitStr out st "module {\n"
     emitRuntimeHelpersWithCtx emitCtx sym st out
     // Emit deduplicated extern C function declarations (BUG-061)
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let mutable needBzeroDecl = false
     let mutable fi = 0
     while fi < fnCnt do
@@ -1166,7 +1166,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
     if needBzeroDecl then
         emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
     // Emit deduplicated NUL-terminated string globals
-    let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
+    let strCnt = sym.Core.Str.Used
     let mutable si = 0
     while si < strCnt do
         let so = si
@@ -1318,7 +1318,7 @@ let assignFnCgus (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (
         cguHead.[gi] <- -1
         gi <- gi + 1
     let _sFn = sym.Core.Fn
-    let rawFnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let rawFnCnt = sym.Core.Fn.Used.[0]
     let cap0 = if fnCgu.Length <= cguNext.Length then fnCgu.Length else cguNext.Length
     let fnCnt =
         if rawFnCnt < 0 then 0
@@ -1627,7 +1627,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
     let _sFnSig = sym.Core.FnSig
     let _sLamMeta = sym.Ext.LamMeta
     let _sMatchPlan = sym.Work.MatchPlan
-    let fnCnt = st.[(stSlotIdx StateSlot.FnCnt)]
+    let fnCnt = sym.Core.Fn.Used.[0]
     let isRtCgu = cguIdx = fileCnt
     let ownedCnt = cguOwnedCnt.[cguIdx]
     if not isRtCgu && ownedCnt = 0 then
@@ -1684,9 +1684,9 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
         if needCguBzero then
             emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
-        let strCnt = st.[(stSlotIdx StateSlot.StrCnt)]
+        let strCnt = sym.Core.Str.Used
         let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
-        let sigCnt = st.[(stSlotIdx StateSlot.FnSigCnt)]
+        let sigCnt = sym.Core.FnSig.Used
         let overflowFlag : int array = Array.zeroCreate 1
         let mutable curM = cguHead.[cguIdx]
         while curM >= 0 && curM < cguNext.Length do
