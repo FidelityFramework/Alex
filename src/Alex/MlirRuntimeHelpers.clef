@@ -10,7 +10,7 @@ open Alex.MlirByteWriter
 open MlirByteWriterImpl
 
 /// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.platform-bindings.backend-independent@0201
-let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (attrFlags: int) : unit =
+let emitAbiType (sym: SymStore) (out: OutputBuffer) (st: int array) (pty: int) (attrFlags: int) : unit =
     let abiTag = paramAbiTag attrFlags
     if (attrFlags &&& 3) <> 0 || (isAnyViewTy (mlirRepTy sym pty) && abiTag <> 0) then
         emitStr out st "index"
@@ -25,7 +25,7 @@ let emitAbiType (sym: SymStore) (out: int array) (st: int array) (pty: int) (att
         elif abiTag = 10 then emitStr out st "f64"
         else emitMlirType sym out st pty
 
-let emitAbiRetSuffix (out: int array) (st: int array) (retAbi: int) : unit =
+let emitAbiRetSuffix (out: OutputBuffer) (st: int array) (retAbi: int) : unit =
     if retAbi = (int AbiRetKind.Void) then emitStr out st ")\n"
     elif retAbi = (int AbiRetKind.U8) || retAbi = (int AbiRetKind.I8) then emitStr out st ") -> i8\n"
     elif retAbi = (int AbiRetKind.U16) || retAbi = (int AbiRetKind.I16) then emitStr out st ") -> i16\n"
@@ -76,7 +76,7 @@ let isPtrSizedExternArg (sym: SymStore) (pty: int) (aFlags: int) : bool =
     || abiTag = 4
     || (abiTag = 0 && (rty = (int PrimType.Int) || isCHandleTy rty || isNicheOptCHandleTy sym rty))
 
-let emitExternTargetSymName (src: int array) (off: int) (len: int) (cArgCnt: int) (sigPStart: int) (retAbi: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (out: int array) (st: int array) : unit =
+let emitExternTargetSymName (src: int array) (off: int) (len: int) (cArgCnt: int) (sigPStart: int) (retAbi: int) (retTy: int) (ast: AstSoA) (ex: int array) (sym: SymStore) (out: OutputBuffer) (st: int array) : unit =
     if cArgCnt = 1 && sigPStart >= 0 && sigPStart < ex.Length then
         let pn0 = ex.[sigPStart]
         let ptrArg = pn0 >= 0 && pn0 < ast.Ty.Length && isPtrSizedExternArg sym (astEffTy ast (pn0)) ast.F3.[pn0].Idx
@@ -91,16 +91,16 @@ let emitExternTargetSymName (src: int array) (off: int) (len: int) (cArgCnt: int
     else
         emitSlice out st src off len
 
-let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let mutable wi = 0
     while wi < pCnt do
-        let tmpS = stk.[tBase + wi]
+        let tmpS = stk.Data.[tBase + wi]
         if tmpS >= 0 then
             let pn = ex.[pStart + wi]
             let ptyRaw = (astEffTy ast (pn))
             let aFlags = astEffParamAttr ast pn
             let abiTag = paramAbiTag aFlags
-            let pSsa = stk.[pBase + wi]
+            let pSsa = stk.Data.[pBase + wi]
             if isPassingRefTy ptyRaw && passingRefElemTy sym ptyRaw = (int PrimType.Int) && (abiTag = 1 || abiTag = 2) then
                 if isOutRefTy ptyRaw || isByRefTy ptyRaw then
                     let v32 = freshSsa st
@@ -183,7 +183,7 @@ let emitExternWritebacks (pStart: int) (pCnt: int) (pBase: int) (tBase: int) (as
         wi <- wi + 1
 
 /// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ffi.uncounted-string-staging@0172, rule.access-kind.passing-types@0145
-let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
     let pStart = _sFn.ParamStart.[fo]
@@ -193,7 +193,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     let retAbi = externRetAbiOf flags
     let cSymTok = _sFn.Aux.[fo]
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
-    let pBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let pBase = stk.Used
     emitStr out st "  func.func @clef_"
     emitSlice out st src _sFn.NameOff.[fo] _sFn.NameLen.[fo]
     emitStr out st "("
@@ -211,13 +211,13 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
     emitMlirType sym out st retTy
     emitStr out st " {\n"
     // Reserve temporary narrowed-buffer SSA slot per parameter (-1 = none)
-    let tBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let tBase = stk.Used
     let mutable ti = 0
     while ti < pCnt do
         pushStk stk st (-1)
         ti <- ti + 1
     // Marshal each parameter
-    let mBase = st.[(stSlotIdx StateSlot.StkTop)]
+    let mBase = stk.Used
     let mutable mi = 0
     while mi < pCnt do
         let pn = ex.[pStart + mi]
@@ -225,7 +225,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         let pty = if isPassingRefTy ptyRaw then passingRefElemTy sym ptyRaw else ptyRaw
         let aFlags = astEffParamAttr ast pn
         let abiTag = paramAbiTag aFlags
-        let pSsa = stk.[pBase + mi]
+        let pSsa = stk.Data.[pBase + mi]
         if hasArrFlag aFlags ArrFlag.Mut then
             // [<NullTerminated>] string -> index via zero-copy or alloca+copy
             let c0 = freshSsa st
@@ -429,7 +429,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " = memref.extract_aligned_pointer_as_index "
                 emitSsa out st tmp32
                 emitStr out st " : memref<i32> -> index\n"
-                stk.[tBase + mi] <- tmp32
+                stk.Data.[tBase + mi] <- tmp32
                 pushStk stk st pIdx
             elif pty = (int PrimType.IntArr) && (abiTag = 5 || abiTag = 6) then
                 // Pure NTU `[<Abi(Uint8|Sint8)>]` passing-ref (`inref`/`outref`/`byref`) int array -> temporary memref<?xi8>
@@ -494,7 +494,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st " = memref.extract_aligned_pointer_as_index "
                 emitSsa out st tmp
                 emitStr out st " : memref<?xi8> -> index\n"
-                stk.[tBase + mi] <- tmp
+                stk.Data.[tBase + mi] <- tmp
                 pushStk stk st pIdx
             elif isPassingRefTy ptyRaw && not (isMemRefTy sym pty) then
                 let sBase = freshSsa st
@@ -611,17 +611,17 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                 emitStr out st "    "
                 emitSsa out st casted
                 emitStr out st " = arith.index_cast "
-                emitSsa out st stk.[mBase + ki]
+                emitSsa out st stk.Data.[mBase + ki]
                 emitStr out st " : index to i64\n"
-                stk.[mBase + ki] <- casted
+                stk.Data.[mBase + ki] <- casted
             elif not myIsIdx && caIsIdx then
                 let casted = freshSsa st
                 emitStr out st "    "
                 emitSsa out st casted
                 emitStr out st " = arith.index_cast "
-                emitSsa out st stk.[mBase + ki]
+                emitSsa out st stk.Data.[mBase + ki]
                 emitStr out st " : i64 to index\n"
-                stk.[mBase + ki] <- casted
+                stk.Data.[mBase + ki] <- casted
             ki <- ki + 1
     let sigPStart = if useCanon then canonPStart else pStart
     let effRetAbi = if useCanon && canonFi >= 0 && canonFi < _sFn.Flags.Length then externRetAbiOf (symEffFnFlags sym (canonFi)) else retAbi
@@ -633,7 +633,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         let mutable ci = 0
         while ci < cArgCnt do
             if ci > 0 then emitStr out st ", "
-            emitSsa out st stk.[mBase + ci]
+            emitSsa out st stk.Data.[mBase + ci]
             ci <- ci + 1
         emitStr out st ") : ("
         let mutable ci2 = 0
@@ -660,7 +660,7 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
         let mutable ci = 0
         while ci < cArgCnt do
             if ci > 0 then emitStr out st ", "
-            emitSsa out st stk.[mBase + ci]
+            emitSsa out st stk.Data.[mBase + ci]
             ci <- ci + 1
         emitStr out st ") : ("
         let mutable ci2 = 0
@@ -704,11 +704,11 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                     let lPn = ex.[pStart + lenIdx]
                     let lpTy = (astEffTy ast (lPn))
                     let lAbi = paramAbiTag (astEffParamAttr ast lPn)
-                    let pLenSsa = stk.[pBase + lenIdx]
+                    let pLenSsa = stk.Data.[pBase + lenIdx]
                     if isPassingRefTy lpTy then
-                        if isInRefTy lpTy && (lAbi = 1 || lAbi = 2) && stk.[tBase + lenIdx] >= 0 then
+                        if isInRefTy lpTy && (lAbi = 1 || lAbi = 2) && stk.Data.[tBase + lenIdx] >= 0 then
                             let v32L = freshSsa st
-                            emitStr out st "    "; emitSsa out st v32L; emitStr out st " = memref.load "; emitSsa out st stk.[tBase + lenIdx]; emitStr out st "[] : memref<i32>\n"
+                            emitStr out st "    "; emitSsa out st v32L; emitStr out st " = memref.load "; emitSsa out st stk.Data.[tBase + lenIdx]; emitStr out st "[] : memref<i32>\n"
                             let v64L = freshSsa st
                             emitStr out st "    "; emitSsa out st v64L
                             if lAbi = 1 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
@@ -722,13 +722,13 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
                         let v64L = freshSsa st
                         emitStr out st "    "; emitSsa out st v64L
                         if lAbi = 1 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
-                        emitSsa out st stk.[mBase + lenIdx]; emitStr out st " : i32 to i64\n"
+                        emitSsa out st stk.Data.[mBase + lenIdx]; emitStr out st " : i32 to i64\n"
                         lenSsa <- v64L
                     elif lAbi = 5 || lAbi = 6 then
                         let v64L = freshSsa st
                         emitStr out st "    "; emitSsa out st v64L
                         if lAbi = 6 then emitStr out st " = arith.extsi " else emitStr out st " = arith.extui "
-                        emitSsa out st stk.[mBase + lenIdx]; emitStr out st " : i8 to i64\n"
+                        emitSsa out st stk.Data.[mBase + lenIdx]; emitStr out st " : i8 to i64\n"
                         lenSsa <- v64L
                     else
                         lenSsa <- pLenSsa
@@ -831,9 +831,9 @@ let emitExternWrapper (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (
             emitMlirType sym out st retTy
             emitStr out st "\n"
     emitStr out st "  }\n"
-    st.[(stSlotIdx StateSlot.StkTop)] <- pBase
+    restoreStk stk st pBase
 
-let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (symBase: string) (chunkBase: string) (memTy: string) (out: int array) (st: int array) : unit =
+let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (symBase: string) (chunkBase: string) (memTy: string) (out: OutputBuffer) (st: int array) : unit =
     if not emitDefs then
         // Multi-CGU consumer: import chunk table directly for inline portable MLIR unbox (`emitInlineUnbox`)
         // and declare `@__phg_box_*`.
@@ -1013,7 +1013,7 @@ let emitBoxUnboxHelperPair (emitDefs: bool) (isPublic: bool) (fnHdr: string) (sy
         emitStr out st "  }\n"
 
 /// @spec-rule: rule.atomic.supplied@0177, rule.atomic.portable-ordering@0177
-let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let fnHdr = if isPublic then "  func.func @" else "  func.func private @"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseEmptyI64Global] <> 0 then
         emitStr out st "  memref.global \"private\" constant @__clef_empty_i64 : memref<1xi64> = dense<[0]>\n"
@@ -1106,10 +1106,10 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
         if (fm &&& 32) <> 0 then emitStr out st "  func.func private @__clef_ffi_view_i64(i64, i64) -> memref<?xi64, strided<[1], offset: ?>>\n"
     if sym.Raw.[mlirFlagIdx MlirFlagSlot.UseFnPtr] <> 0 then
         let _sFnSig = sym.Core.FnSig
-        let fpCnt = sym.Raw.[(symSlot SymRegion.FnPtrCnt)]
+        let fpCnt = sym.Aux.FnPtr.Used
         let mutable fpId = 0
-        while fpId < fpCnt && fpId < sym.Aux.FnPtr.Length do
-            let sigTy = sym.Aux.FnPtr.[fpId]
+        while fpId < fpCnt && fpId < sym.Aux.FnPtr.Data.Length do
+            let sigTy = sym.Aux.FnPtr.Data.[fpId]
             if symFnPtrIsUsed sym fpId && sigTy >= (int TypeRange.FnBase) && sigTy < (int TypeRange.TvarBase) then
                 let so = sigTy - (int TypeRange.FnBase)
                 let pCnt = _sFnSig.ParamCnt.[so]
@@ -3060,16 +3060,16 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
             emitStr out st "    func.return %res : f64\n"
             emitStr out st "  }\n"
 
-let emitRuntimeHelpers (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitRuntimeHelpers (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     emitRuntimeHelpersMode true false sym st out
 
 /// Stage 4 read-only runtime-helper emitter consuming `BackendEmitCtx`:
 /// enforces strict `Has_no_heap` contract (`beAllowsHeapRuntime emitCtx`) so freestanding MCU targets never emit heap-allocating runtime helpers.
-let emitRuntimeHelpersModeWithCtx (emitCtx: BackendEmitCtx) (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitRuntimeHelpersModeWithCtx (emitCtx: BackendEmitCtx) (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     if beAllowsHeapRuntime emitCtx then
         emitRuntimeHelpersMode emitDefs isPublic sym st out
 
-let emitRuntimeHelpersWithCtx (emitCtx: BackendEmitCtx) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitRuntimeHelpersWithCtx (emitCtx: BackendEmitCtx) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     emitRuntimeHelpersModeWithCtx emitCtx true false sym st out
 
 let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
@@ -3085,12 +3085,12 @@ let fnTakesEnvParam (fi: int) (sym: SymStore) : bool =
         else false
     else false
 
-let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: int) (clsSsa: int) (fidSsa: int) (argBase: int) (pCnt: int) (retTy: int) (indent: int) (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : int =
+let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: int) (clsSsa: int) (fidSsa: int) (argBase: int) (pCnt: int) (retTy: int) (indent: int) (src: int array) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     let _sFn = sym.Core.Fn
     if matchCnt = 0 then
         emitZero sym out st indent retTy
     elif idx = matchCnt - 1 then
-        let fi = stk.[matchBase + idx]
+        let fi = stk.Data.[matchBase + idx]
         let fo = fi
         let pStart = _sFn.ParamStart.[fo]
         let needEnv = fnTakesEnvParam fi sym
@@ -3104,7 +3104,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         let mutable a = 0
         while a < pCnt do
             if needEnv || a > 0 then emitStr out st ", "
-            emitSsa out st stk.[argBase + a]
+            emitSsa out st stk.Data.[argBase + a]
             a <- a + 1
         emitStr out st ") : ("
         if needEnv then emitStr out st "memref<?xi64>"
@@ -3118,7 +3118,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         emitStr out st "\n"
         r
     else
-        let fi = stk.[matchBase + idx]
+        let fi = stk.Data.[matchBase + idx]
         let fo = fi
         let pStart = _sFn.ParamStart.[fo]
         let needEnv = fnTakesEnvParam fi sym
@@ -3154,7 +3154,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         let mutable a = 0
         while a < pCnt do
             if needEnv || a > 0 then emitStr out st ", "
-            emitSsa out st stk.[argBase + a]
+            emitSsa out st stk.Data.[argBase + a]
             a <- a + 1
         emitStr out st ") : ("
         if needEnv then emitStr out st "memref<?xi64>"
@@ -3186,7 +3186,7 @@ let rec emitApplyChainRec (sigId: int) (matchBase: int) (idx: int) (matchCnt: in
         res
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217
-let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int array) (filterSigs: bool) (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int array) (filterSigs: bool) (src: int array) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let _sFnSig = sym.Core.FnSig
     let _sLamMeta = sym.Ext.LamMeta
@@ -3213,9 +3213,9 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
             else
-                let savedTop = st.[(stSlotIdx StateSlot.StkTop)]
+                let savedTop = stk.Used
                 // Collect all non-extern, non-erased, non-direct functions matching this exact signature
-                let matchBase = st.[(stSlotIdx StateSlot.StkTop)]
+                let matchBase = stk.Used
                 let mutable fi = 0
                 while fi < fnCnt do
                     let fo = fi
@@ -3236,10 +3236,10 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
                         if ok then
                             pushStk stk st fi
                     fi <- fi + 1
-                let matchCnt = st.[(stSlotIdx StateSlot.StkTop)] - matchBase
+                let matchCnt = stk.Used - matchBase
                 st.[(stSlotIdx StateSlot.Ssa)] <- 0
                 let clsSsa = freshSsa st
-                let argBase = st.[(stSlotIdx StateSlot.StkTop)]
+                let argBase = stk.Used
                 if isPublic then emitStr out st "  func.func @__clef_apply_"
                 else emitStr out st "  func.func private @__clef_apply_"
                 emitInt out st sigId
@@ -3267,10 +3267,10 @@ let emitIndirectDispatchersMode (emitDefs: bool) (isPublic: bool) (usedSig: int 
                 emitMlirType sym out st retTy
                 emitStr out st "\n"
                 emitStr out st "  }\n"
-                st.[(stSlotIdx StateSlot.StkTop)] <- savedTop
+                restoreStk stk st savedTop
         sigId <- sigId + 1
 
-let emitIndirectDispatchers (src: int array) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitIndirectDispatchers (src: int array) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let dummy : int array = Array.zeroCreate 1
     emitIndirectDispatchersMode true false dummy false src ast ex stk sym st out
 

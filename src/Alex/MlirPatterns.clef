@@ -12,7 +12,7 @@ open MlirByteWriterImpl
 let emitPatIsSimple (pid: int) (ast: AstSoA) : bool =
     pid < 0 || (int ast.Kind.[pid]) = (int NodeKind.PatWild) || ((int ast.Kind.[pid]) = (int NodeKind.PatVar) && ast.F4.[pid].Idx = 0)
 
-let emitPackToElemWidth (sym: SymStore) (out: int array) (st: int array) (indent: int) (at: int) (valS0: int) (valTy: int) : int =
+let emitPackToElemWidth (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (at: int) (valS0: int) (valTy: int) : int =
     if at = (int PrimType.StrArr) then
         let bx = freshSsa st
         emitIndent out st indent
@@ -58,7 +58,7 @@ let emitPackToElemWidth (sym: SymStore) (out: int array) (st: int array) (indent
 /// tag-only unions, a boxed empty buffer for strings / arrays / views, and a freshly boxed zero-filled node for
 /// records, tuples, options, results, lists and payload unions (component handles built recursively). Closures, arenas
 /// and self-recursive union payloads have no finite zero node and keep the `0` sentinel.
-let rec emitZeroBoxedI64 (sym: SymStore) (out: int array) (st: int array) (indent: int) (ty: int) (depth: int) : int =
+let rec emitZeroBoxedI64 (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (ty: int) (depth: int) : int =
     require (0 <= depth && depth <= 16)
     decreases (16 - depth)
     let rty = mlirRepTy sym ty
@@ -127,7 +127,7 @@ let rec emitZeroBoxedI64 (sym: SymStore) (out: int array) (st: int array) (inden
 /// (`emitZeroBoxedI64`), allocated once per element when the node has addressable components so that no two
 /// elements alias; unboxed elements receive the zero bit pattern of storage width `cb`.
 /// @spec-rule: rule.arena.alloc-zero-inhabited@0167, rule.arena.try-alloc-supplied@0223
-let emitZeroFillContig (sym: SymStore) (out: int array) (st: int array) (indent: int) (viewS: int) (viewTy: int) (nIdx: int) (c0: int) (c1: int) (cb: int) : unit =
+let emitZeroFillContig (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (viewS: int) (viewTy: int) (nIdx: int) (c0: int) (c1: int) (cb: int) : unit =
     let boxed = isBoxedContainerElem sym viewTy
     let elemTy = if boxed then contiguousElemTy sym viewTy else -1
     let ek = if boxed then classifyType (mlirRepTy sym elemTy) else TypeKind.Fn
@@ -162,7 +162,7 @@ let emitZeroFillContig (sym: SymStore) (out: int array) (st: int array) (indent:
     emitStr out st "}\n"
 
 /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.index.demand@0062, rule.string.treated-as-array@0068
-let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) : int =
+let emitLoadContigElem (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) : int =
     let ld = freshSsa st
     emitIndent out st indent
     emitSsa out st ld
@@ -214,7 +214,7 @@ let emitLoadContigElem (sym: SymStore) (out: int array) (st: int array) (indent:
             extS
 
 /// @spec-rule: rule.ntu.coeffects-preserved@0232, rule.element-assignment.demand@0062
-let emitStoreContigElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) (valS0: int) (valTy: int) : unit =
+let emitStoreContigElem (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (arrS: int) (at: int) (idxI: int) (valS0: int) (valTy: int) : unit =
     let valS = emitPackToElemWidth sym out st indent at valS0 valTy
     emitIndent out st indent
     emitStr out st "memref.store "
@@ -228,7 +228,7 @@ let emitStoreContigElem (sym: SymStore) (out: int array) (st: int array) (indent
     emitStr out st "\n"
 
 /// @spec-rule: rule.slice.omitted-bounds@0067, rule.slice.demand@0068, rule.string.slice-gives-string@0068
-let emitClampedBounds (sym: SymStore) (out: int array) (st: int array) (indent: int) (srcS: int) (srcTy: int) (loSOpt: int) (loTy: int) (hiSOpt: int) (hiTy: int) (outPair: int array) : unit =
+let emitClampedBounds (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (srcS: int) (srcTy: int) (loSOpt: int) (loTy: int) (hiSOpt: int) (hiTy: int) (outPair: int array) : unit =
     let c0Idx = emitConstIdx out st indent 0
     let lenIdx = freshSsa st
     emitIndent out st indent
@@ -321,7 +321,7 @@ let emitClampedBounds (sym: SymStore) (out: int array) (st: int array) (indent: 
     outPair.[0] <- loIdx
     outPair.[1] <- cntIdx
 
-let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int) (bufSlot: int) (cntSlot: int) (capSlot: int) (arrTy: int) (valS0: int) (valTy: int) : unit =
+let emitCompAppend (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (bufSlot: int) (cntSlot: int) (capSlot: int) (arrTy: int) (valS0: int) (valTy: int) : unit =
     let c0 = emitConstIdx out st indent 0
     let c1 = emitConstIdx out st indent 1
     let c2 = emitConstIdx out st indent 2
@@ -457,7 +457,7 @@ let emitCompAppend (sym: SymStore) (out: int array) (st: int array) (indent: int
 /// - When `arenaS >= 0` (arena-backed), emits zero-copy `memref.subview %srcS[0][%finCnt][1]`.
 /// - When `arenaS < 0` (heap-backed), allocates an exact-sized base `memref.alloc(%finCnt)`, copies `0..finCnt-1`,
 ///   and emits `memref.dealloc %srcS` so the returned SSA is ALWAYS a base `memref.alloc` (never a subview) with 0 leaked capacity.
-let emitCompTrimOwned (sym: SymStore) (out: int array) (st: int array) (indent: int) (arenaS: int) (srcS: int) (finCnt: int) (arrTy: int) : int =
+let emitCompTrimOwned (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (arenaS: int) (srcS: int) (finCnt: int) (arrTy: int) : int =
     if arenaS >= 0 then
         let trimmed = freshSsa st
         emitIndent out st indent
@@ -521,7 +521,7 @@ let emitCompTrimOwned (sym: SymStore) (out: int array) (st: int array) (indent: 
 
 /// @spec-rule: rule.match.first-arm-selected@0030, rule.pattern.union-case.matches@0053, rule.pattern.array.matches@0060, rule.pattern.cons.on-array@0068
 /// @spec-rule: rule.pattern.wildcard.matches@0042, rule.pattern.constant.matches@0042, rule.pattern.or.matches@0042, rule.pattern.enumeration-constant@0057, rule.pattern.cons.on-string@0068, rule.pattern.name-is-literal@0087, rule.pattern.constant.negative@0102
-let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : int =
     let _sMatchPlan = sym.Work.MatchPlan
     let o = pid
     match toNodeKind ((int ast.Kind.[o])) with
@@ -889,13 +889,13 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 emitIndent out st indent
                 emitSsa out st kS
                 emitStr out st " = arith.constant dense<["
-                emitInt out st sym.Work.MatchLut.[baseI]
+                emitInt out st sym.Work.MatchLut.Data.[baseI]
                 emitStr out st ", "
-                emitInt out st sym.Work.MatchLut.[baseI + 1]
+                emitInt out st sym.Work.MatchLut.Data.[baseI + 1]
                 emitStr out st ", "
-                emitInt out st sym.Work.MatchLut.[baseI + 2]
+                emitInt out st sym.Work.MatchLut.Data.[baseI + 2]
                 emitStr out st ", "
-                emitInt out st sym.Work.MatchLut.[baseI + 3]
+                emitInt out st sym.Work.MatchLut.Data.[baseI + 3]
                 emitStr out st "]> : vector<4xi64>\n"
                 let cmpS = freshSsa st
                 emitIndent out st indent
@@ -1411,7 +1411,7 @@ let rec emitPatternTest (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
         s
 
 /// @spec-rule: rule.pattern.variable.binds@0061, rule.pattern.variable.takes-value-held@0061, rule.pattern.tuple.matches@0042, rule.pattern.and.matches@0042, rule.pattern.cons.on-string@0068
-let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let o = pid
     let k = (int ast.Kind.[o])
     if k = (int NodeKind.PatVar) then
@@ -1601,15 +1601,15 @@ let rec emitPatternBind (pid: int) (scrutS: int) (scrutTy: int) (indent: int) (s
                 emitStr out st "\n"
                 emitPatternBind tPat tS tailTy indent src tok ast ex sym st out
 
-let emitLoadArrElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) : int =
+let emitLoadArrElem (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) : int =
     require (indent >= 0)
     emitLoadContigElem sym out st indent arrS arrTy idxS
 
-let emitStoreArrElem (sym: SymStore) (out: int array) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) (valS: int) (valTy: int) : unit =
+let emitStoreArrElem (sym: SymStore) (out: OutputBuffer) (st: int array) (indent: int) (arrS: int) (arrTy: int) (idxS: int) (valS: int) (valTy: int) : unit =
     require (indent >= 0)
     emitStoreContigElem sym out st indent arrS arrTy idxS valS valTy
 
-let emitScanLoadI64Slot (out: int array) (st: int array) (indent: int) (slot: int) (isBoxCell: int) : int =
+let emitScanLoadI64Slot (out: OutputBuffer) (st: int array) (indent: int) (slot: int) (isBoxCell: int) : int =
     if isBoxCell <> 0 then
         emitLoadI64Slot out st indent slot 0
     else
@@ -1621,7 +1621,7 @@ let emitScanLoadI64Slot (out: int array) (st: int array) (indent: int) (slot: in
         emitStr out st "[] : memref<i64>\n"
         ld
 
-let emitScanStoreI64Slot (out: int array) (st: int array) (indent: int) (slot: int) (isBoxCell: int) (valS: int) : unit =
+let emitScanStoreI64Slot (out: OutputBuffer) (st: int array) (indent: int) (slot: int) (isBoxCell: int) (valS: int) : unit =
     if isBoxCell <> 0 then
         emitStoreI64Slot out st indent slot 0 valS
     else
@@ -1633,7 +1633,7 @@ let emitScanStoreI64Slot (out: int array) (st: int array) (indent: int) (slot: i
         emitStr out st "[] : memref<i64>\n"
 
 /// @spec-rule: rule.saturation.projection@0239, rule.while.is-conditional@0041
-let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : int =
+let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : int =
     require (indent >= 0)
     let _sLoc = sym.Core.Loc
     let lit = phgScanModuleLiteral ast sym nid
@@ -1659,7 +1659,7 @@ let emitScanScalarI64 (nid: int) (indent: int) (src: int array) (tok: TokenSoA) 
         else emitConstI64 out st indent (-1)
 
 /// Emit runtime `0 <= v && v <= 255` guards for every variable RHS in an auto-vectorized octet scan predicate.
-let rec emitScanVarGuards (nid: int) (ltN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (c0: int) (c255: int) (curOk: int) (depth: int) : int =
+let rec emitScanVarGuards (nid: int) (ltN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) (c0: int) (c255: int) (curOk: int) (depth: int) : int =
     require (indent >= 0 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     if nid = ltN || nid < 0 || depth >= ast.Kind.Length then curOk
@@ -1734,7 +1734,7 @@ let scanCmpPredStr (op: int) (flipped: bool) : string =
         else "ule"
 
 /// Emit vectorized `vector<Nxi1>` continue-predicate mask for an auto-inferred byte-scan loop.
-let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneStr: string) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) (depth: int) : int =
+let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneStr: string) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) (depth: int) : int =
     require (indent >= 0 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     if nid = ltN || nid < 0 || depth >= ast.Kind.Length then allOnes
@@ -1834,7 +1834,7 @@ let rec emitScanVecPred (nid: int) (ltN: int) (vecS: int) (allOnes: int) (laneSt
         else allOnes
 
 /// Emit 32-wide + 16-wide packed-byte SIMD prelude for an auto-classified `DP_LOOP_SIMD4` byte-scan `while` loop.
-let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int) (ltN: int) (condN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitByteScanSimdPrelude (pSlot: int) (isBoxCell: int) (bufS: int) (endS: int) (ltN: int) (condN: int) (indent: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     require (indent >= 0 && indent <= 9223372036854775807 / 2 - 4)
     let c0 = emitConstI64 out st indent 0
     let c255 = emitConstI64 out st indent 255

@@ -564,7 +564,7 @@ let rec exprHasStackDu (nid: int) (ast: AstSoA) (ex: int array) (sym: SymStore) 
 
 /// Only the Boolean result crosses the condition's stack scope.
 /// @spec-rule: rule.while.is-conditional@0041, rule.memory.deterministic-region-lifecycle@0222
-let mlBeginConditionScope (indent: int) (st: int array) (out: int array) : int =
+let mlBeginConditionScope (indent: int) (st: int array) (out: OutputBuffer) : int =
     require (indent >= 0)
     let scope = freshSsa st
     emitIndent out st indent
@@ -573,7 +573,7 @@ let mlBeginConditionScope (indent: int) (st: int array) (out: int array) : int =
     scope
 
 /// @spec-rule: rule.while.is-conditional@0041, rule.memory.deterministic-region-lifecycle@0222
-let mlEndConditionScope (scope: int) (value: int) (indent: int) (st: int array) (out: int array) : int =
+let mlEndConditionScope (scope: int) (value: int) (indent: int) (st: int array) (out: OutputBuffer) : int =
     require (indent >= 0)
     ensure fun r -> r = scope
     emitIndent out st (indent + 1)
@@ -802,7 +802,7 @@ let mlCollectLoopPromo
     require (outLocs.Length >= ML_PROMO_MAX)
     ensure fun r -> r >= 0 && r <= ML_PROMO_MAX
     let _sLoc = sym.Core.Loc
-    let rawLocCnt = st.[(stSlotIdx StateSlot.LocCnt)]
+    let rawLocCnt = sym.Core.Loc.Used
     let preLocCnt = if rawLocCnt <= 0 then 0 elif rawLocCnt > ML_PROMO_LOC_CAP then ML_PROMO_LOC_CAP else rawLocCnt
     if preLocCnt <= 0 then 0
     else
@@ -854,7 +854,7 @@ let mlCollectIfSsaMut
     require (outLocs.Length >= ML_PROMO_MAX)
     ensure fun r -> r >= 0 && r <= ML_PROMO_MAX
     let _sLoc = sym.Core.Loc
-    let rawLocCnt = st.[(stSlotIdx StateSlot.LocCnt)]
+    let rawLocCnt = sym.Core.Loc.Used
     let preLocCnt = if rawLocCnt <= 0 then 0 elif rawLocCnt > ML_PROMO_LOC_CAP then ML_PROMO_LOC_CAP else rawLocCnt
     let mutable hasActiveSsa = false
     let mutable ci = 0
@@ -885,7 +885,7 @@ let mlCollectIfSsaMut
 /// Emit initial value load (for `memref`-backed locals) or direct SSA fetch (for already-promoted outer locals).
 let mlEmitPromoEnter
     (pLocs: int array) (pCnt: int) (savedInfo: int array) (initSsas: int array)
-    (indent: int) (sym: SymStore) (st: int array) (out: int array) : unit =
+    (indent: int) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     require (pCnt >= 0 && pCnt <= ML_PROMO_MAX && pLocs.Length >= ML_PROMO_MAX && savedInfo.Length >= ML_PROMO_MAX && initSsas.Length >= ML_PROMO_MAX)
     let _sLoc = sym.Core.Loc
     let mutable j = 0
@@ -914,7 +914,7 @@ let mlEmitPromoEnter
 /// Restore each promoted local after loop exit: write back to `memref.alloca` if newly promoted, or update SSA if outer-promoted.
 let mlEmitPromoExit
     (pLocs: int array) (pCnt: int) (savedInfo: int array) (outSsas: int array)
-    (indent: int) (sym: SymStore) (st: int array) (out: int array) : unit =
+    (indent: int) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     require (pCnt >= 0 && pCnt <= ML_PROMO_MAX && pLocs.Length >= ML_PROMO_MAX && savedInfo.Length >= ML_PROMO_MAX && outSsas.Length >= ML_PROMO_MAX)
     let _sLoc = sym.Core.Loc
     let mutable j = 0

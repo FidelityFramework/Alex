@@ -256,7 +256,7 @@ let rec scanFnConsts (nid: int) (inLoop: bool) (src: int array) (tok: TokenSoA) 
             scanFnConsts ast.F1.[o].Idx inLoop src tok ast ex sym st counts (depth + 1)
         | _ -> ()
 
-let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     st.[(stSlotIdx StateSlot.C0I64)] <- 0
     st.[(stSlotIdx StateSlot.C1I64)] <- 0
     st.[(stSlotIdx StateSlot.C2I64)] <- 0
@@ -305,7 +305,7 @@ let emitHoistedEntryConsts (bodyN: int) (src: int array) (tok: TokenSoA) (ast: A
             st.[(stSlotIdx StateSlot.C2I64)] <- p2
 
 /// @spec-rule: rule.placement.general-four-point-lattice@0225
-let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
+let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
     decreases (64 - depth)
     if nid >= 0 && depth < 64 then
@@ -412,12 +412,12 @@ let rec emitConstFlashArrGlobalsMode (nid: int) (skipNestedLam: bool) (emittedFl
                 i <- i + 1
         | _ -> ()
 
-let emitConstFlashArrGlobals (nid: int) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) (depth: int) : unit =
+let emitConstFlashArrGlobals (nid: int) (emittedFlash: bool array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) (depth: int) : unit =
     require (0 <= depth && depth <= 64)
     emitConstFlashArrGlobalsMode nid false emittedFlash src tok ast ex sym st out depth
 
 /// @spec-rule: rule.platform-bindings.backend-independent@0201
-let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let fo = fi
     let flags = (symEffFnFlags sym (fo))
@@ -438,7 +438,7 @@ let emitExternCDecl (fi: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex
     if isExternMemRefRet sym retAbi (symEffFnRetTy sym (fo)) then emitStr out st ") -> memref<?xi64>\n"
     else emitAbiRetSuffix out st retAbi
 
-let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
@@ -493,7 +493,7 @@ let emitFnDecl (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: Sy
 /// The initial edge uses the function arguments. A back edge uses the complete
 /// tuple of next values, so swapping arguments never overwrites a live operand.
 /// @spec-rule: rule.application.is-match@0036, rule.rec.names-in-bodies@0037
-let emitTailEdge (initial: bool) (baseTop: int) (pCnt: int) (stk: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitTailEdge (initial: bool) (baseTop: int) (pCnt: int) (stk: ScratchStack) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     require (pCnt >= 0)
     let loc = sym.Core.Loc
     emitStr out st "    cf.br ^tail("
@@ -502,7 +502,7 @@ let emitTailEdge (initial: bool) (baseTop: int) (pCnt: int) (stk: int array) (sy
         invariant (0 <= pos && pos <= pCnt)
         decreases (pCnt - pos)
         if pos > 0 then emitStr out st ", "
-        emitSsa out st (if initial then loc.SlotInfo.[pos] else stk.[baseTop + pos])
+        emitSsa out st (if initial then loc.SlotInfo.[pos] else stk.Data.[baseTop + pos])
         pos <- pos + 1
     emitStr out st " : "
     pos <- 0
@@ -529,7 +529,7 @@ let emitTailEdge (initial: bool) (baseTop: int) (pCnt: int) (stk: int array) (sy
         emitStr out st "):\n"
 
 /// @spec-rule: rule.saturation.projection@0239, rule.match.other-arms-not-evaluated@0030, rule.rec.names-in-bodies@0037
-let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) (depth: int) : unit =
+let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) (depth: int) : unit =
     require (pCnt >= 0 && 0 <= depth && depth <= ast.Kind.Length)
     decreases (ast.Kind.Length - depth)
     if pCnt = 0 || depth >= ast.Kind.Length || phgGetDispatchPlan phgNodes (nid + 1) <> int DispatchPlanKind.SelfTail then
@@ -560,7 +560,7 @@ let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok
         emitStr out st ":\n"
         emitTailResult ast.F3.[nid].Idx pCnt retTy src tok ast ex stk sym strBuf st phgNodes out (depth + 1)
     else
-        let baseTop = st.[stSlotIdx StateSlot.StkTop]
+        let baseTop = stk.Used
         let args = ast.F2.[nid].Idx
         let mutable pos = 0
         while pos < pCnt do
@@ -570,11 +570,20 @@ let rec emitTailResult (nid: int) (pCnt: int) (retTy: int) (src: int array) (tok
             pushStk stk st arg
             pos <- pos + 1
         emitTailEdge false baseTop pCnt stk sym st out
-        st.[stSlotIdx StateSlot.StkTop] <- baseTop
+        restoreStk stk st baseTop
+
+/// The local stack and comprehension slots are private to one emission.
+let mlEmitterSymbols (published: SymStore) : SymStore =
+    let core = published.Core
+    let work = published.Work
+    let slots = symCloneIntColLen work.State SYM_WORK_STATE_LEN
+    let scratch = { core with Loc = symLocSoaCreate () }
+    let state = { work with State = slots }
+    { published with Core = scratch; Work = state }
 
 /// @spec-rule: rule.closure.flat-and-non-null@0217, rule.startup.lazy-by-default@0206, rule.placement.general-four-point-lattice@0225
 /// @spec-rule: rule.saturation.projection@0239, rule.placement.general-four-point-lattice@0225, rule.startup.lazy-by-default@0206
-let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let mlEmitFnOnScratch (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let _sCap = sym.Ext.Cap
     let _sLamMeta = sym.Ext.LamMeta
@@ -599,8 +608,7 @@ let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (t
     let ownerTag = (flags >>> 16) &&& 4095
     st.[(stSlotIdx StateSlot.CurMod)] <- if ownerTag > 0 then ownerTag - 1 else -1
     st.[(stSlotIdx StateSlot.Ssa)] <- 0
-    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
-    st.[(stSlotIdx StateSlot.LocFloor)] <- 0
+    symLocReset sym.Core.Loc
     st.[(stSlotIdx StateSlot.CurFn)] <- fi2
     emitStr out st "  func.func "
     emitFnSymName fi2 src sym out st
@@ -821,7 +829,7 @@ let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (t
             emitStr out st " : "
             emitMlirType sym out st retTy
             emitStr out st "\n"
-        elif isLam = 0 && pCnt > 0 && pCnt = st.[stSlotIdx StateSlot.LocCnt] && phgGetDispatchPlan phgNodes (bodyN + 1) = int DispatchPlanKind.SelfTail then
+        elif isLam = 0 && pCnt > 0 && pCnt = sym.Core.Loc.Used && phgGetDispatchPlan phgNodes (bodyN + 1) = int DispatchPlanKind.SelfTail then
             emitTailEdge true 0 pCnt stk sym st out
             emitTailResult bodyN pCnt retTy src tok ast ex stk sym strBuf st phgNodes out 0
         else
@@ -833,13 +841,16 @@ let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (t
     st.[(stSlotIdx StateSlot.C0Idx)] <- 0
     st.[(stSlotIdx StateSlot.C1Idx)] <- 0
     st.[(stSlotIdx StateSlot.C0I32)] <- 0
-    st.[(stSlotIdx StateSlot.LocCnt)] <- 0
+    symLocReset sym.Core.Loc
     st.[(stSlotIdx StateSlot.CurMod)] <- -1
 
-let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitOneFnDefWithCtx (emitCtx: BackendEmitCtx) (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
+    mlEmitFnOnScratch emitCtx fi2 src tok ast ex stk (mlEmitterSymbols sym) strBuf st phgNodes out
+
+let emitOneFnDef (fi2: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
     emitOneFnDefWithCtx (backendEmitCtxEmpty false) fi2 src tok ast ex stk sym strBuf st phgNodes out
 
-let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
+let emitCExportParamType (out: OutputBuffer) (st: int array) (abiTag: int) : bool =
     if abiTag = 1 || abiTag = 2 then emitStr out st "i32"; true
     elif abiTag = 3 || abiTag = 4 then emitStr out st "i64"; true
     elif abiTag = 5 || abiTag = 6 then emitStr out st "i8"; true
@@ -854,7 +865,7 @@ let emitCExportParamType (out: int array) (st: int array) (abiTag: int) : bool =
 /// Passive witness emitting an unmangled portable MLIR C-ABI forwarding wrapper `@<cSymName>`
 /// for a Baker-settled `FnFlag.CExport` function. Uses only `func` and `arith` dialects.
 /// @spec-rule: rule.ffi.null-confined-to-boundary@0172, rule.ntu.coeffects-preserved@0232
-let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let flags = (symEffFnFlags sym (fi))
     let pStart = _sFn.ParamStart.[fi]
@@ -1004,7 +1015,7 @@ let emitCExportWrapper (fi: int) (src: int array) (ast: AstSoA) (ex: int array) 
     emitStr out st "  }\n"
 
 /// @spec-rule: rule.entry-point.implicit-or-explicit@0206, rule.entry-point.placement-and-type@0206, rule.startup.eager-frontiers-ordered@0206, rule.demand.eager@0029, rule.entry.stated-by-platform-description@0007
-let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: int array) : unit =
+let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStore) (st: int array) (out: OutputBuffer) : unit =
     let _sFn = sym.Core.Fn
     let fnCnt = sym.Core.Fn.Used.[0]
     let entryFi = st.[(stSlotIdx StateSlot.EntryFn)]
@@ -1133,7 +1144,9 @@ let emitMainWrapper (src: int array) (ast: AstSoA) (ex: int array) (sym: SymStor
 /// Stage 4 read-only multi-backend `Alex` entrypoint consuming `BackendEmitCtx` (`EmittedSoA` + 1-byte post-mono `Widths` + `BackendHostMeta`).
 /// Enforces strict `Eager` target contract on `Has_no_heap` (`Mcu`) with ZERO post-freeze mutations to `AstSoA` or `FormSoA` (`ALEX001-004`).
 /// @spec-rule: rule.contracts.erased-clauses-proof-only@0038, rule.exact-accumulation.no-unproved-reassociation@0226, rule.arithmetic.not-fused@0108, rule.phase.design-time-fact-not-recomputed@0008
-let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (published: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
+    outputBufferReset out
+    let sym = mlEmitterSymbols published
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sMatchPlan = sym.Work.MatchPlan
@@ -1185,7 +1198,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
         emitStr out st "0]>\n"
         si <- si + 1
     // Emit settled PHG MatchDispatch constant LUT globals (DP_LUT_O1 & arm-index DP_INDEX_SWITCH)
-    let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
+    let mpCnt = sym.Work.MatchPlan.Used
     let mutable mpi = 0
     while mpi < mpCnt && mpi < _sMatchPlan.Kind.Length do
         let po = mpi
@@ -1194,7 +1207,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
         if mpk = (int DispatchPlanKind.LutO1) || (mpk = (int DispatchPlanKind.IndexSwitch) && (mpAux &&& (int MatchPlanFlag.ArmLut)) <> 0) then
             let lutOff = _sMatchPlan.Mask.[po]
             let spanLen = mpAux >>> 2
-            let mLut = sym.Work.MatchLut
+            let mLut = sym.Work.MatchLut.Data
             if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= mLut.Length then
                 emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                 emitInt out st mpi
@@ -1257,7 +1270,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
             // RFC 0004: Erased named `require`/`prove` or uninstantiated generic template -> 0 MLIR symbols emitted!
             ()
         else
-            emitOneFnDefWithCtx emitCtx fi2 src tok ast ex stk sym strBuf st phgNodes out
+            mlEmitFnOnScratch emitCtx fi2 src tok ast ex stk sym strBuf st phgNodes out
             if hasFnFlag flags FnFlag.CExport then
                 emitCExportWrapper fi2 src ast ex sym st out
         fi2 <- fi2 + 1
@@ -1267,7 +1280,7 @@ let emitFileWithCtx (emitCtx: BackendEmitCtx) (src: int array) (tok: TokenSoA) (
     emitMainWrapper src ast ex sym st out
     emitStr out st "}\n"
 
-let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : unit =
+let emitFile (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : unit =
     emitFileWithCtx (backendEmitCtxEmpty false) src tok ast ex stk sym strBuf st phgNodes out
 
 let rec mlFindNodeTok (ast: AstSoA) (ex: int array) (nid: int) (depth: int) : int =
@@ -1620,8 +1633,9 @@ let rec mlMarkCguRefs (nid: int) (src: int array) (tok: TokenSoA) (ast: AstSoA) 
 /// or `cguIdx = fileCnt` for the single Runtime/Entry CGU hosting `@__phg_*`, `@__clef_apply_*`, and `@main`).
 /// Consumes `BackendEmitCtx` strictly read-only post-freeze (`EmittedSoA` + 1-byte `Widths` + `BackendHostMeta`).
 /// Returns count of emitted items (`0` means empty file CGU -> caller skips compiling/linking).
-let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (published: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : int =
     require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
+    let sym = mlEmitterSymbols published
     let _sFn = sym.Core.Fn
     let _sStr = sym.Core.Str
     let _sFnSig = sym.Core.FnSig
@@ -1631,10 +1645,10 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
     let isRtCgu = cguIdx = fileCnt
     let ownedCnt = cguOwnedCnt.[cguIdx]
     if not isRtCgu && ownedCnt = 0 then
-        st.[(stSlotIdx StateSlot.OutLen)] <- 0
+        outputBufferReset out
         0
     else
-        st.[(stSlotIdx StateSlot.OutLen)] <- 0
+        outputBufferReset out
         let t4f = st.[(stSlotIdx StateSlot.T4Flags)]
         if t4f <> 0 then
             emitStr out st "module attributes { "
@@ -1685,7 +1699,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
             emitStr out st "  func.func private @__phg_explicit_bzero_bytes(memref<?xi8>, index) -> ()\n"
         // Mark exact symbols referenced by functions in this CGU (fail-closed on depth overflow)
         let strCnt = sym.Core.Str.Used
-        let mpCnt = sym.Work.State.[SYM_WORK_MATCH_PLAN_CNT]
+        let mpCnt = sym.Work.MatchPlan.Used
         let sigCnt = sym.Core.FnSig.Used
         let overflowFlag : int array = Array.zeroCreate 1
         let mutable curM = cguHead.[cguIdx]
@@ -1783,7 +1797,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
                 if mpk = (int DispatchPlanKind.LutO1) || (mpk = (int DispatchPlanKind.IndexSwitch) && (mpAux &&& (int MatchPlanFlag.ArmLut)) <> 0) then
                     let lutOff = _sMatchPlan.Mask.[mpi]
                     let spanLen = mpAux >>> 2
-                    let mLut = sym.Work.MatchLut
+                    let mLut = sym.Work.MatchLut.Data
                     if spanLen > 0 && lutOff >= 0 && lutOff + spanLen <= mLut.Length then
                         emitStr out st "  memref.global \"private\" constant @__phg_lut_"
                         emitInt out st mpi
@@ -1847,7 +1861,7 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
                 elif hasFnFlag flags FnFlag.Extern then
                     emitExternWrapper curF src tok ast ex stk sym st out
                 else
-                    emitOneFnDefWithCtx emitCtx curF src tok ast ex stk sym strBuf st phgNodes out
+                    mlEmitFnOnScratch emitCtx curF src tok ast ex stk sym strBuf st phgNodes out
                     if hasFnFlag flags FnFlag.CExport then
                         emitCExportWrapper curF src ast ex sym st out
             let nxtF = cguNext.[curF]
@@ -1865,6 +1879,6 @@ let emitFileCguWithCtx (emitCtx: BackendEmitCtx) (cguIdx: int) (fileCnt: int) (f
         emitStr out st "}\n"
         if isRtCgu then ownedCnt + 1 else ownedCnt
 
-let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: int array) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: int array) : int =
+let emitFileCgu (cguIdx: int) (fileCnt: int) (fnCgu: int array) (cguOwnedCnt: int array) (cguHead: int array) (cguNext: int array) (externFns: int array) (externCnt: int) (usedStr: int array) (usedLut: int array) (usedFn: int array) (usedSig: int array) (src: int array) (tok: TokenSoA) (ast: AstSoA) (ex: int array) (stk: ScratchStack) (sym: SymStore) (strBuf: int array) (st: int array) (phgNodes: PhgNodesSoA) (out: OutputBuffer) : int =
     require (fileCnt >= 0 && cguIdx >= 0 && cguIdx <= fileCnt && cguOwnedCnt.Length > fileCnt && cguHead.Length > fileCnt && externCnt >= 0)
     emitFileCguWithCtx (backendEmitCtxEmpty false) cguIdx fileCnt fnCgu cguOwnedCnt cguHead cguNext externFns externCnt usedStr usedLut usedFn usedSig src tok ast ex stk sym strBuf st phgNodes out
