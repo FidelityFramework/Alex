@@ -1409,7 +1409,7 @@ let emitRuntimeHelpersMode (emitDefs: bool) (isPublic: bool) (sym: SymStore) (st
             emitStr out st "          }\n"
             emitStr out st "          %len = arith.select %rolled, %c1i, %digits#4 : index\n"
             emitStr out st "          %exponent = arith.addi %norm#4, %carry : i64\n"
-            // @spec-rule: rule.interpolated-string.real-form@0079, rule.interpolated-string.real-exponent-bounds@0195
+            // @spec-rule: rule.interpolated-string.real-form@0195, rule.interpolated-string.real-exponent-bounds@0195
             emitStr out st "          %minExp = arith.constant -6 : i64\n"
             emitStr out st "          %maxExp = arith.constant 21 : i64\n"
             emitStr out st "          %tiny = arith.cmpi slt, %exponent, %minExp : i64\n"
